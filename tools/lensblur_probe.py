@@ -9,7 +9,9 @@ the depth model promises:
   3. a sharp subject does not bleed into the blurred background behind it;
   4. a blurred foreground spreads over the sharp background;
   5. each lens character draws its signature disc;
-  6. a pp3 written before the Model key renders as the old binary did.
+  6. a pp3 written before the Model key renders as the old binary did;
+  7. a coarse, misplaced depth edge is put back on the picture's edge;
+  8. the blur is applied to scene light, before exposure and the curves.
 
 Run after ANY change to rtengine/iplensblur.cc, rtengine/lenscharacter.h or
 the pp3 load/save of [Lens Blur].
@@ -72,7 +74,7 @@ def blur_pp3(name, amount=50, lens="", depth=0, rng=0, bokeh=0, aperture=1.4, ex
         % (amount, bokeh, depth, rng, lens, aperture, extra)))
 
 
-def render(pp3, image, out, depth=None, cli=None, far=None):
+def render(pp3, image, out, depth=None, cli=None, far=None, refine=True):
     outp = os.path.join(WORK, out)
     for candidate in (outp, outp + ".tif"):
         if os.path.exists(candidate):
@@ -84,6 +86,9 @@ def render(pp3, image, out, depth=None, cli=None, far=None):
         env["STEEP_LENSBLUR_DEPTH"] = depth
     if far is not None:
         env["STEEP_LENSBLUR_FAR"] = str(far)
+    env.pop("STEEP_LENSBLUR_NO_REFINE", None)
+    if not refine:
+        env["STEEP_LENSBLUR_NO_REFINE"] = "1"
     r = subprocess.run([cli or CLI, "-Y", "-o", outp, "-d", "-p", pp3, "-t", "-b16", "-c", image],
                        capture_output=True, text=True, env=env)
     path = outp + ".tif" if os.path.exists(outp + ".tif") else outp
@@ -243,6 +248,62 @@ radial = half_width(d[ccy, ccx - 60:ccx + 60] + 1e-9, 0.0)
 tangential = half_width(d[:, ccx] + 1e-9, 0.0)
 check("Helios: cat eye off axis (disc narrower along the radius)", radial < 0.85 * tangential,
       "radial %.1f px, tangential %.1f px" % (radial, tangential))
+
+# --- 7: a coarse, misplaced depth edge is put back on the picture's edge -----
+# Subject: flat and bright, in focus. Background: fine stripes, far. The
+# depth map is 8x coarser than the picture and its edge sits 6 px inside the
+# background, as an estimator's does. Unrefined, the stripes next to the
+# subject stay sharp (the halo); refined, they blur right up to it.
+BW, BH = 1440, 720
+EDGE = BW // 2
+scene = np.zeros((BH, BW, 3))
+scene[:, :EDGE] = 225
+stripes = np.where((np.arange(BW) // 2) % 2 == 0, 30, 110)
+scene[:, EDGE:] = stripes[None, EDGE:, None]
+halo_png = write_png("halo.png", scene)
+coarse = np.zeros((BH // 8, BW // 8))
+coarse[:, (EDGE + 6) // 8 + 1:] = 1.0
+coarse[:, (EDGE + 6) // 8] = ((EDGE + 6) % 8) / 8.0
+halo_pgm = write_pgm("halo.pgm", coarse)
+
+
+def stripe_contrast(img, x0, x1):
+    band = linear(img)[BH // 2 - 20:BH // 2 + 20, x0:x1, 1].mean(axis=0)
+    return band.max() - band.min()
+
+
+halo_off = render(OFF, halo_png, "halo_off")
+full = stripe_contrast(halo_off, EDGE + 40, EDGE + 80)
+halo_pp3 = blur_pp3("halo.pp3", amount=40)
+refined = render(halo_pp3, halo_png, "halo_refined", halo_pgm)
+unrefined = render(halo_pp3, halo_png, "halo_unrefined", halo_pgm, refine=False)
+near_refined = stripe_contrast(refined, EDGE + 2, EDGE + 10)
+near_unrefined = stripe_contrast(unrefined, EDGE + 2, EDGE + 10)
+check("unrefined, a coarse depth edge leaves a sharp halo (the test bites)", near_unrefined > 0.5 * full,
+      "stripe contrast beside the subject %.4f of %.4f" % (near_unrefined, full))
+check("refined, the background blurs right up to the subject", near_refined < 0.2 * full,
+      "stripe contrast beside the subject %.4f of %.4f" % (near_refined, full))
+check("...and the subject's own edge is untouched",
+      np.array_equal(refined[:, EDGE - 12:EDGE - 1], halo_off[:, EDGE - 12:EDGE - 1]))
+
+# --- 8: the blur is applied to scene light, before exposure and the curves --
+# Two stops of exposure compensation must lift a far light's disc four-fold
+# (until it clips). Blurred after the curves, as the original look is, the
+# light would already have been clipped to white and its disc would not move.
+def disc_level(expcomp):
+    exposure = "[Exposure]%sAuto=false%sCompensation=%d%sHighlightCompr=0%s" % (chr(10), chr(10), expcomp, chr(10), chr(10))
+    pp3 = blur_pp3("ev%d.pp3" % expcomp, amount=50, extra=chr(10) + exposure)
+    off = write_pp3("ev%d_off.pp3" % expcomp, "[Lens Blur]%sEnabled=false%s%s" % (chr(10), chr(10) * 2, exposure))
+    on = linear(render(pp3, light_png, "ev%d_on" % expcomp, focus_near))[..., 1]
+    base = linear(render(off, light_png, "ev%d_off" % expcomp))[..., 1]
+    cy, cx = H // 2, W // 2
+    return on[cy - 3:cy + 4, cx - 3:cx + 4].mean() - base[8, 8], base[8, 8]
+
+
+d0, f0 = disc_level(0)
+d2, f2 = disc_level(2)
+check("two stops of exposure lift the disc four-fold (blur is on scene light)", abs(d2 / max(d0, 1e-9) - 4.0) < 0.8,
+      "disc above background: %.4f -> %.4f (x%.2f); background x%.2f" % (d0, d2, d2 / max(d0, 1e-9), f2 / max(f0, 1e-9)))
 
 # --- 6: the original look is untouched ---------------------------------------
 legacy = write_pp3("legacy.pp3", "[Lens Blur]\nEnabled=true\nAmount=30\nShape=6blade\nCatEye=20\nBokeh=50\nDepth=50\nRange=30\n")

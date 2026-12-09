@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "rtengine.h"
@@ -39,6 +40,7 @@ class CieImage;
 using namespace procparams;
 
 class ImProcCoordinator;
+struct PartnerDepth;
 
 class Crop final : public DetailedCrop, public PipetteBuffer
 {
@@ -71,6 +73,16 @@ protected:
     int          transCropTrafX = -1;
     int          transCropTrafY = -1;
     int          transCropSkip = -1;
+    /// Lens Blur's depth model on this crop (see ImProcCoordinator's
+    /// lensBlurPrev): reused until the crop's image, place, the settings or
+    /// the depth map change.
+    Imagefloat*  lensBlurCrop = nullptr;
+    bool         lensBlurCropValid = false;
+    std::string  lensBlurCropKey;
+    std::shared_ptr<const PartnerDepth> lensBlurCropDepth;
+    int          lensBlurCropX = -1;
+    int          lensBlurCropY = -1;
+    int          lensBlurCropSkip = -1;
     /// True when origCrop was last built from the fast preview demosaic or
     /// with preview-grade smart repairs, so the settled refinement has to
     /// rebuild it from source rather than just finish the frame.

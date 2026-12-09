@@ -18,6 +18,7 @@
 
 #include "improcfun.h"
 #include "color.h"
+#include "imagefloat.h"
 #include "labimage.h"
 #include "lenscharacter.h"
 #include "partnerdepthstore.h"
@@ -31,6 +32,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 using namespace rtengine;
@@ -376,6 +378,11 @@ void legacyLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
 // Wide layers are blurred on a box-reduced grid so the tap count per cell
 // stays bounded; the work is done in bands of rows to keep memory at a few
 // megabytes per thread whatever the size of the picture.
+//
+// It works on the scene-linear working image, after the geometric transform
+// (the depth map is of that frame) and before local adjustments and every
+// tone curve: light adds up as it does through a lens, and a highlight
+// spreads the energy it had before the curve's shoulder flattened it.
 
 constexpr float kLayerGatherRadius = 7.f;
 constexpr int kZonesX = 12;
@@ -385,8 +392,8 @@ constexpr int kBandRows = 64;
 struct LensTap {
     int dx;
     int dy;
-    float w;    // luminance kernel (Y, weight, coverage)
-    float wc;   // colour kernel (X and Z): differs under longitudinal colour
+    float w;    // green kernel (also the weight and the coverage)
+    float wc;   // red and blue kernel: differs under longitudinal colour
 };
 
 // Weight of the aperture at (px, py) cells from the disc's centre.
@@ -527,9 +534,10 @@ std::vector<float> layerRadii(float limit)
 }
 
 struct LayerFrame {
-    const LabImage *lab;
+    const Imagefloat *src; // working-space linear RGB
     const float *coc;      // signed blur radius per pixel
-    float *out;            // XYZ, interleaved
+    float *out;            // RGB, interleaved
+    float white;           // the level that will come out white
     int W;
     int H;
     double fullW;
@@ -626,7 +634,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
             const int g0 = std::max(0, b0 - extent);
             const int g1 = std::min(sh, gatherEnd + extent);
 
-            // Cells: weighted X, Y, Z, the weight, and the mean cover.
+            // Cells: weighted R, G, B, the weight, and the mean cover.
             grid.assign(static_cast<size_t>(g1 - g0) * sw * 5, 0.f);
             bool any = false;
 
@@ -641,6 +649,9 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
 
                     for (int y = y0; y < y1; ++y) {
                         const float *cocRow = f.coc + static_cast<size_t>(y) * W;
+                        const float *rRow = f.src->r(y);
+                        const float *gRow = f.src->g(y);
+                        const float *bRow = f.src->b(y);
 
                         for (int x = x0; x < x1; ++x) {
                             float member = 1.f;
@@ -667,16 +678,20 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                                 continue;
                             }
 
-                            float X, Y, Z;
-                            Color::Lab2XYZ(f.lab->L[y][x], f.lab->a[y][x], f.lab->b[y][x], X, Y, Z);
-                            // Highlights weigh more in every disc they fall
-                            // into, so a bright point opens into the aperture
-                            // shape instead of averaging away.
-                            const float h = std::min(8.f, std::max(0.f, (Y / 65535.f - 0.45f) / 0.55f));
+                            const float R = rRow[x];
+                            const float G = gRow[x];
+                            const float B = bRow[x];
+                            // Boost: what is within a stop of white weighs
+                            // more in every disc it falls into. A clipped
+                            // light was brighter than the file could say;
+                            // this gives some of that back, so it opens into
+                            // the aperture shape instead of averaging away.
+                            const float lum = (0.25f * R + 0.5f * G + 0.25f * B) / f.white;
+                            const float h = std::min(8.f, std::max(0.f, (lum - 0.5f) * 2.f));
                             const float w = member * (1.f + f.boost * h * h);
-                            sx += w * X;
-                            sy += w * Y;
-                            sz += w * Z;
+                            sx += w * R;
+                            sy += w * G;
+                            sz += w * B;
                             wsum += w;
                         }
                     }
@@ -697,7 +712,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                 continue;
             }
 
-            // Gather: premultiplied X, Y, Z and the cover.
+            // Gather: premultiplied R, G, B and the cover.
             blurred.assign(static_cast<size_t>(gatherEnd - b0) * sw * 4, 0.f);
 
             for (int gy = b0; gy < gatherEnd; ++gy) {
@@ -835,11 +850,200 @@ bool focusAtPoint(const PartnerDepth &depth, double fx, double fy, float &uFocus
     return true;
 }
 
-void depthLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
-                   int originX, int originY, double scale, const PartnerDepth &depth)
+// The depth map against the picture.
+//
+// The map is about a thousand pixels across; stretched over a full-size
+// frame its edges are ramps several pixels wide that sit near the picture's
+// edges, not on them, and every pixel on a ramp gets a blur between the
+// subject's and the background's: a halo of half-sharp background around the
+// subject. Joint bilateral upsampling puts the edges back: a pixel takes its
+// depth from the map cells around it *that look like it*, so the depth step
+// lands on the colour step. Only where the map has a step nearby; elsewhere
+// the plain interpolation is already right, and cheaper.
+class DepthReader
 {
-    const int W = lab->W;
-    const int H = lab->H;
+public:
+    DepthReader(const PartnerDepth &depth, const Imagefloat &src, double fullW, double fullH,
+                int originX, int originY, double scale, float white, bool refine)
+        : depth_(depth), src_(src), originX_(originX), originY_(originY), scale_(scale),
+          toCellX_(depth.width / std::max(1.0, fullW)), toCellY_(depth.height / std::max(1.0, fullH)),
+          invWhite_(1.f / std::max(1e-6f, white))
+    {
+        // Buffer pixels per map cell: below this the map is as fine as the
+        // buffer and there is nothing to put back.
+        const double cell = 1.0 / std::max(1e-9, toCellX_ * scale);
+        refine_ = refine && cell >= 1.5;
+
+        if (!refine_) {
+            return;
+        }
+
+        const int dw = depth.width;
+        const int dh = depth.height;
+        const int W = src.getWidth();
+        const int H = src.getHeight();
+
+        // The picture at the map's resolution: mean of the buffer pixels in
+        // each cell, in the encoding the comparison is made in. A buffer
+        // that covers part of the frame (a detail window) fills part of it.
+        guide_.assign(static_cast<size_t>(dw) * dh * 3, 0.f);
+        std::vector<float> count(static_cast<size_t>(dw) * dh, 0.f);
+
+        for (int y = 0; y < H; ++y) {
+            const int cy = cellOf((originY + (y + 0.5) * scale) * toCellY_, dh);
+            const float *r = src.r(y);
+            const float *g = src.g(y);
+            const float *b = src.b(y);
+
+            for (int x = 0; x < W; ++x) {
+                const int cx = cellOf((originX + (x + 0.5) * scale) * toCellX_, dw);
+                const size_t i = static_cast<size_t>(cy) * dw + cx;
+                guide_[i * 3] += r[x];
+                guide_[i * 3 + 1] += g[x];
+                guide_[i * 3 + 2] += b[x];
+                count[i] += 1.f;
+            }
+        }
+
+        covered_.assign(static_cast<size_t>(dw) * dh, 0);
+        stepped_.assign(static_cast<size_t>(dw) * dh, 0);
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int cy = 0; cy < dh; ++cy) {
+            for (int cx = 0; cx < dw; ++cx) {
+                const size_t i = static_cast<size_t>(cy) * dw + cx;
+
+                if (count[i] > 0.f) {
+                    for (int c = 0; c < 3; ++c) {
+                        guide_[i * 3 + c] = encode(guide_[i * 3 + c] / count[i]);
+                    }
+
+                    covered_[i] = 1;
+                }
+
+                // A step in the map within reach of this cell?
+                float lo = 2.f;
+                float hi = -1.f;
+
+                for (int j = std::max(0, cy - kReach - 1); j <= std::min(dh - 1, cy + kReach + 1); ++j) {
+                    const float *row = depth.depth[j];
+
+                    for (int k = std::max(0, cx - kReach - 1); k <= std::min(dw - 1, cx + kReach + 1); ++k) {
+                        if (row[k] >= 0.f) {
+                            lo = std::min(lo, row[k]);
+                            hi = std::max(hi, row[k]);
+                        }
+                    }
+                }
+
+                stepped_[i] = hi - lo > kStep ? 1 : 0;
+            }
+        }
+    }
+
+    // Depth (0 near .. 1 far, negative = unknown) of buffer pixel (x, y)
+    // whose colour is (r, g, b).
+    float at(int x, int y, float r, float g, float b) const
+    {
+        const float fx = static_cast<float>(originX_ + x * scale_);
+        const float fy = static_cast<float>(originY_ + y * scale_);
+
+        if (!refine_) {
+            return depth_.sample(fx, fy);
+        }
+
+        const int dw = depth_.width;
+        const int dh = depth_.height;
+        // Position on the cell grid, as PartnerDepth::sample reads it.
+        const float tu = fx * static_cast<float>(toCellX_) - 0.5f;
+        const float tv = fy * static_cast<float>(toCellY_) - 0.5f;
+        const int cx = std::max(0, std::min(dw - 1, static_cast<int>(std::lround(tu))));
+        const int cy = std::max(0, std::min(dh - 1, static_cast<int>(std::lround(tv))));
+
+        if (!stepped_[static_cast<size_t>(cy) * dw + cx]) {
+            return depth_.sample(fx, fy);
+        }
+
+        const float er = encode(r);
+        const float eg = encode(g);
+        const float eb = encode(b);
+        float sum = 0.f;
+        float weight = 0.f;
+
+        for (int j = std::max(0, cy - kReach); j <= std::min(dh - 1, cy + kReach); ++j) {
+            const float *row = depth_.depth[j];
+            const float dy = j - tv;
+
+            for (int k = std::max(0, cx - kReach); k <= std::min(dw - 1, cx + kReach); ++k) {
+                const size_t i = static_cast<size_t>(j) * dw + k;
+                const float d = row[k];
+
+                if (d < 0.f || !covered_[i]) {
+                    continue;
+                }
+
+                const float dx = k - tu;
+                const float *gp = &guide_[i * 3];
+                const float dr = gp[0] - er;
+                const float dg = gp[1] - eg;
+                const float db = gp[2] - eb;
+                const float colour = (dr * dr + dg * dg + db * db) * kInvColour2;
+                const float space = (dx * dx + dy * dy) * kInvSpace2;
+                // Falls off like a Gaussian without its cost.
+                const float t = 1.f + colour + space;
+                const float w = 1.f / (t * t * t * t);
+                sum += w * d;
+                weight += w;
+            }
+        }
+
+        return weight > 1e-12f ? sum / weight : depth_.sample(fx, fy);
+    }
+
+private:
+    static constexpr int kReach = 2;              // cells either side
+    static constexpr float kStep = 0.01f;         // depth range that counts as a step
+    static constexpr float kInvColour2 = 1.f / (0.045f * 0.045f);
+    static constexpr float kInvSpace2 = 1.f / (1.6f * 1.6f);
+
+    static int cellOf(double position, int size)
+    {
+        return std::max(0, std::min(size - 1, static_cast<int>(position)));
+    }
+
+    // Roughly even steps of lightness (cube root), so the same difference
+    // counts the same in shadow and in light.
+    float encode(float v) const
+    {
+        return std::cbrt(std::max(0.f, v) * invWhite_);
+    }
+
+    const PartnerDepth &depth_;
+    const Imagefloat &src_;
+    int originX_;
+    int originY_;
+    double scale_;
+    double toCellX_;
+    double toCellY_;
+    float invWhite_;
+    bool refine_ = false;
+    std::vector<float> guide_;
+    std::vector<unsigned char> covered_;
+    std::vector<unsigned char> stepped_;
+};
+
+constexpr int DepthReader::kReach;
+constexpr float DepthReader::kStep;
+constexpr float DepthReader::kInvColour2;
+constexpr float DepthReader::kInvSpace2;
+
+bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams &params, double expcomp,
+                   int fw, int fh, int originX, int originY, double scale, const PartnerDepth &depth)
+{
+    const int W = src->getWidth();
+    const int H = src->getHeight();
     const double s = std::max(scale, 1e-3);
     const double fullW = fw > 0 ? fw : W * s;
     const double fullH = fh > 0 ? fh : H * s;
@@ -855,7 +1059,7 @@ void depthLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
                                                * std::sqrt(fullW * fullW + fullH * fullH) * traits.discScale / s);
 
     if (maxRadius < 0.5f) {
-        return;
+        return false;
     }
 
     float uFocus = lenscharacter::inverseDistance(params.depth / 100.f, depth.farRatio);
@@ -863,6 +1067,16 @@ void depthLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
     if (params.focusX >= 0.0 && params.focusY >= 0.0) {
         focusAtPoint(depth, params.focusX * fullW, params.focusY * fullH, uFocus);
     }
+
+    // The level exposure compensation will bring to white.
+    const float white = static_cast<float>(65535.0 / std::pow(2.0, std::max(-8.0, std::min(8.0, expcomp))));
+    static const bool noRefine = []() {
+        // Verification switch: STEEP_LENSBLUR_NO_REFINE=1 reads the depth
+        // map by plain interpolation, as before the edge refinement.
+        const char *const value = std::getenv("STEEP_LENSBLUR_NO_REFINE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    const DepthReader reader(depth, *src, fullW, fullH, originX, originY, s, white, !noRefine);
 
     const float tolerance = lenscharacter::toleranceOf(params.range);
     std::vector<float> coc(static_cast<size_t>(W) * H);
@@ -873,11 +1087,13 @@ void depthLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
     #pragma omp parallel for schedule(dynamic, 16) reduction(min:nearest) reduction(max:farthest)
 #endif
     for (int y = 0; y < H; ++y) {
-        const float fy = static_cast<float>(originY + y * s);
         float *row = &coc[static_cast<size_t>(y) * W];
+        const float *r = src->r(y);
+        const float *g = src->g(y);
+        const float *b = src->b(y);
 
         for (int x = 0; x < W; ++x) {
-            const float d = depth.sample(static_cast<float>(originX + x * s), fy);
+            const float d = reader.at(x, y, r[x], g[x], b[x]);
             // What the estimator could not see stays as it is.
             const float c = d < 0.f
                 ? 0.f
@@ -889,7 +1105,7 @@ void depthLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
     }
 
     if (farthest < 0.5f && nearest > -0.5f) {
-        return;
+        return false;
     }
 
     // Signed centres, nearest first.
@@ -906,9 +1122,10 @@ void depthLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
 
     std::vector<float> out(static_cast<size_t>(W) * H * 3, 0.f);
     LayerFrame frame;
-    frame.lab = lab;
+    frame.src = src;
     frame.coc = coc.data();
     frame.out = out.data();
+    frame.white = white;
     frame.W = W;
     frame.H = H;
     frame.fullW = fullW;
@@ -942,28 +1159,38 @@ void depthLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
         compositeLayer(frame, layer, false);
     }
 
+    // With nothing blurred in front of the focus plane, a pixel in focus is
+    // its own colour laid over everything behind it: it keeps its exact
+    // value.
+    const bool keepSharp = nearest > -0.5f;
+
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 16)
 #endif
     for (int y = 0; y < H; ++y) {
         const float *o = &out[static_cast<size_t>(y) * W * 3];
         const float *cocRow = &coc[static_cast<size_t>(y) * W];
+        const float *sr = src->r(y);
+        const float *sg = src->g(y);
+        const float *sb = src->b(y);
+        float *dr = dst->r(y);
+        float *dg = dst->g(y);
+        float *db = dst->b(y);
 
         for (int x = 0; x < W; ++x, o += 3) {
-            // With nothing blurred in front of the focus plane, a pixel in
-            // focus is its own colour laid over everything behind it: keep
-            // its exact value instead of a round trip through XYZ.
-            if (cocRow[x] == 0.f && nearest > -0.5f) {
-                continue;
+            if (keepSharp && cocRow[x] == 0.f) {
+                dr[x] = sr[x];
+                dg[x] = sg[x];
+                db[x] = sb[x];
+            } else {
+                dr[x] = o[0];
+                dg[x] = o[1];
+                db[x] = o[2];
             }
-
-            float L, a, b;
-            Color::XYZ2Lab(o[0], o[1], o[2], L, a, b);
-            lab->L[y][x] = L;
-            lab->a[y][x] = a;
-            lab->b[y][x] = b;
         }
     }
+
+    return true;
 }
 
 // STEEP_LENSBLUR_DEPTH=<binary PGM>: a depth map to use in place of the
@@ -1041,18 +1268,40 @@ std::shared_ptr<const PartnerDepth> probeDepth(int fullW, int fullH)
 void ImProcFunctions::lensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
                                int originX, int originY, double scale, const PartnerDepth *depth)
 {
-    if (!params.enabled || params.amount <= 0.0) {
+    // The depth model works on the scene-linear image (lensBlurScene).
+    if (!params.enabled || params.amount <= 0.0 || params.model >= 2) {
         return;
     }
 
-    if (params.model < 2) {
-        legacyLensBlur(lab, params, fw, fh, originX, originY, scale, depth);
-        return;
+    legacyLensBlur(lab, params, fw, fh, originX, originY, scale, depth);
+}
+
+bool ImProcFunctions::lensBlurSceneActive(const LensBlurParams &params)
+{
+    return params.enabled && params.amount > 0.0 && params.model >= 2;
+}
+
+std::string ImProcFunctions::lensBlurSceneKey(const LensBlurParams &params, double expcomp)
+{
+    char numbers[192];
+    std::snprintf(numbers, sizeof(numbers), "%d|%.4f|%.4f|%.4f|%d|%d|%.4f|%.6f|%.6f|%.4f|", params.model, params.amount,
+                  params.cateye, params.bokeh, params.depth, params.range, params.aperture, params.focusX,
+                  params.focusY, expcomp);
+    return std::string(numbers) + params.shape.raw() + "|" + params.lens.raw();
+}
+
+bool ImProcFunctions::lensBlurScene(const Imagefloat *src, Imagefloat *dst, const LensBlurParams &params,
+                                    double expcomp, int fw, int fh, int originX, int originY, double scale,
+                                    const PartnerDepth *depth)
+{
+    if (!src || !dst || !lensBlurSceneActive(params)
+            || src->getWidth() != dst->getWidth() || src->getHeight() != dst->getHeight()) {
+        return false;
     }
 
     const double s = std::max(scale, 1e-3);
-    const int fullW = fw > 0 ? fw : static_cast<int>(lab->W * s);
-    const int fullH = fh > 0 ? fh : static_cast<int>(lab->H * s);
+    const int fullW = fw > 0 ? fw : static_cast<int>(src->getWidth() * s);
+    const int fullH = fh > 0 ? fh : static_cast<int>(src->getHeight() * s);
     const std::shared_ptr<const PartnerDepth> probe = probeDepth(fullW, fullH);
 
     if (probe) {
@@ -1061,8 +1310,8 @@ void ImProcFunctions::lensBlur(LabImage *lab, const LensBlurParams &params, int 
 
     // No map (yet): the picture is left alone. Brightness is not distance.
     if (!depth || !depth->valid()) {
-        return;
+        return false;
     }
 
-    depthLensBlur(lab, params, fw, fh, originX, originY, scale, *depth);
+    return depthLensBlur(src, dst, params, expcomp, fw, fh, originX, originY, scale, *depth);
 }

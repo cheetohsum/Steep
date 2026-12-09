@@ -34,17 +34,18 @@ const Glib::ustring LensBlur::TOOL_NAME = "lensblur";
 LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"), false, true),
     EditSubscriber(ET_OBJECTS), focusX(-1.0), focusY(-1.0), model(2)
 {
+    // RGBCURVE: the depth model changes the image the curves are applied to.
     auto m = ProcEventMapper::getInstance();
-    EvLensBlurEnabled = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_ENABLED");
-    EvLensBlurAmount = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_AMOUNT");
-    EvLensBlurShape = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_SHAPE");
-    EvLensBlurCatEye = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_CATEYE");
-    EvLensBlurBokeh = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_BOKEH");
-    EvLensBlurDepth = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_DEPTH");
-    EvLensBlurRange = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_RANGE");
-    EvLensBlurLens = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_LENS");
-    EvLensBlurAperture = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_APERTURE");
-    EvLensBlurFocusPoint = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_FOCUSPOINT");
+    EvLensBlurEnabled = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_ENABLED");
+    EvLensBlurAmount = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_AMOUNT");
+    EvLensBlurShape = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_SHAPE");
+    EvLensBlurCatEye = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_CATEYE");
+    EvLensBlurBokeh = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_BOKEH");
+    EvLensBlurDepth = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_DEPTH");
+    EvLensBlurRange = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_RANGE");
+    EvLensBlurLens = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_LENS");
+    EvLensBlurAperture = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_APERTURE");
+    EvLensBlurFocusPoint = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_FOCUSPOINT");
 
     auto *summaryBox = getSummaryBox();
 

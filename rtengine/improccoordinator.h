@@ -23,6 +23,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "array2D.h"
@@ -42,6 +43,7 @@ namespace rtengine
 using namespace procparams;
 
 class Crop;
+struct PartnerDepth;
 class TweakOperator;
 
 /** @brief Manages the image processing, espc. of the preview windows
@@ -71,6 +73,14 @@ protected:
     /// is never handed its own result as input on the next pass.
     Imagefloat *locallabPrev = nullptr;
     bool transformedPrevValid = false;
+    /// Lens Blur's depth model, applied to the transformed working image.
+    /// Kept across passes: a tone or local edit changes nothing it depends
+    /// on, and it is the most expensive thing between the transform and the
+    /// curves. Valid for the settings in the key and that depth map.
+    Imagefloat *lensBlurPrev = nullptr;
+    bool lensBlurPrevValid = false;
+    std::string lensBlurPrevKey;
+    std::shared_ptr<const PartnerDepth> lensBlurPrevDepth;
     Imagefloat *spotprev;
     LabImage *oprevl;
     LabImage *nprevl;

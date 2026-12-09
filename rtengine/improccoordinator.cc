@@ -1861,6 +1861,54 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             return;
         }
 
+        // Lens Blur's depth model: on the scene-linear working image, in the
+        // frame the depth map is of (after the transform), before local
+        // adjustments and every curve.
+        if (ImProcFunctions::lensBlurSceneActive(params->lensBlur)) {
+#ifdef RT_AI_MASKING
+            // The map is asked for on the scene depth worker; passes draw
+            // without the blur until it lands.
+            requestSceneDepth(imgsrc, *params, currWB, true, this, [this]() {
+                // Never params, so safe off the GUI thread.
+                startProcessing(RGBCURVE);
+            });
+#endif
+            const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
+                imgsrc->getFileName().raw(), fw, fh, params->icm.workingProfile);
+            const std::string key = ImProcFunctions::lensBlurSceneKey(params->lensBlur, params->toneCurve.expcomp);
+            const bool sizeChanged = !lensBlurPrev
+                || lensBlurPrev->getWidth() != oprevi->getWidth() || lensBlurPrev->getHeight() != oprevi->getHeight();
+            // Anything but the stages after this one may have changed the
+            // image it is made from.
+            constexpr int downstream = M_AUTOEXP | M_RGBCURVE | M_LUMACURVE | M_LUMINANCE | M_COLOR | M_EFFECTS
+                                       | M_MONITOR | M_HIGHQUAL | M_MINUPDATE | M_CROP | M_BLURMAP | M_VOID;
+            const bool dirty = sizeChanged || !lensBlurPrevValid || (todo & ~downstream) || cbdlBefore
+                || key != lensBlurPrevKey || sceneDepth != lensBlurPrevDepth;
+
+            if (dirty) {
+                if (sizeChanged) {
+                    delete lensBlurPrev;
+                    lensBlurPrev = nullptr;    // never dangling if the new throws
+                    lensBlurPrev = new Imagefloat(oprevi->getWidth(), oprevi->getHeight());
+                }
+
+                lensBlurPrevValid = ipf.lensBlurScene(oprevi, lensBlurPrev, params->lensBlur, params->toneCurve.expcomp,
+                                                      fw, fh, 0, 0, std::max(scale, 1), sceneDepth.get());
+                lensBlurPrevKey = key;
+                lensBlurPrevDepth = sceneDepth;
+            }
+
+            if (lensBlurPrevValid) {
+                oprevi = lensBlurPrev;
+            }
+        } else if (lensBlurPrev) {
+            delete lensBlurPrev;
+            lensBlurPrev = nullptr;
+            lensBlurPrevValid = false;
+            lensBlurPrevDepth.reset();
+        }
+        traceStage("lens-blur");
+
         if ((todo & (M_AUTOEXP | M_RGBCURVE | M_CROP)) && params->locallab.enabled && !params->locallab.spots.empty()) {
 
             ipf.rgb2lab(*oprevi, *oprevl, params->icm.workingProfile);
@@ -2749,18 +2797,9 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             }
 
             if (params->lensBlur.enabled) {
-#ifdef RT_AI_MASKING
-                // The depth model needs the photo's depth map: asked for on
-                // the scene depth worker, and this pass draws without the
-                // blur until it lands. The original look only ever uses a
-                // map some AI mask already paid for.
-                if (params->lensBlur.model >= 2 && params->lensBlur.amount > 0.0) {
-                    requestSceneDepth(imgsrc, *params, currWB, true, this, [this]() {
-                        // Never params, so safe off the GUI thread.
-                        startProcessing(LUMINANCECURVE);
-                    });
-                }
-#endif
+                // The original look only (the depth model ran on the working
+                // image, before the curves): a depth map some AI mask
+                // already paid for, never estimated here.
                 const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
                     imgsrc->getFileName().raw(), fw, fh, params->icm.workingProfile);
                 ipf.lensBlur(nprevl, params->lensBlur, fw, fh, 0, 0, std::max(scale, 1), sceneDepth.get());
@@ -4133,6 +4172,10 @@ void ImProcCoordinator::freeAll()
         transformedPrevValid = false;
         delete locallabPrev;
         locallabPrev = nullptr;
+        delete lensBlurPrev;
+        lensBlurPrev = nullptr;
+        lensBlurPrevValid = false;
+        lensBlurPrevDepth.reset();
         delete orig_prev;
         orig_prev = nullptr;
         delete oprevl;

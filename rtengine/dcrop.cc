@@ -103,6 +103,8 @@ Crop::~Crop()
 
     delete locallabCrop;
     locallabCrop = nullptr;
+    delete lensBlurCrop;
+    lensBlurCrop = nullptr;
 
     MyMutex::MyLock cropLock(cropMutex);
 
@@ -1173,6 +1175,47 @@ void Crop::update(int todo)
 
     }
 
+    // Lens Blur's depth model: mirror of the main preview's, over the crop's
+    // part of the transformed frame.
+    if (ImProcFunctions::lensBlurSceneActive(params.lensBlur)) {
+        const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
+            parent->imgsrc->getFileName().raw(), parent->fw, parent->fh, params.icm.workingProfile);
+        const std::string key = ImProcFunctions::lensBlurSceneKey(params.lensBlur, params.toneCurve.expcomp);
+        const bool sizeChanged = !lensBlurCrop
+            || lensBlurCrop->getWidth() != baseCrop->getWidth() || lensBlurCrop->getHeight() != baseCrop->getHeight();
+        constexpr int downstream = M_AUTOEXP | M_RGBCURVE | M_LUMACURVE | M_LUMINANCE | M_COLOR | M_EFFECTS
+                                       | M_MONITOR | M_HIGHQUAL | M_MINUPDATE | M_CROP | M_BLURMAP | M_VOID;
+        const bool dirty = sizeChanged || !lensBlurCropValid || (todo & ~downstream) || cbdlBefore
+            || lensBlurCropX != cropx || lensBlurCropY != cropy || lensBlurCropSkip != skip
+            || key != lensBlurCropKey || sceneDepth != lensBlurCropDepth;
+
+        if (dirty) {
+            if (sizeChanged) {
+                delete lensBlurCrop;
+                lensBlurCrop = nullptr;    // never dangling if the new throws
+                lensBlurCrop = new Imagefloat(baseCrop->getWidth(), baseCrop->getHeight());
+            }
+
+            lensBlurCropValid = parent->ipf.lensBlurScene(baseCrop, lensBlurCrop, params.lensBlur, params.toneCurve.expcomp,
+                                                          parent->fw, parent->fh, cropx, cropy, std::max(skip, 1),
+                                                          sceneDepth.get());
+            lensBlurCropKey = key;
+            lensBlurCropDepth = sceneDepth;
+            lensBlurCropX = cropx;
+            lensBlurCropY = cropy;
+            lensBlurCropSkip = skip;
+        }
+
+        if (lensBlurCropValid) {
+            baseCrop = lensBlurCrop;
+        }
+    } else if (lensBlurCrop) {
+        delete lensBlurCrop;
+        lensBlurCrop = nullptr;
+        lensBlurCropValid = false;
+        lensBlurCropDepth.reset();
+    }
+    traceStage("lens-blur");
 
     if ((todo & (M_AUTOEXP | M_RGBCURVE)) && params.locallab.enabled && !params.locallab.spots.empty()) {
         //I made a little change here. Rather than have luminanceCurve (and others) use in/out lab images, we can do more if we copy right here.

@@ -151,6 +151,8 @@ private:
         }
 
         stage_transform();
+        // On the full frame, before it is cropped and scaled down.
+        sceneLensBlur();
         stage_early_resize();
         stage_denoise();
         return stage_finish();
@@ -1051,6 +1053,37 @@ private:
         }
     }
 
+    // Lens Blur's depth model, where the previews apply it: the transformed
+    // scene-linear frame, before local adjustments and the curves.
+    void sceneLensBlur()
+    {
+        if (sceneLensBlurDone) {
+            return;
+        }
+
+        sceneLensBlurDone = true;
+        const procparams::ProcParams& params = job->pparams;
+
+        if (!ImProcFunctions::lensBlurSceneActive(params.lensBlur) || !baseImg) {
+            return;
+        }
+
+        int fullW = 0;
+        int fullH = 0;
+        imgsrc->getFullSize(fullW, fullH, tr);
+#ifdef RT_AI_MASKING
+        // An export estimates the depth map here when the session has not
+        // already. (Not when a probe supplies the map: see iplensblur.cc.)
+        if (!std::getenv("STEEP_LENSBLUR_DEPTH")) {
+            ensureSceneDepth(imgsrc, params, currWB, true);
+        }
+#endif
+        const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
+            imgsrc->getFileName().raw(), fullW, fullH, params.icm.workingProfile);
+        ipf_p->lensBlurScene(baseImg, baseImg, params.lensBlur, expcomp, fullW, fullH, 0, 0,
+                             static_cast<double>(fullW) / std::max(1, baseImg->getWidth()), sceneDepth.get());
+    }
+
     Imagefloat *stage_finish()
     {
         procparams::ProcParams& params = job->pparams;
@@ -1087,6 +1120,8 @@ private:
             ipf.dirpyrequalizer(&labcbdl, 1);
             ipf.lab2rgb(labcbdl, *baseImg, params.icm.workingProfile);
         }
+
+        sceneLensBlur();
 
         // RGB processing
 
@@ -1654,16 +1689,8 @@ private:
         }
 
         if (params.lensBlur.enabled) {
-            // labView is still the whole uncropped frame here.
-#ifdef RT_AI_MASKING
-            // The depth model draws from the photo's depth map; an export
-            // estimates it here when the session has not already.
-            // (Not when a probe supplies the map: see iplensblur.cc.)
-            if (params.lensBlur.model >= 2 && params.lensBlur.amount > 0.0
-                    && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
-                ensureSceneDepth(imgsrc, params, currWB, true);
-            }
-#endif
+            // labView is still the whole uncropped frame here. The original
+            // look only: the depth model ran in sceneLensBlur().
             const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
                 imgsrc->getFileName().raw(), fw, fh, params.icm.workingProfile);
             ipf.lensBlur(labView, params.lensBlur, fw, fh, 0, 0, 1, sceneDepth.get());
@@ -2544,6 +2571,7 @@ private:
     float *pcsk;
 
     double expcomp;
+    bool sceneLensBlurDone = false;
     int bright;
     int contr;
     int black;

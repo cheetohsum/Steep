@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "coord2d.h"
@@ -702,6 +703,19 @@ enum class BlurType {
     // without it the focus range falls back to luminance.
     void lensBlur(LabImage *lab, const procparams::LensBlurParams &params, int fw, int fh,
                   int originX, int originY, double scale, const PartnerDepth *depth = nullptr);
+    // Lens Blur's depth model (LensBlurParams::model 2), on the scene-linear
+    // working image after the geometric transform and before local
+    // adjustments and tone mapping. Same frame convention; `expcomp` is the
+    // exposure compensation still to come (it says what will be white).
+    // src and dst may be the same image. False, and dst untouched, when
+    // there is nothing to do or no depth map to do it with.
+    static bool lensBlurSceneActive(const procparams::LensBlurParams &params);
+    // Everything lensBlurScene's result depends on besides its source image
+    // and the depth map, for a caller that keeps the result.
+    static std::string lensBlurSceneKey(const procparams::LensBlurParams &params, double expcomp);
+    bool lensBlurScene(const Imagefloat *src, Imagefloat *dst, const procparams::LensBlurParams &params,
+                       double expcomp, int fw, int fh, int originX, int originY, double scale,
+                       const PartnerDepth *depth);
     void colorToningLabGrid(LabImage *lab, int xstart, int xend, int ystart, int yend, bool MultiThread);
     void colorGrading(LabImage *lab, int xstart, int xend, int ystart, int yend, bool MultiThread);
     //void shadowsHighlights(LabImage *lab);
