@@ -24,8 +24,7 @@
 
 // How a lens draws what is out of focus, and the depth-to-blur arithmetic of
 // Lens Blur's depth model. Header-only and free of the engine's types, like
-// depthscale.h, so the numbers can be tested on their own
-// (tools/lens_character_tests.cc).
+// depthscale.h. tools/lensblur_probe.py checks what each lens draws.
 namespace rtengine
 {
 
@@ -35,7 +34,7 @@ namespace lenscharacter
 // The out-of-focus signature of one lens, wide open. Modelled on the named
 // lens from its published design (formula, blade count) and the way it is
 // known to render; a first pass, to be refined against photographs of
-// defocused point lights (see `fit` notes in tools/lens_character_tests.cc).
+// defocused point lights.
 struct Character {
     const char* id;          // stored in the pp3; never rename
     const char* label;       // shown as is, not translated

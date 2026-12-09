@@ -1939,6 +1939,9 @@ HISTORY_MSG_LENSBLUR_CATEYE;Lens blur - Cat eye
 HISTORY_MSG_LENSBLUR_BOKEH;Lens blur - Boost
 HISTORY_MSG_LENSBLUR_DEPTH;Lens blur - Focus Depth
 HISTORY_MSG_LENSBLUR_RANGE;Lens blur - Range
+HISTORY_MSG_LENSBLUR_LENS;Lens blur - Lens
+HISTORY_MSG_LENSBLUR_APERTURE;Lens blur - Aperture
+HISTORY_MSG_LENSBLUR_FOCUSPOINT;Lens blur - Focus point
 HISTORY_MSG_DEFRINGE_PURPLE_AMOUNT;Defringe - Purple amount
 HISTORY_MSG_DEFRINGE_PURPLE_HUE_LOW;Defringe - Purple hue low
 HISTORY_MSG_DEFRINGE_PURPLE_HUE_HIGH;Defringe - Purple hue high
@@ -4060,10 +4063,22 @@ TP_LENSBLUR_CATEYE;Cat eye
 TP_LENSBLUR_BOKEH;Boost
 TP_LENSBLUR_FOCUSRANGE_SECTION;Focus range
 TP_LENSBLUR_DEPTH;Focus Depth
-TP_LENSBLUR_DEPTH_TOOLTIP;Distance kept sharp, from near to far. Uses the photo's depth map when one has been computed (for example by an AI depth mask); otherwise brightness stands in for distance.
+TP_LENSBLUR_DEPTH_TOOLTIP;Distance kept sharp, from near to far, on the photo's depth map (estimated the first time the tool is used on a photo). Ignored while a focus point is placed.
 TP_LENSBLUR_NEAR;Near
 TP_LENSBLUR_FAR;Far
-TP_LENSBLUR_RANGE;Range
+TP_LENSBLUR_RANGE;Depth of field
+TP_LENSBLUR_LENS;Lens
+TP_LENSBLUR_LENS_CUSTOM;Custom
+TP_LENSBLUR_LENS_TOOLTIP;The lens the blur is drawn by: the shape of its out-of-focus discs, how they change toward the corners, their colour fringes and how large they are for its focal length and aperture.
+Custom uses the shape and cat eye below.
+TP_LENSBLUR_AMOUNT_TOOLTIP;Overall size of the blur. Around 50 is what the chosen lens gives a head-and-shoulders portrait.
+TP_LENSBLUR_APERTURE;Aperture (f/)
+TP_LENSBLUR_APERTURE_TOOLTIP;Stopping down shrinks the discs, lets the blades show and opens the cat eye, as on the lens. A lens cannot open wider than its own maximum.
+TP_LENSBLUR_PICKFOCUS;Pick focus on photo
+TP_LENSBLUR_PICKFOCUS_TOOLTIP;Click or drag on the photo to place focus there. The distance at that point stays sharp.
+TP_LENSBLUR_CLEARFOCUS;Clear
+TP_LENSBLUR_CLEARFOCUS_TOOLTIP;Remove the focus point; Focus Depth decides again.
+TP_LENSBLUR_FOCUSPOINT_NONE;None
 TP_LOCALLAB_ACTIV;Luminance only
 TP_LOCALLAB_ACTIVSPOT;Enable spot
 TP_LOCALLAB_ADJ;Equalizer color

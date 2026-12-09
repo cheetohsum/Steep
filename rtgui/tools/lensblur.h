@@ -17,13 +17,17 @@
  */
 #pragma once
 
+#include "editcallbacks.h"
 #include "toolpanel.h"
 #include "widgets/basic/adjuster.h"
 #include "guiutils.h"
 
 #include <gtkmm.h>
 
-class LensBlur final : public ToolParamBlock, public AdjusterListener, public FoldableToolPanel
+class MyComboBoxText;
+
+class LensBlur final : public ToolParamBlock, public AdjusterListener, public FoldableToolPanel,
+    public EditSubscriber
 {
 private:
     Adjuster *amount;
@@ -31,6 +35,21 @@ private:
     Adjuster *bokeh;
     Adjuster *depth;
     Adjuster *range;
+    Adjuster *aperture;
+    MyComboBoxText *lens;
+    sigc::connection lensConn;
+
+    // Focus point on the canvas: placed by clicking or dragging on the
+    // photo while `pickFocus` is down. Negative = none (the Focus distance
+    // slider decides).
+    Gtk::ToggleButton *pickFocus;
+    Gtk::Button *clearFocus;
+    sigc::connection pickConn;
+    double focusX;
+    double focusY;
+    // 1 for a photo saved with the original look; anything changed here
+    // that only the depth model has moves it to 2.
+    int model;
 
     // Bokeh shape selector
     Gtk::ToggleButton *shapeCircle;
@@ -55,15 +74,25 @@ private:
     rtengine::ProcEvent EvLensBlurBokeh;
     rtengine::ProcEvent EvLensBlurDepth;
     rtengine::ProcEvent EvLensBlurRange;
+    rtengine::ProcEvent EvLensBlurLens;
+    rtengine::ProcEvent EvLensBlurAperture;
+    rtengine::ProcEvent EvLensBlurFocusPoint;
 
     void shapeToggled(Gtk::ToggleButton *btn, const Glib::ustring &shapeName);
     void toggleBokeh();
     void toggleFocus();
+    void lensChanged();
+    void pickToggled();
+    void clearFocusPoint();
+    void setFocusPoint(double x, double y, bool notify);
+    void updateGeometry();
+    void updateSensitivity();
 
 public:
     static const Glib::ustring TOOL_NAME;
 
     LensBlur();
+    ~LensBlur() override;
 
     void read(const rtengine::procparams::ProcParams *pp, const ParamsEdited *pedited = nullptr) override;
     void write(rtengine::procparams::ProcParams *pp, ParamsEdited *pedited = nullptr) override;
@@ -72,4 +101,13 @@ public:
 
     void adjusterChanged(Adjuster *a, double newval) override;
     void enabledChanged() override;
+
+    void setEditProvider(EditDataProvider *provider) override;
+
+    // EditSubscriber interface
+    CursorShape getCursor(int objectID, int xPos, int yPos) const override;
+    bool button1Pressed(int modifierKey) override;
+    bool button1Released() override;
+    bool drag1(int modifierKey) override;
+    void switchOffEditMode() override;
 };

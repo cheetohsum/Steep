@@ -17,9 +17,13 @@
  */
 #include "lensblur.h"
 
+#include <algorithm>
+
+#include "editwidgets.h"
 #include "eventmapper.h"
 #include "rtimage.h"
 
+#include "rtengine/lenscharacter.h"
 #include "rtengine/procparams.h"
 
 using namespace rtengine;
@@ -27,7 +31,8 @@ using namespace rtengine::procparams;
 
 const Glib::ustring LensBlur::TOOL_NAME = "lensblur";
 
-LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"), false, true)
+LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"), false, true),
+    EditSubscriber(ET_OBJECTS), focusX(-1.0), focusY(-1.0), model(2)
 {
     auto m = ProcEventMapper::getInstance();
     EvLensBlurEnabled = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_ENABLED");
@@ -37,6 +42,9 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     EvLensBlurBokeh = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_BOKEH");
     EvLensBlurDepth = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_DEPTH");
     EvLensBlurRange = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_RANGE");
+    EvLensBlurLens = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_LENS");
+    EvLensBlurAperture = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_APERTURE");
+    EvLensBlurFocusPoint = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_LENSBLUR_FOCUSPOINT");
 
     auto *summaryBox = getSummaryBox();
 
@@ -44,10 +52,33 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     focusExpanded = false;
     shapeUpdating = false;
 
+    // The lens the blur is drawn by. "Custom" leaves the disc to the shape
+    // buttons and the cat eye slider below.
+    lens = Gtk::manage(new MyComboBoxText());
+    lens->append("", M("TP_LENSBLUR_LENS_CUSTOM"));
+    for (const auto &character : rtengine::lenscharacter::all()) {
+        lens->append(character.id, character.label);
+    }
+    lens->set_active_id("");
+    lens->set_tooltip_text(M("TP_LENSBLUR_LENS_TOOLTIP"));
+    lensConn = lens->signal_changed().connect(sigc::mem_fun(*this, &LensBlur::lensChanged));
+    auto *lensRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    auto *lensLabel = Gtk::manage(new Gtk::Label(M("TP_LENSBLUR_LENS")));
+    lensLabel->set_halign(Gtk::ALIGN_START);
+    lensRow->pack_start(*lensLabel, Gtk::PACK_SHRINK);
+    lensRow->pack_start(*lens, Gtk::PACK_EXPAND_WIDGET);
+    summaryBox->pack_start(*lensRow, Gtk::PACK_SHRINK);
+
     // Main blur amount slider
     amount = Gtk::manage(new Adjuster(M("TP_LENSBLUR_AMOUNT"), 0., 100., 1., 0.));
     amount->setAdjusterListener(this);
+    amount->set_tooltip_text(M("TP_LENSBLUR_AMOUNT_TOOLTIP"));
     summaryBox->pack_start(*amount);
+
+    aperture = Gtk::manage(new Adjuster(M("TP_LENSBLUR_APERTURE"), 0.95, 22., 0.05, 1.4));
+    aperture->setAdjusterListener(this);
+    aperture->set_tooltip_text(M("TP_LENSBLUR_APERTURE_TOOLTIP"));
+    summaryBox->pack_start(*aperture);
 
     // --- Bokeh section (clickable header) ---
     bokehHeader = Gtk::manage(new SectionHeader(M("TP_LENSBLUR_BOKEH_SECTION")));
@@ -128,6 +159,20 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     focusContent = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
     focusContent->set_no_show_all(true);
 
+    // Focus point: click or drag on the photo while the button is down.
+    auto *pickRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
+    pickFocus = Gtk::manage(new Gtk::ToggleButton(M("TP_LENSBLUR_PICKFOCUS")));
+    pickFocus->set_image(*Gtk::manage(new RTImage("crosshair-adjust", Gtk::ICON_SIZE_BUTTON)));
+    pickFocus->set_always_show_image(true);
+    pickFocus->set_tooltip_text(M("TP_LENSBLUR_PICKFOCUS_TOOLTIP"));
+    pickConn = pickFocus->signal_toggled().connect(sigc::mem_fun(*this, &LensBlur::pickToggled));
+    clearFocus = Gtk::manage(new Gtk::Button(M("TP_LENSBLUR_CLEARFOCUS")));
+    clearFocus->set_tooltip_text(M("TP_LENSBLUR_CLEARFOCUS_TOOLTIP"));
+    clearFocus->signal_clicked().connect(sigc::mem_fun(*this, &LensBlur::clearFocusPoint));
+    pickRow->pack_start(*pickFocus, Gtk::PACK_EXPAND_WIDGET);
+    pickRow->pack_start(*clearFocus, Gtk::PACK_SHRINK);
+    focusContent->pack_start(*pickRow, Gtk::PACK_SHRINK);
+
     depth = Gtk::manage(new Adjuster(M("TP_LENSBLUR_DEPTH"), 0., 100., 1., 50.));
     depth->setAdjusterListener(this);
     std::vector<GradientMilestone> depthGrad;
@@ -156,6 +201,188 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     summaryBox->pack_start(*focusContent, Gtk::PACK_SHRINK);
 
     summaryBox->show_all();
+
+    // On the photo: a ring where focus was placed, and the whole frame as
+    // the place to click.
+    Circle *ring = new Circle();
+    ring->datum = Geometry::IMAGE;
+    ring->radiusInImageSpace = false;
+    ring->radius = 9;
+    ring->filled = false;
+    ring->innerLineWidth = 2;
+    EditSubscriber::visibleGeometry.push_back(ring);
+    Circle *dot = new Circle();
+    dot->datum = Geometry::IMAGE;
+    dot->radiusInImageSpace = false;
+    dot->radius = 2;
+    dot->filled = true;
+    EditSubscriber::visibleGeometry.push_back(dot);
+
+    EditRectangle *frame = new EditRectangle();
+    frame->datum = Geometry::IMAGE;
+    frame->filled = true;
+    EditSubscriber::mouseOverGeometry.push_back(frame);
+
+    updateSensitivity();
+}
+
+LensBlur::~LensBlur()
+{
+    for (auto *g : visibleGeometry) {
+        delete g;
+    }
+    for (auto *g : mouseOverGeometry) {
+        delete g;
+    }
+}
+
+void LensBlur::lensChanged()
+{
+    updateSensitivity();
+    model = 2;
+    autoEnable();
+    if (listener && getEnabled()) {
+        listener->panelChanged(EvLensBlurLens, lens->get_active_text());
+    }
+}
+
+// The shape buttons and the cat eye belong to the Custom lens; a named lens
+// brings its own.
+void LensBlur::updateSensitivity()
+{
+    const bool custom = lens->get_active_id().empty();
+    Gtk::ToggleButton *allBtns[] = {shapeCircle, shape5blade, shape6blade, shape7blade, shape8blade};
+    for (auto *b : allBtns) {
+        b->set_sensitive(custom);
+    }
+    cateye->set_sensitive(custom);
+    clearFocus->set_sensitive(focusX >= 0.0 && focusY >= 0.0);
+}
+
+void LensBlur::setEditProvider(EditDataProvider *provider)
+{
+    EditSubscriber::setEditProvider(provider);
+}
+
+void LensBlur::pickToggled()
+{
+    if (pickFocus->get_active()) {
+        subscribe();
+        updateGeometry();
+    } else {
+        action = Action::NONE;
+        unsubscribe();
+    }
+}
+
+void LensBlur::switchOffEditMode()
+{
+    if (pickFocus->get_active()) {
+        const bool wasBlocked = pickConn.block(true);
+        pickFocus->set_active(false);
+        if (!wasBlocked) {
+            pickConn.block(false);
+        }
+    }
+    EditSubscriber::switchOffEditMode();
+}
+
+void LensBlur::updateGeometry()
+{
+    EditDataProvider *provider = getEditProvider();
+    if (!provider) {
+        return;
+    }
+
+    int imW = 0, imH = 0;
+    provider->getImageSize(imW, imH);
+    if (imW <= 0 || imH <= 0) {
+        return;
+    }
+
+    const bool placed = focusX >= 0.0 && focusY >= 0.0;
+    const rtengine::Coord centre(static_cast<int>(focusX * imW), static_cast<int>(focusY * imH));
+    for (auto *g : visibleGeometry) {
+        static_cast<Circle*>(g)->center = centre;
+        g->setVisible(placed);
+    }
+    static_cast<EditRectangle*>(mouseOverGeometry.at(0))->setXYWH(0, 0, imW, imH);
+}
+
+void LensBlur::setFocusPoint(double x, double y, bool notify)
+{
+    focusX = x < 0.0 ? -1.0 : std::min(1.0, x);
+    focusY = y < 0.0 ? -1.0 : std::min(1.0, y);
+    updateGeometry();
+    updateSensitivity();
+
+    if (notify) {
+        model = 2;
+        autoEnable();
+        if (listener && getEnabled()) {
+            listener->panelChanged(EvLensBlurFocusPoint,
+                                   focusX >= 0.0 ? Glib::ustring::compose("%1%%, %2%%",
+                                                                           static_cast<int>(focusX * 100.0 + 0.5),
+                                                                           static_cast<int>(focusY * 100.0 + 0.5))
+                                                 : M("TP_LENSBLUR_FOCUSPOINT_NONE"));
+        }
+    }
+}
+
+void LensBlur::clearFocusPoint()
+{
+    if (focusX >= 0.0 || focusY >= 0.0) {
+        setFocusPoint(-1.0, -1.0, true);
+    }
+}
+
+CursorShape LensBlur::getCursor(int objectID, int xPos, int yPos) const
+{
+    return CSCrosshair;
+}
+
+bool LensBlur::button1Pressed(int modifierKey)
+{
+    EditDataProvider *provider = getEditProvider();
+    if (!provider || provider->getObject() < 0) {
+        return false;
+    }
+
+    int imW = 0, imH = 0;
+    provider->getImageSize(imW, imH);
+    if (imW <= 0 || imH <= 0) {
+        return false;
+    }
+
+    setFocusPoint(std::max(0.0, double(provider->posImage.x) / imW),
+                  std::max(0.0, double(provider->posImage.y) / imH), true);
+    EditSubscriber::action = EditSubscriber::Action::DRAGGING;
+    return true;
+}
+
+bool LensBlur::drag1(int modifierKey)
+{
+    EditDataProvider *provider = getEditProvider();
+    if (!provider) {
+        return false;
+    }
+
+    int imW = 0, imH = 0;
+    provider->getImageSize(imW, imH);
+    if (imW <= 0 || imH <= 0) {
+        return false;
+    }
+
+    // From where the button went down, not from the last motion.
+    setFocusPoint(std::max(0.0, double(provider->posImage.x + provider->deltaImage.x) / imW),
+                  std::max(0.0, double(provider->posImage.y + provider->deltaImage.y) / imH), true);
+    return true;
+}
+
+bool LensBlur::button1Released()
+{
+    EditSubscriber::action = EditSubscriber::Action::NONE;
+    return true;
 }
 
 void LensBlur::shapeToggled(Gtk::ToggleButton *btn, const Glib::ustring &shapeName)
@@ -201,6 +428,7 @@ void LensBlur::read(const ProcParams *pp, const ParamsEdited *pedited)
         bokeh->setEditedState(pedited->lensBlur.bokeh ? Edited : UnEdited);
         depth->setEditedState(pedited->lensBlur.depth ? Edited : UnEdited);
         range->setEditedState(pedited->lensBlur.range ? Edited : UnEdited);
+        aperture->setEditedState(pedited->lensBlur.aperture ? Edited : UnEdited);
         set_inconsistent(multiImage && !pedited->lensBlur.enabled);
     }
 
@@ -210,6 +438,20 @@ void LensBlur::read(const ProcParams *pp, const ParamsEdited *pedited)
     bokeh->setValue(pp->lensBlur.bokeh);
     depth->setValue(pp->lensBlur.depth);
     range->setValue(pp->lensBlur.range);
+    aperture->setValue(pp->lensBlur.aperture);
+    model = pp->lensBlur.model;
+    {
+        const bool wasBlocked = lensConn.block(true);
+        lens->set_active_id(pp->lensBlur.lens);
+        if (lens->get_active_row_number() < 0) {
+            // A lens this build does not know: draw it as Custom.
+            lens->set_active_id("");
+        }
+        if (!wasBlocked) {
+            lensConn.block(false);
+        }
+    }
+    setFocusPoint(pp->lensBlur.focusX, pp->lensBlur.focusY, false);
 
     // Light the stored shape without the toggle handler auto-enabling the tool.
     {
@@ -236,6 +478,11 @@ void LensBlur::write(ProcParams *pp, ParamsEdited *pedited)
     pp->lensBlur.bokeh = bokeh->getValue();
     pp->lensBlur.depth = depth->getValue();
     pp->lensBlur.range = range->getValue();
+    pp->lensBlur.aperture = aperture->getValue();
+    pp->lensBlur.lens = lens->get_active_id();
+    pp->lensBlur.focusX = focusX;
+    pp->lensBlur.focusY = focusY;
+    pp->lensBlur.model = model;
     pp->lensBlur.enabled = getEnabled();
 
     if (shape5blade->get_active()) pp->lensBlur.shape = "5blade";
@@ -251,6 +498,11 @@ void LensBlur::write(ProcParams *pp, ParamsEdited *pedited)
         pedited->lensBlur.bokeh = bokeh->getEditedState();
         pedited->lensBlur.depth = depth->getEditedState();
         pedited->lensBlur.range = range->getEditedState();
+        pedited->lensBlur.aperture = aperture->getEditedState();
+        pedited->lensBlur.lens = true;
+        pedited->lensBlur.focusX = true;
+        pedited->lensBlur.focusY = true;
+        pedited->lensBlur.model = true;
         pedited->lensBlur.enabled = !get_inconsistent();
     }
 }
@@ -262,6 +514,7 @@ void LensBlur::setDefaults(const ProcParams *defParams, const ParamsEdited *pedi
     bokeh->setDefault(defParams->lensBlur.bokeh);
     depth->setDefault(defParams->lensBlur.depth);
     range->setDefault(defParams->lensBlur.range);
+    aperture->setDefault(defParams->lensBlur.aperture);
 
     if (pedited) {
         amount->setDefaultEditedState(pedited->lensBlur.amount ? Edited : UnEdited);
@@ -269,17 +522,23 @@ void LensBlur::setDefaults(const ProcParams *defParams, const ParamsEdited *pedi
         bokeh->setDefaultEditedState(pedited->lensBlur.bokeh ? Edited : UnEdited);
         depth->setDefaultEditedState(pedited->lensBlur.depth ? Edited : UnEdited);
         range->setDefaultEditedState(pedited->lensBlur.range ? Edited : UnEdited);
+        aperture->setDefaultEditedState(pedited->lensBlur.aperture ? Edited : UnEdited);
     } else {
         amount->setDefaultEditedState(Irrelevant);
         cateye->setDefaultEditedState(Irrelevant);
         bokeh->setDefaultEditedState(Irrelevant);
         depth->setDefaultEditedState(Irrelevant);
         range->setDefaultEditedState(Irrelevant);
+        aperture->setDefaultEditedState(Irrelevant);
     }
 }
 
 void LensBlur::adjusterChanged(Adjuster *a, double newval)
 {
+    if (a == aperture) {
+        // Only the depth model has an aperture.
+        model = 2;
+    }
     autoEnable();
     if (listener && getEnabled()) {
         if (a == amount) {
@@ -292,6 +551,8 @@ void LensBlur::adjusterChanged(Adjuster *a, double newval)
             listener->panelChanged(EvLensBlurDepth, a->getTextValue());
         } else if (a == range) {
             listener->panelChanged(EvLensBlurRange, a->getTextValue());
+        } else if (a == aperture) {
+            listener->panelChanged(EvLensBlurAperture, Glib::ustring("f/") + a->getTextValue());
         }
     }
 }
@@ -346,4 +607,5 @@ void LensBlur::setBatchMode(bool batchMode)
     bokeh->showEditedCB();
     depth->showEditedCB();
     range->showEditedCB();
+    aperture->showEditedCB();
 }

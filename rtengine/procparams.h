@@ -313,7 +313,8 @@ struct LensBlurParams {
     int range;             // 0-100, default 30 (focus transition range)
     // 1: the original look (one blur radius cross-faded by depth or, with no
     // depth map, by brightness). 2: per-pixel blur from the scene depth map,
-    // drawn by `lens`. A pp3 written before the key existed loads as 1.
+    // drawn by `lens`. A pp3 written before the key existed, with the blur
+    // in use, loads as 1.
     int model;
     Glib::ustring lens;    // lenscharacter id; empty = shape and cat eye above
     double aperture;       // f-number, never wider than the lens allows

@@ -471,7 +471,7 @@ std::vector<LensTap> lensKernel(float radius, const lenscharacter::Traits &t, bo
     const float shiftY = shift * hy;
     // Longitudinal colour: behind focus green focuses longer, so its disc is
     // the larger and rims the highlight green; in front it is the smaller.
-    const float colourScale = 1.f - 0.10f * t.fringe * (back ? 1.f : -1.f);
+    const float colourScale = 1.f - 0.07f * t.fringe * (back ? 1.f : -1.f);
     const float reach = radius * std::max(1.f, colourScale) + 0.5f * std::sqrt(shiftX * shiftX + shiftY * shiftY);
     const int extent = static_cast<int>(std::ceil(reach + 1.f));
     const bool fringed = std::fabs(colourScale - 1.f) > 1e-3f;

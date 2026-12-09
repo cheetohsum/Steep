@@ -6040,8 +6040,10 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
             assignFromKeyfile(keyFile, "Lens Blur", "Range", lensBlur.range, pedited->lensBlur.range);
             if (keyFile.has_key("Lens Blur", "Model")) {
                 assignFromKeyfile(keyFile, "Lens Blur", "Model", lensBlur.model, pedited->lensBlur.model);
-            } else if (keyFile.has_key("Lens Blur", "Enabled") || keyFile.has_key("Lens Blur", "Amount")) {
-                // Written before the depth model: keep the look it was saved with.
+            } else if (lensBlur.enabled && lensBlur.amount > 0.0) {
+                // Written before the depth model with the blur in use: keep
+                // the look it was saved with. Every older pp3 has the
+                // section, so one that never used the tool is not held back.
                 lensBlur.model = 1;
                 if (pedited) {
                     pedited->lensBlur.model = true;

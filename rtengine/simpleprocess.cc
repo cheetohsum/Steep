@@ -1658,7 +1658,9 @@ private:
 #ifdef RT_AI_MASKING
             // The depth model draws from the photo's depth map; an export
             // estimates it here when the session has not already.
-            if (params.lensBlur.model >= 2 && params.lensBlur.amount > 0.0) {
+            // (Not when a probe supplies the map: see iplensblur.cc.)
+            if (params.lensBlur.model >= 2 && params.lensBlur.amount > 0.0
+                    && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
                 ensureSceneDepth(imgsrc, params, currWB, true);
             }
 #endif

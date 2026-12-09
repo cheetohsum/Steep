@@ -1,0 +1,259 @@
+"""Lens Blur depth-model verification probe.
+
+Renders synthetic scenes through steep-cli with a depth map of known
+distances (STEEP_LENSBLUR_DEPTH, see rtengine/iplensblur.cc) and checks what
+the depth model promises:
+
+  1. disc radius grows linearly with the difference in inverse distance;
+  2. what is in focus keeps its exact pixels;
+  3. a sharp subject does not bleed into the blurred background behind it;
+  4. a blurred foreground spreads over the sharp background;
+  5. each lens character draws its signature disc;
+  6. a pp3 written before the Model key renders as the old binary did.
+
+Run after ANY change to rtengine/iplensblur.cc, rtengine/lenscharacter.h or
+the pp3 load/save of [Lens Blur].
+
+    python tools/lensblur_probe.py [path to steep-cli.exe] [old steep-cli.exe]
+"""
+import math
+import os
+import subprocess
+import sys
+import tempfile
+
+import numpy as np
+import tifffile
+from PIL import Image
+
+CLI = sys.argv[1] if len(sys.argv) > 1 else r"C:\msys64\home\alexr\build-hw\Release\steep-cli.exe"
+OLD_CLI = sys.argv[2] if len(sys.argv) > 2 else None
+WORK = tempfile.mkdtemp(prefix="lensblur_probe_")
+
+W, H = 720, 360
+DIAGONAL = math.hypot(W, H)
+MAX_RADIUS = 0.045 * DIAGONAL       # lenscharacter::kMaxRadiusOverDiagonal, Amount 100
+BG = 40
+failures = []
+
+
+def check(name, ok, detail=""):
+    print(("PASS  " if ok else "FAIL  ") + name + ("   " + detail if detail else ""))
+    if not ok:
+        failures.append(name)
+
+
+def write_png(name, array):
+    path = os.path.join(WORK, name)
+    Image.fromarray(array.astype(np.uint8), "RGB").save(path)
+    return path
+
+
+def write_pgm(name, depth01):
+    path = os.path.join(WORK, name)
+    data = np.clip(np.round(depth01 * 65535.0), 0, 65535).astype(">u2")
+    with open(path, "wb") as f:
+        f.write(b"P5\n%d %d\n65535\n" % (data.shape[1], data.shape[0]))
+        f.write(data.tobytes())
+    return path
+
+
+def write_pp3(name, body):
+    path = os.path.join(WORK, name)
+    with open(path, "w", newline="\n") as f:
+        f.write(body)
+    return path
+
+
+def blur_pp3(name, amount=50, lens="", depth=0, rng=0, bokeh=0, aperture=1.4, extra=""):
+    return write_pp3(name, (
+        "[Lens Blur]\nEnabled=true\nModel=2\nAmount=%g\nShape=circle\nCatEye=0\nBokeh=%g\n"
+        "Depth=%d\nRange=%d\nLens=%s\nAperture=%g\nFocusX=-1\nFocusY=-1\n%s"
+        % (amount, bokeh, depth, rng, lens, aperture, extra)))
+
+
+def render(pp3, image, out, depth=None, cli=None, far=None):
+    outp = os.path.join(WORK, out)
+    for candidate in (outp, outp + ".tif"):
+        if os.path.exists(candidate):
+            os.remove(candidate)
+    env = dict(os.environ)
+    env.pop("STEEP_LENSBLUR_DEPTH", None)
+    env.pop("STEEP_LENSBLUR_FAR", None)
+    if depth:
+        env["STEEP_LENSBLUR_DEPTH"] = depth
+    if far is not None:
+        env["STEEP_LENSBLUR_FAR"] = str(far)
+    r = subprocess.run([cli or CLI, "-Y", "-o", outp, "-d", "-p", pp3, "-t", "-b16", "-c", image],
+                       capture_output=True, text=True, env=env)
+    path = outp + ".tif" if os.path.exists(outp + ".tif") else outp
+    if not os.path.exists(path):
+        print(r.stdout[-2000:])
+        print(r.stderr[-2000:])
+        sys.exit("render failed: " + out)
+    return tifffile.imread(path).astype(np.float64)[..., :3]
+
+
+def linear(img16):
+    v = img16 / 65535.0
+    return np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
+
+
+def half_width(profile, floor):
+    """Half the width of the stretch above half of the profile's peak."""
+    peak = profile.max()
+    above = np.nonzero(profile > floor + 0.5 * (peak - floor))[0]
+    return 0.5 * (above[-1] - above[0] + 1) if len(above) else 0.0
+
+
+OFF = write_pp3("off.pp3", "[Lens Blur]\nEnabled=false\n")
+
+# --- 1, 2: three lights at three distances; focus on the nearest ----------
+scene = np.full((H, W, 3), BG, np.float64)
+depth = np.zeros((H, W))
+centres = [W // 6, W // 2, 5 * W // 6]
+for i, cx in enumerate(centres):
+    scene[H // 2 - 4:H // 2 + 5, cx - 4:cx + 5] = 255
+depth[:, W // 3:2 * W // 3] = 0.5
+depth[:, 2 * W // 3:] = 1.0
+lights_png = write_png("lights.png", scene)
+lights_pgm = write_pgm("lights.pgm", depth)
+
+plain = render(OFF, lights_png, "lights_off")
+blurred = render(blur_pp3("lights.pp3", amount=50), lights_png, "lights_on", lights_pgm)
+lin = linear(blurred)[..., 1]
+floor = linear(plain)[..., 1][8, 8]
+radii = []
+for cx in centres:
+    lo, hi = cx - W // 6 + 6, cx + W // 6 - 6
+    radii.append(half_width(lin[H // 2, lo:hi], floor))
+expected_far = 0.5 * MAX_RADIUS
+check("disc radius at infinity is Amount x 4.5% of the diagonal",
+      abs(radii[2] - expected_far) < 0.2 * expected_far, "%.1f px, expected %.1f" % (radii[2], expected_far))
+check("disc radius is linear in inverse distance",
+      abs(radii[2] / max(radii[1], 1e-6) - 2.0) < 0.3, "far/mid = %.2f" % (radii[2] / max(radii[1], 1e-6)))
+check("the light in focus is not blurred", radii[0] < 6.0, "%.1f px" % radii[0])
+region = (slice(None), slice(0, W // 3 - 4))
+check("in-focus pixels are bit-identical to the unblurred render",
+      np.array_equal(plain[region], blurred[region]))
+energy_plain = linear(plain)[:, 2 * W // 3 + 4:].sum()
+energy_blur = linear(blurred)[:, 2 * W // 3 + 4:].sum()
+check("blurring keeps the light's energy", abs(energy_blur / energy_plain - 1.0) < 0.03,
+      "ratio %.4f" % (energy_blur / energy_plain))
+
+# --- 3: sharp bright subject, blurred dark background ----------------------
+scene = np.full((H, W, 3), BG, np.float64)
+scene[:, :W // 2] = 230
+depth = np.zeros((H, W))
+depth[:, W // 2:] = 1.0
+edge_png = write_png("edge.png", scene)
+edge_pgm = write_pgm("edge.pgm", depth)
+plain = render(OFF, edge_png, "edge_off")
+blurred = render(blur_pp3("edge_back.pp3", amount=60), edge_png, "edge_back", edge_pgm)
+row_plain = plain[H // 2, :, 1]
+row = blurred[H // 2, :, 1]
+dark = row_plain[W - 20]
+bright = row_plain[20]
+check("a sharp subject does not bleed into the blurred background",
+      abs(row[W // 2 + 6] - dark) < 0.02 * (bright - dark),
+      "6 px behind the edge: %.0f, background %.0f, subject %.0f" % (row[W // 2 + 6], dark, bright))
+check("the subject's edge stays sharp", row[W // 2 - 3] == row_plain[W // 2 - 3])
+
+# --- 4: blurred bright foreground over a sharp dark background -------------
+depth = np.ones((H, W))
+depth[:, :W // 2] = 0.0
+fore_pgm = write_pgm("fore.pgm", depth)
+blurred = render(blur_pp3("edge_front.pp3", amount=60, depth=100), edge_png, "edge_front", fore_pgm)
+row = blurred[H // 2, :, 1]
+reach = 0.6 * MAX_RADIUS
+check("a blurred foreground spreads over the sharp background",
+      row[W // 2 + 6] - dark > 0.15 * (bright - dark),
+      "6 px past the edge: %.0f over a background of %.0f" % (row[W // 2 + 6], dark))
+check("...and thins out inside its own edge", row[W // 2 - 6] < bright - 0.15 * (bright - dark),
+      "%.0f of %.0f" % (row[W // 2 - 6], bright))
+far_side = int(W // 2 + reach + 12)
+check("...and stops where its disc ends", abs(row[far_side] - dark) < 0.01 * (bright - dark) + 2,
+      "%.0f vs %.0f at +%d px" % (row[far_side], dark, far_side - W // 2))
+
+# --- 5: lens signatures on one far light ------------------------------------
+scene = np.full((H, W, 3), BG, np.float64)
+scene[H // 2 - 2:H // 2 + 3, W // 2 - 2:W // 2 + 3] = 255
+light_png = write_png("light.png", scene)
+light_pgm = write_pgm("light.pgm", np.where(scene[..., 0] > 100, 1.0, 1.0))
+focus_near = write_pgm("near_focus.pgm", np.ones((H, W)))   # all far; focus depth 0 = nearest
+
+
+def disc(lens, aperture=1.4, amount=100):
+    tag = (lens or "generic").replace(".", "_") + "_f%d" % round(aperture * 10)
+    img = render(blur_pp3("lens_%s.pp3" % tag, amount=amount, lens=lens, aperture=aperture),
+                 light_png, "lens_%s" % tag, focus_near)
+    return linear(img)[..., 1] - floor_light
+
+
+floor_light = linear(render(OFF, light_png, "light_off"))[..., 1][8, 8]
+
+
+def rim_over_centre(d):
+    cy, cx = H // 2, W // 2
+    row = d[cy]
+    r = half_width(row[cx - 200:cx + 200] + 1e-9, 0.0)
+    centre = d[cy - 1:cy + 2, cx - 1:cx + 2].mean()
+    rim = np.mean([d[cy, int(cx + 0.85 * r)], d[cy, int(cx - 0.85 * r)],
+                   d[int(cy + 0.85 * r), cx], d[int(cy - 0.85 * r), cx]])
+    return rim / max(centre, 1e-9), r
+
+
+generic = disc("")
+flat, r_generic = rim_over_centre(generic)
+check("generic lens: an even disc", 0.7 < flat < 1.4, "rim/centre %.2f, radius %.1f" % (flat, r_generic))
+ratio, r = rim_over_centre(disc("meyer-trioplan-100-2.8", 2.8))
+check("Trioplan: bright rim (soap bubble)", ratio > 2.0, "rim/centre %.2f, radius %.1f" % (ratio, r))
+# A fading disc's half-maximum width is well inside its rim: measure at the
+# nominal radius (focal length over f-number against the generic 50/1.4).
+apd = disc("fujifilm-xf-56-1.2-apd", 1.2)
+nominal = r_generic * (56 / 1.2) / (50 / 1.4)
+cy, cx = H // 2, W // 2
+edge_level = np.mean([apd[cy, int(cx + 0.85 * nominal)], apd[cy, int(cx - 0.85 * nominal)]])
+ratio = edge_level / apd[cy - 1:cy + 2, cx - 1:cx + 2].mean()
+check("XF 56 APD: disc fades toward its edge", ratio < 0.25, "rim/centre %.2f at %.0f px" % (ratio, 0.85 * nominal))
+d = disc("reflex-nikkor-500-8", 8, amount=60)
+ratio, r = rim_over_centre(d)
+check("Reflex-Nikkor: a ring", ratio > 8.0, "rim/centre %.1f, radius %.1f" % (ratio, r))
+d = disc("anamorphic-2x-50-2", 2)
+cy, cx = H // 2, W // 2
+tall = half_width(d[:, cx] + 1e-9, 0.0)
+wide = half_width(d[cy, cx - 200:cx + 200] + 1e-9, 0.0)
+check("anamorphic: an oval twice as tall as wide", abs(tall / max(wide, 1e-6) - 2.0) < 0.35,
+      "%.1f x %.1f" % (2 * wide, 2 * tall))
+d85 = disc("canon-ef-85-1.2l", 1.2, amount=40)
+_, r85 = rim_over_centre(d85)
+d85s = disc("canon-ef-85-1.2l", 2.4, amount=40)
+_, r85s = rim_over_centre(d85s)
+check("stopping down two stops halves the disc", abs(r85 / max(r85s, 1e-6) - 2.0) < 0.3,
+      "f/1.2 %.1f px, f/2.4 %.1f px" % (r85, r85s))
+
+# Cat eye: a far light in the corner is narrower along the radius.
+scene = np.full((H, W, 3), BG, np.float64)
+ccx, ccy = W - 70, H // 2
+scene[ccy - 2:ccy + 3, ccx - 2:ccx + 3] = 255
+side_png = write_png("side.png", scene)
+img = render(blur_pp3("cat.pp3", amount=70, lens="helios-44-2-58-2", aperture=2), side_png, "cat", focus_near)
+d = linear(img)[..., 1] - floor_light
+radial = half_width(d[ccy, ccx - 60:ccx + 60] + 1e-9, 0.0)
+tangential = half_width(d[:, ccx] + 1e-9, 0.0)
+check("Helios: cat eye off axis (disc narrower along the radius)", radial < 0.85 * tangential,
+      "radial %.1f px, tangential %.1f px" % (radial, tangential))
+
+# --- 6: the original look is untouched ---------------------------------------
+legacy = write_pp3("legacy.pp3", "[Lens Blur]\nEnabled=true\nAmount=30\nShape=6blade\nCatEye=20\nBokeh=50\nDepth=50\nRange=30\n")
+new = render(legacy, lights_png, "legacy_new")
+check("a pp3 without Model still blurs (original look)", not np.array_equal(new, render(OFF, lights_png, "legacy_off")))
+if OLD_CLI:
+    old = render(legacy, lights_png, "legacy_old", cli=OLD_CLI)
+    check("...bit-identical to the previous binary", np.array_equal(new, old))
+
+print()
+print("work dir:", WORK)
+if failures:
+    sys.exit("%d check(s) failed: %s" % (len(failures), ", ".join(failures)))
+print("all checks passed")
