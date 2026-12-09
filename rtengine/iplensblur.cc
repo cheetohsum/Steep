@@ -19,6 +19,7 @@
 #include "improcfun.h"
 #include "color.h"
 #include "labimage.h"
+#include "lenscharacter.h"
 #include "partnerdepthstore.h"
 #include "procparams.h"
 #include "rt_math.h"
@@ -26,6 +27,10 @@
 #include <cmath>
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 using namespace rtengine;
@@ -108,14 +113,13 @@ std::vector<Tap> apertureKernel(float radius, int blades)
     return taps;
 }
 
-} // namespace
-
-void ImProcFunctions::lensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
-                               int originX, int originY, double scale, const PartnerDepth *depth)
+// The look Lens Blur had before the depth model (LensBlurParams::model 1):
+// one blur radius for the frame, cross-faded with the sharp picture by
+// distance from the focus depth, brightness standing in for distance when
+// there is no map. Kept so a photo edited with it does not change.
+void legacyLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
+                    int originX, int originY, double scale, const PartnerDepth *depth)
 {
-    if (!params.enabled || params.amount <= 0.0) {
-        return;
-    }
 
     const int W = lab->W;
     const int H = lab->H;
@@ -352,4 +356,713 @@ void ImProcFunctions::lensBlur(LabImage *lab, const LensBlurParams &params, int 
             lab->b[y][x] += m * (b - lab->b[y][x]);
         }
     }
+}
+
+// --- Depth model ------------------------------------------------------------
+//
+// Every pixel gets its own blur radius from the scene depth map (thin lens:
+// the disc grows with the difference in inverse distance from the focus
+// plane), and the picture is rebuilt from layers of equal blur, far to near:
+//
+//   - a layer is the pixels whose radius sits near the layer's own, with
+//     soft membership between neighbouring layers, blurred by that radius
+//     with the lens's aperture kernel;
+//   - a layer covers everything at its own distance *or nearer*, and takes
+//     its colour only from its own pixels. So a blurred background runs on
+//     behind a sharp subject instead of picking up the subject's colour,
+//     the subject's outline stays sharp, and a blurred foreground spreads
+//     over what is behind it.
+//
+// Wide layers are blurred on a box-reduced grid so the tap count per cell
+// stays bounded; the work is done in bands of rows to keep memory at a few
+// megabytes per thread whatever the size of the picture.
+
+constexpr float kLayerGatherRadius = 7.f;
+constexpr int kZonesX = 12;
+constexpr int kZonesY = 8;
+constexpr int kBandRows = 64;
+
+struct LensTap {
+    int dx;
+    int dy;
+    float w;    // luminance kernel (Y, weight, coverage)
+    float wc;   // colour kernel (X and Z): differs under longitudinal colour
+};
+
+// Weight of the aperture at (px, py) cells from the disc's centre.
+// (shiftX, shiftY) is the cat eye's displacement: the aperture and the rim
+// that clips it off axis sit half of it either side of the centre.
+float apertureWeight(float px, float py, float radius, const lenscharacter::Traits &t, float edge,
+                     float shiftX, float shiftY)
+{
+    px *= t.squeeze;
+
+    const float ax = px - 0.5f * shiftX;
+    const float ay = py - 0.5f * shiftY;
+    const float d = std::sqrt(ax * ax + ay * ay);
+    float rim = radius;
+
+    if (t.blades >= 3 && t.roundness < 0.999f) {
+        constexpr float rotation = RT_PI_F / 12.f;
+        const float n = t.blades;
+        const float circumradius = radius * std::sqrt(2.f * RT_PI_F / (n * std::sin(2.f * RT_PI_F / n)));
+        const float inradius = circumradius * std::cos(RT_PI_F / n);
+        const float sector = 2.f * RT_PI_F / n;
+        const float theta = std::atan2(ay, ax) - rotation;
+        const float a = theta - sector * std::floor(theta / sector) - 0.5f * sector;
+        const float polygon = inradius / std::cos(a);
+        rim = polygon + std::max(0.f, t.roundness) * (radius - polygon);
+    }
+
+    float coverage = rtengine::LIM01(rim - d + 0.5f);
+
+    if (coverage <= 0.f) {
+        return 0.f;
+    }
+
+    if (shiftX != 0.f || shiftY != 0.f) {
+        const float bx = px + 0.5f * shiftX;
+        const float by = py + 0.5f * shiftY;
+        coverage = std::min(coverage, rtengine::LIM01(radius - std::sqrt(bx * bx + by * by) + 0.5f));
+
+        if (coverage <= 0.f) {
+            return 0.f;
+        }
+    }
+
+    if (t.obstruction > 0.f) {
+        coverage *= rtengine::LIM01(d - t.obstruction * rim + 0.5f);
+
+        if (coverage <= 0.f) {
+            return 0.f;
+        }
+    }
+
+    const float rho = std::min(1.f, d / std::max(rim, 1e-3f));
+    float profile = 1.f;
+
+    if (edge > 0.f) {
+        // Over-corrected: light piles up at the rim (soap bubble at 1).
+        const float r2 = rho * rho;
+        const float r8 = r2 * r2 * r2 * r2;
+        profile = (1.f - 0.5f * edge) + 3.5f * edge * r8;
+    } else if (edge < 0.f) {
+        // Under-corrected or apodised: the disc fades toward its edge.
+        profile = std::pow(std::max(0.f, 1.f - rho * rho), -2.5f * edge) + 0.02f;
+    }
+
+    return coverage * profile;
+}
+
+// The disc of one layer at one place in the frame. (hx, hy) points from the
+// frame centre to that place, length 1 at the corner; `back` is behind focus.
+std::vector<LensTap> lensKernel(float radius, const lenscharacter::Traits &t, bool back, float hx, float hy)
+{
+    std::vector<LensTap> taps;
+
+    if (radius < 0.5f) {
+        taps.push_back({0, 0, 1.f, 1.f});
+        return taps;
+    }
+
+    const float edge = back ? t.edge : t.frontEdge;
+    const float shift = 0.9f * t.catEye * radius;
+    const float shiftX = shift * hx;
+    const float shiftY = shift * hy;
+    // Longitudinal colour: behind focus green focuses longer, so its disc is
+    // the larger and rims the highlight green; in front it is the smaller.
+    const float colourScale = 1.f - 0.10f * t.fringe * (back ? 1.f : -1.f);
+    const float reach = radius * std::max(1.f, colourScale) + 0.5f * std::sqrt(shiftX * shiftX + shiftY * shiftY);
+    const int extent = static_cast<int>(std::ceil(reach + 1.f));
+    const bool fringed = std::fabs(colourScale - 1.f) > 1e-3f;
+
+    for (int dy = -extent; dy <= extent; ++dy) {
+        for (int dx = -extent; dx <= extent; ++dx) {
+            const float w = apertureWeight(dx, dy, radius, t, edge, shiftX, shiftY);
+            const float wc = fringed
+                ? apertureWeight(dx / colourScale, dy / colourScale, radius, t, edge, shiftX, shiftY)
+                : w;
+
+            if (w > 0.f || wc > 0.f) {
+                taps.push_back({dx, dy, w, wc});
+            }
+        }
+    }
+
+    if (taps.empty()) {
+        taps.push_back({0, 0, 1.f, 1.f});
+    }
+
+    return taps;
+}
+
+struct BlurLayer {
+    float centre;   // signed blur radius, buffer pixels: > 0 behind focus
+    float below;    // the neighbouring layers' centres, for the membership ramps
+    float above;
+    bool first;     // nothing nearer / farther: membership does not ramp off
+    bool last;
+};
+
+// Layer centres either side of focus: every pixel up to 3 px of radius, then
+// steps of 42%, which keeps the jump between neighbours below what the soft
+// membership hides.
+std::vector<float> layerRadii(float limit)
+{
+    std::vector<float> radii;
+
+    for (float r = 1.f; ; r = r < 3.f ? r + 1.f : r * 1.42f) {
+        if (r >= limit) {
+            if (limit >= 0.5f) {
+                radii.push_back(limit);
+            }
+
+            break;
+        }
+
+        radii.push_back(r);
+    }
+
+    return radii;
+}
+
+struct LayerFrame {
+    const LabImage *lab;
+    const float *coc;      // signed blur radius per pixel
+    float *out;            // XYZ, interleaved
+    int W;
+    int H;
+    double fullW;
+    double fullH;
+    int originX;
+    int originY;
+    double scale;
+    float boost;
+    const lenscharacter::Traits *traits;
+};
+
+// Blurs one layer and lays it over what is in `out`. `whole`: the layer is
+// the entire picture (the under-painting), whatever its depth.
+void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
+{
+    const int W = f.W;
+    const int H = f.H;
+    const float radius = std::fabs(layer.centre);
+    const bool back = layer.centre >= 0.f;
+    const int factor = std::max(1, static_cast<int>(std::ceil(radius / kLayerGatherRadius)));
+    const int sw = (W + factor - 1) / factor;
+    const int sh = (H + factor - 1) / factor;
+    const float smallRadius = radius / factor;
+
+    // One kernel per zone of the frame when the disc changes with position.
+    const bool zoned = !whole && f.traits->catEye > 0.02f && smallRadius >= 1.5f;
+    const int zonesX = zoned ? kZonesX : 1;
+    const int zonesY = zoned ? kZonesY : 1;
+    std::vector<std::vector<LensTap>> kernels(static_cast<size_t>(zonesX) * zonesY);
+    std::vector<std::vector<std::ptrdiff_t>> offsets(kernels.size());
+    const double halfDiagonal = 0.5 * std::sqrt(f.fullW * f.fullW + f.fullH * f.fullH);
+    const lenscharacter::Traits plain;
+    int extent = 0;
+
+    for (int zy = 0; zy < zonesY; ++zy) {
+        for (int zx = 0; zx < zonesX; ++zx) {
+            const float hx = zoned ? static_cast<float>(((zx + 0.5) / zonesX - 0.5) * f.fullW / halfDiagonal) : 0.f;
+            const float hy = zoned ? static_cast<float>(((zy + 0.5) / zonesY - 0.5) * f.fullH / halfDiagonal) : 0.f;
+            auto &taps = kernels[static_cast<size_t>(zy) * zonesX + zx];
+            taps = lensKernel(smallRadius, whole ? plain : *f.traits, back, hx, hy);
+            auto &offs = offsets[static_cast<size_t>(zy) * zonesX + zx];
+            offs.reserve(taps.size());
+
+            for (const auto &t : taps) {
+                offs.push_back((static_cast<std::ptrdiff_t>(t.dy) * sw + t.dx) * 5);
+                extent = std::max(extent, std::max(std::abs(t.dx), std::abs(t.dy)));
+            }
+        }
+    }
+
+    std::vector<int> zoneOfColumn(sw, 0);
+    std::vector<int> zoneOfRow(sh, 0);
+
+    if (zoned) {
+        for (int gx = 0; gx < sw; ++gx) {
+            const double fx = f.originX + (gx + 0.5) * factor * f.scale;
+            zoneOfColumn[gx] = std::max(0, std::min(zonesX - 1, static_cast<int>(fx / f.fullW * zonesX)));
+        }
+
+        for (int gy = 0; gy < sh; ++gy) {
+            const double fy = f.originY + (gy + 0.5) * factor * f.scale;
+            zoneOfRow[gy] = std::max(0, std::min(zonesY - 1, static_cast<int>(fy / f.fullH * zonesY)));
+        }
+    }
+
+    const float rampBelow = layer.first ? 0.f : 1.f / std::max(1e-6f, layer.centre - layer.below);
+    const float rampAbove = layer.last ? 0.f : 1.f / std::max(1e-6f, layer.above - layer.centre);
+    const int bands = (sh + kBandRows - 1) / kBandRows;
+
+    // First full-resolution row whose upper source row on the reduced grid
+    // is `row` or later.
+    const auto firstRowOf = [factor, H](int row) -> int {
+        if (row <= 0) {
+            return 0;
+        }
+
+        return std::min(H, static_cast<int>(std::ceil((row + 0.5f) * factor - 0.5f)));
+    };
+
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        std::vector<float> grid;
+        std::vector<float> blurred;
+
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 1)
+#endif
+        for (int band = 0; band < bands; ++band) {
+            const int b0 = band * kBandRows;
+            const int b1 = std::min(sh, b0 + kBandRows);
+            const int gatherEnd = std::min(sh, b1 + 1);   // one more row for the upsampling
+            const int g0 = std::max(0, b0 - extent);
+            const int g1 = std::min(sh, gatherEnd + extent);
+
+            // Cells: weighted X, Y, Z, the weight, and the mean cover.
+            grid.assign(static_cast<size_t>(g1 - g0) * sw * 5, 0.f);
+            bool any = false;
+
+            for (int gy = g0; gy < g1; ++gy) {
+                const int y0 = gy * factor;
+                const int y1 = std::min(H, y0 + factor);
+
+                for (int gx = 0; gx < sw; ++gx) {
+                    const int x0 = gx * factor;
+                    const int x1 = std::min(W, x0 + factor);
+                    float sx = 0.f, sy = 0.f, sz = 0.f, wsum = 0.f, cover = 0.f;
+
+                    for (int y = y0; y < y1; ++y) {
+                        const float *cocRow = f.coc + static_cast<size_t>(y) * W;
+
+                        for (int x = x0; x < x1; ++x) {
+                            float member = 1.f;
+                            float covers = 1.f;
+
+                            if (!whole) {
+                                const float c = cocRow[x];
+
+                                if (c <= layer.centre) {
+                                    member = layer.first ? 1.f : rtengine::LIM01((c - layer.below) * rampBelow);
+                                } else {
+                                    member = layer.last ? 1.f : rtengine::LIM01(1.f - (c - layer.centre) * rampAbove);
+                                    covers = member;
+                                }
+
+                                if (covers <= 0.f) {
+                                    continue;
+                                }
+                            }
+
+                            cover += covers;
+
+                            if (member <= 0.f) {
+                                continue;
+                            }
+
+                            float X, Y, Z;
+                            Color::Lab2XYZ(f.lab->L[y][x], f.lab->a[y][x], f.lab->b[y][x], X, Y, Z);
+                            // Highlights weigh more in every disc they fall
+                            // into, so a bright point opens into the aperture
+                            // shape instead of averaging away.
+                            const float h = std::min(8.f, std::max(0.f, (Y / 65535.f - 0.45f) / 0.55f));
+                            const float w = member * (1.f + f.boost * h * h);
+                            sx += w * X;
+                            sy += w * Y;
+                            sz += w * Z;
+                            wsum += w;
+                        }
+                    }
+
+                    if (cover > 0.f) {
+                        float *cell = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 5];
+                        cell[0] = sx;
+                        cell[1] = sy;
+                        cell[2] = sz;
+                        cell[3] = wsum;
+                        cell[4] = cover / ((y1 - y0) * (x1 - x0));
+                        any = true;
+                    }
+                }
+            }
+
+            if (!any) {
+                continue;
+            }
+
+            // Gather: premultiplied X, Y, Z and the cover.
+            blurred.assign(static_cast<size_t>(gatherEnd - b0) * sw * 4, 0.f);
+
+            for (int gy = b0; gy < gatherEnd; ++gy) {
+                const bool rowInside = gy - extent >= 0 && gy + extent < sh;
+                const int zoneRow = zoneOfRow[gy] * zonesX;
+
+                for (int gx = 0; gx < sw; ++gx) {
+                    const size_t zone = static_cast<size_t>(zoneRow + zoneOfColumn[gx]);
+                    const auto &taps = kernels[zone];
+                    const float *centre = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 5];
+                    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f, awc = 0.f, am = 0.f, tw = 0.f;
+
+                    if (rowInside && gx >= extent && gx < sw - extent) {
+                        const auto &offs = offsets[zone];
+
+                        for (size_t i = 0; i < taps.size(); ++i) {
+                            const float *p = centre + offs[i];
+                            const float w = taps[i].w;
+                            const float wc = taps[i].wc;
+                            ax += wc * p[0];
+                            ay += w * p[1];
+                            az += wc * p[2];
+                            aw += w * p[3];
+                            awc += wc * p[3];
+                            am += w * p[4];
+                            tw += w;
+                        }
+                    } else {
+                        // Outside the buffer contributes nothing; the means
+                        // renormalise over what is there.
+                        for (const auto &t : taps) {
+                            const int xx = gx + t.dx;
+                            const int yy = gy + t.dy;
+
+                            if (xx < 0 || yy < 0 || xx >= sw || yy >= sh) {
+                                continue;
+                            }
+
+                            const float *p = &grid[(static_cast<size_t>(yy - g0) * sw + xx) * 5];
+                            ax += t.wc * p[0];
+                            ay += t.w * p[1];
+                            az += t.wc * p[2];
+                            aw += t.w * p[3];
+                            awc += t.wc * p[3];
+                            am += t.w * p[4];
+                            tw += t.w;
+                        }
+                    }
+
+                    // No pixel of the layer within reach: nothing to show
+                    // here, whatever the layer would cover.
+                    if (tw <= 0.f || aw <= 1e-9f * tw || awc <= 0.f) {
+                        continue;
+                    }
+
+                    const float cover = std::min(1.f, am / tw);
+                    float *o = &blurred[(static_cast<size_t>(gy - b0) * sw + gx) * 4];
+                    o[0] = cover * ax / awc;
+                    o[1] = cover * ay / aw;
+                    o[2] = cover * az / awc;
+                    o[3] = cover;
+                }
+            }
+
+            // Over what is there, at full resolution.
+            const int yBegin = firstRowOf(b0);
+            const int yEnd = b1 >= sh ? H : firstRowOf(b1);
+            const float invFactor = 1.f / factor;
+
+            for (int y = yBegin; y < yEnd; ++y) {
+                const float v = std::max(0.f, std::min(static_cast<float>(sh - 1), (y + 0.5f) * invFactor - 0.5f));
+                const int r0 = std::max(b0, std::min(gatherEnd - 1, static_cast<int>(v)));
+                const int r1 = std::min(r0 + 1, gatherEnd - 1);
+                const float fv = rtengine::LIM01(v - r0);
+                const float *row0 = &blurred[static_cast<size_t>(r0 - b0) * sw * 4];
+                const float *row1 = &blurred[static_cast<size_t>(r1 - b0) * sw * 4];
+                float *o = f.out + static_cast<size_t>(y) * W * 3;
+
+                for (int x = 0; x < W; ++x, o += 3) {
+                    const float u = std::max(0.f, std::min(static_cast<float>(sw - 1), (x + 0.5f) * invFactor - 0.5f));
+                    const int c0 = static_cast<int>(u);
+                    const int c1 = std::min(c0 + 1, sw - 1);
+                    const float fu = u - c0;
+                    const float *p00 = row0 + static_cast<size_t>(c0) * 4;
+                    const float *p01 = row0 + static_cast<size_t>(c1) * 4;
+                    const float *p10 = row1 + static_cast<size_t>(c0) * 4;
+                    const float *p11 = row1 + static_cast<size_t>(c1) * 4;
+                    float px[4];
+
+                    for (int c = 0; c < 4; ++c) {
+                        const float top = p00[c] + fu * (p01[c] - p00[c]);
+                        const float bottom = p10[c] + fu * (p11[c] - p10[c]);
+                        px[c] = top + fv * (bottom - top);
+                    }
+
+                    if (px[3] <= 1e-5f) {
+                        continue;
+                    }
+
+                    const float keep = 1.f - std::min(1.f, px[3]);
+                    o[0] = o[0] * keep + px[0];
+                    o[1] = o[1] * keep + px[1];
+                    o[2] = o[2] * keep + px[2];
+                }
+            }
+        }
+    }
+}
+
+// Inverse distance at the focus point: the median of a small patch of the
+// map around it, so a click on a hair's breadth of background next to the
+// subject does not send the focus to the horizon.
+bool focusAtPoint(const PartnerDepth &depth, double fx, double fy, float &uFocus)
+{
+    const float stepX = static_cast<float>(depth.fullWidth) / std::max(1, depth.width);
+    const float stepY = static_cast<float>(depth.fullHeight) / std::max(1, depth.height);
+    std::vector<float> samples;
+
+    for (int j = -2; j <= 2; ++j) {
+        for (int i = -2; i <= 2; ++i) {
+            const float d = depth.sample(static_cast<float>(fx) + i * stepX, static_cast<float>(fy) + j * stepY);
+
+            if (d >= 0.f) {
+                samples.push_back(d);
+            }
+        }
+    }
+
+    if (samples.empty()) {
+        return false;
+    }
+
+    std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
+    uFocus = lenscharacter::inverseDistance(samples[samples.size() / 2], depth.farRatio);
+    return true;
+}
+
+void depthLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
+                   int originX, int originY, double scale, const PartnerDepth &depth)
+{
+    const int W = lab->W;
+    const int H = lab->H;
+    const double s = std::max(scale, 1e-3);
+    const double fullW = fw > 0 ? fw : W * s;
+    const double fullH = fh > 0 ? fh : H * s;
+
+    const lenscharacter::Character *lens = lenscharacter::find(params.lens.raw());
+    const lenscharacter::Traits traits = lens
+        ? lenscharacter::traitsOf(*lens, params.aperture)
+        : lenscharacter::genericTraits(bladeCount(params.shape), params.cateye / 100.0, params.aperture);
+
+    // Radius of a point at infinity with focus on the nearest thing, in
+    // pixels of this buffer.
+    const float maxRadius = static_cast<float>(params.amount / 100.0 * lenscharacter::kMaxRadiusOverDiagonal
+                                               * std::sqrt(fullW * fullW + fullH * fullH) * traits.discScale / s);
+
+    if (maxRadius < 0.5f) {
+        return;
+    }
+
+    float uFocus = lenscharacter::inverseDistance(params.depth / 100.f, depth.farRatio);
+
+    if (params.focusX >= 0.0 && params.focusY >= 0.0) {
+        focusAtPoint(depth, params.focusX * fullW, params.focusY * fullH, uFocus);
+    }
+
+    const float tolerance = lenscharacter::toleranceOf(params.range);
+    std::vector<float> coc(static_cast<size_t>(W) * H);
+    float nearest = 0.f;
+    float farthest = 0.f;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16) reduction(min:nearest) reduction(max:farthest)
+#endif
+    for (int y = 0; y < H; ++y) {
+        const float fy = static_cast<float>(originY + y * s);
+        float *row = &coc[static_cast<size_t>(y) * W];
+
+        for (int x = 0; x < W; ++x) {
+            const float d = depth.sample(static_cast<float>(originX + x * s), fy);
+            // What the estimator could not see stays as it is.
+            const float c = d < 0.f
+                ? 0.f
+                : maxRadius * lenscharacter::signedBlur(lenscharacter::inverseDistance(d, depth.farRatio), uFocus, tolerance);
+            row[x] = c;
+            nearest = std::min(nearest, c);
+            farthest = std::max(farthest, c);
+        }
+    }
+
+    if (farthest < 0.5f && nearest > -0.5f) {
+        return;
+    }
+
+    // Signed centres, nearest first.
+    std::vector<float> centres;
+    const std::vector<float> front = layerRadii(-nearest);
+    const std::vector<float> behind = layerRadii(farthest);
+
+    for (auto it = front.rbegin(); it != front.rend(); ++it) {
+        centres.push_back(-*it);
+    }
+
+    centres.push_back(0.f);
+    centres.insert(centres.end(), behind.begin(), behind.end());
+
+    std::vector<float> out(static_cast<size_t>(W) * H * 3, 0.f);
+    LayerFrame frame;
+    frame.lab = lab;
+    frame.coc = coc.data();
+    frame.out = out.data();
+    frame.W = W;
+    frame.H = H;
+    frame.fullW = fullW;
+    frame.fullH = fullH;
+    frame.originX = originX;
+    frame.originY = originY;
+    frame.scale = s;
+    frame.boost = static_cast<float>(params.bokeh / 100.0) * 24.f;
+    frame.traits = &traits;
+
+    // Under-painting: the whole picture, well blurred. It only shows where a
+    // blurred foreground thins out over something the layers behind it had
+    // no colour for, in place of that foreground's own sharp pixels.
+    {
+        BlurLayer under;
+        under.centre = 0.5f * std::max(farthest, -nearest);
+        under.below = under.above = under.centre;
+        under.first = under.last = true;
+        compositeLayer(frame, under, true);
+    }
+
+    const int count = static_cast<int>(centres.size());
+
+    for (int k = count - 1; k >= 0; --k) {
+        BlurLayer layer;
+        layer.centre = centres[k];
+        layer.first = k == 0;
+        layer.last = k == count - 1;
+        layer.below = layer.first ? layer.centre : centres[k - 1];
+        layer.above = layer.last ? layer.centre : centres[k + 1];
+        compositeLayer(frame, layer, false);
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (int y = 0; y < H; ++y) {
+        const float *o = &out[static_cast<size_t>(y) * W * 3];
+        const float *cocRow = &coc[static_cast<size_t>(y) * W];
+
+        for (int x = 0; x < W; ++x, o += 3) {
+            // With nothing blurred in front of the focus plane, a pixel in
+            // focus is its own colour laid over everything behind it: keep
+            // its exact value instead of a round trip through XYZ.
+            if (cocRow[x] == 0.f && nearest > -0.5f) {
+                continue;
+            }
+
+            float L, a, b;
+            Color::XYZ2Lab(o[0], o[1], o[2], L, a, b);
+            lab->L[y][x] = L;
+            lab->a[y][x] = a;
+            lab->b[y][x] = b;
+        }
+    }
+}
+
+// STEEP_LENSBLUR_DEPTH=<binary PGM>: a depth map to use in place of the
+// estimated one (0 near .. maxval far, stretched over the frame), with
+// STEEP_LENSBLUR_FAR its farRatio. For tools/lensblur_probe.py, which needs
+// a scene whose distances it knows.
+std::shared_ptr<const PartnerDepth> probeDepth(int fullW, int fullH)
+{
+    static std::mutex mutex;
+    static std::shared_ptr<PartnerDepth> loaded;
+    static bool tried = false;
+
+    const char *path = std::getenv("STEEP_LENSBLUR_DEPTH");
+
+    if (!path || !*path) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (!tried) {
+        tried = true;
+        std::FILE *file = std::fopen(path, "rb");
+
+        if (file) {
+            int w = 0, h = 0, maxval = 0;
+            char magic[3] = {0, 0, 0};
+
+            if (std::fscanf(file, "%2s %d %d %d", magic, &w, &h, &maxval) == 4 && magic[0] == 'P' && magic[1] == '5'
+                    && w > 0 && h > 0 && w <= 16384 && h <= 16384 && maxval > 0 && maxval < 65536) {
+                std::fgetc(file);   // the single whitespace after maxval
+                const size_t bytes = maxval > 255 ? 2 : 1;
+                std::vector<unsigned char> data(static_cast<size_t>(w) * h * bytes);
+
+                if (std::fread(data.data(), 1, data.size(), file) == data.size()) {
+                    auto depth = std::make_shared<PartnerDepth>();
+                    depth->width = w;
+                    depth->height = h;
+                    depth->depth(w, h);
+
+                    for (int y = 0; y < h; ++y) {
+                        for (int x = 0; x < w; ++x) {
+                            const size_t i = (static_cast<size_t>(y) * w + x) * bytes;
+                            const int v = bytes == 2 ? (data[i] << 8 | data[i + 1]) : data[i];
+                            depth->depth[y][x] = static_cast<float>(v) / maxval;
+                        }
+                    }
+
+                    const char *farRatio = std::getenv("STEEP_LENSBLUR_FAR");
+                    depth->farRatio = farRatio ? static_cast<float>(std::atof(farRatio)) : 0.f;
+                    loaded = depth;
+                }
+            }
+
+            std::fclose(file);
+        }
+
+        if (!loaded) {
+            std::fprintf(stderr, "Lens Blur: could not read STEEP_LENSBLUR_DEPTH=%s\n", path);
+        }
+    }
+
+    if (!loaded) {
+        return nullptr;
+    }
+
+    // The map covers whatever frame asks for it (one photo per probe run).
+    loaded->fullWidth = fullW;
+    loaded->fullHeight = fullH;
+    return loaded;
+}
+
+} // namespace
+
+void ImProcFunctions::lensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
+                               int originX, int originY, double scale, const PartnerDepth *depth)
+{
+    if (!params.enabled || params.amount <= 0.0) {
+        return;
+    }
+
+    if (params.model < 2) {
+        legacyLensBlur(lab, params, fw, fh, originX, originY, scale, depth);
+        return;
+    }
+
+    const double s = std::max(scale, 1e-3);
+    const int fullW = fw > 0 ? fw : static_cast<int>(lab->W * s);
+    const int fullH = fh > 0 ? fh : static_cast<int>(lab->H * s);
+    const std::shared_ptr<const PartnerDepth> probe = probeDepth(fullW, fullH);
+
+    if (probe) {
+        depth = probe.get();
+    }
+
+    // No map (yet): the picture is left alone. Brightness is not distance.
+    if (!depth || !depth->valid()) {
+        return;
+    }
+
+    depthLensBlur(lab, params, fw, fh, originX, originY, scale, *depth);
 }

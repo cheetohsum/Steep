@@ -104,4 +104,32 @@ AIMaskRequest requestAIMasks(ImageSource* source, const procparams::ProcParams& 
  *  them is running and none will run. */
 void cancelAIMaskRequests(const void* owner);
 
+enum class SceneDepthRequest {
+    READY,        // PartnerDepthStore::peekSceneDepth has this frame's map
+    PENDING,      // estimating on the scene depth worker
+    UNAVAILABLE   // no depth model, no input, or the estimate failed
+};
+
+/**
+ * Scene depth without the class maps, for a tool that only needs distance
+ * (Lens Blur). The editor's non-blocking path, on the same terms as
+ * requestAIMasks(): the input is built on the calling thread (pipeline lock
+ * held), the model runs on a persistent worker, and @p onReady runs on that
+ * worker once the map is in PartnerDepthStore. The input is the AI masks'
+ * own, so a depth mask and the blur share one map. Meanwhile
+ * peekSceneDepth() answers with nothing, or with the map of the photo's
+ * previous geometry.
+ */
+SceneDepthRequest requestSceneDepth(ImageSource* source, const procparams::ProcParams& params,
+                                    const ColorTemp& wb, bool multiThread,
+                                    const void* owner, std::function<void()> onReady);
+
+/** The blocking twin, for export: estimates on the calling thread unless the
+ *  map is already cached. False when there is no map to be had. */
+bool ensureSceneDepth(ImageSource* source, const procparams::ProcParams& params,
+                      const ColorTemp& wb, bool multiThread);
+
+/** As cancelAIMaskRequests(), for requestSceneDepth() callbacks. */
+void cancelSceneDepthRequests(const void* owner);
+
 }

@@ -663,4 +663,276 @@ void cancelAIMaskRequests(const void* owner)
     AIMaskWorker::instance().forget(owner);
 }
 
+namespace
+{
+
+// The editor's scene depth for tools that need the map and nothing else
+// (Lens Blur). Its own persistent thread, for the reason AIMaskWorker has
+// one; PartnerDepthStore serialises the two on the model.
+class SceneDepthWorker
+{
+public:
+    struct Job
+    {
+        std::string imageId;
+        std::uint64_t key = 0;
+        Glib::ustring workingProfile;
+        std::unique_ptr<Imagefloat> input;
+        int fullW = 0;
+        int fullH = 0;
+    };
+
+    static SceneDepthWorker& instance()
+    {
+        static SceneDepthWorker* const worker = new SceneDepthWorker();
+        return *worker;
+    }
+
+    // READY when this photo's map was estimated under this geometry; PENDING
+    // (callback attached) while it is queued or running.
+    // `haveMap`: the store still holds a map for this frame. It keeps only
+    // a few, so one estimated here may have been pushed out by other photos
+    // since; that is estimated again, but not more often than every few
+    // seconds, so a map that can never be found cannot spin the pipeline.
+    bool known(const std::string& imageId, std::uint64_t key, bool haveMap, const void* owner,
+               std::function<void()>& onReady, SceneDepthRequest& state)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (doneId_ == imageId && doneKey_ == key) {
+            if (doneOk_ && !haveMap
+                    && std::chrono::steady_clock::now() - doneAt_ > std::chrono::seconds(5)) {
+                return false;
+            }
+            state = doneOk_ ? SceneDepthRequest::READY : SceneDepthRequest::UNAVAILABLE;
+            return true;
+        }
+        const bool queued = queued_ && queued_->imageId == imageId && queued_->key == key;
+        const bool running = running_ && runningId_ == imageId && runningKey_ == key;
+        if (queued || running) {
+            addWaiterLocked(imageId, key, owner, onReady);
+            state = SceneDepthRequest::PENDING;
+            return true;
+        }
+        return false;
+    }
+
+    void markDone(const std::string& imageId, std::uint64_t key, bool ok)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        doneId_ = imageId;
+        doneKey_ = key;
+        doneOk_ = ok;
+        doneAt_ = std::chrono::steady_clock::now();
+    }
+
+    void submit(std::unique_ptr<Job> job, const void* owner, std::function<void()>& onReady)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (queued_) {
+            const std::string id = queued_->imageId;
+            const std::uint64_t key = queued_->key;
+            waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(),
+                                          [&](const Waiter& w) { return w.imageId == id && w.key == key; }),
+                           waiters_.end());
+        }
+        addWaiterLocked(job->imageId, job->key, owner, onReady);
+        queued_ = std::move(job);
+        if (!started_) {
+            started_ = true;
+            std::thread([this]() { run(); }).detach();
+        }
+        ready_.notify_one();
+    }
+
+    void forget(const void* owner)
+    {
+        std::lock_guard<std::mutex> fire(fireMutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
+        waiters_.erase(std::remove_if(waiters_.begin(), waiters_.end(),
+                                      [owner](const Waiter& w) { return w.owner == owner; }),
+                       waiters_.end());
+    }
+
+private:
+    struct Waiter
+    {
+        const void* owner;
+        std::string imageId;
+        std::uint64_t key;
+        std::function<void()> onReady;
+    };
+
+    SceneDepthWorker() = default;
+
+    void addWaiterLocked(const std::string& imageId, std::uint64_t key,
+                         const void* owner, std::function<void()>& onReady)
+    {
+        if (!onReady) {
+            return;
+        }
+        for (Waiter& w : waiters_) {
+            if (w.owner == owner && w.imageId == imageId && w.key == key) {
+                w.onReady = std::move(onReady);
+                return;
+            }
+        }
+        waiters_.push_back({owner, imageId, key, std::move(onReady)});
+    }
+
+    void run()
+    {
+#ifdef _OPENMP
+        omp_set_num_threads(4);
+#endif
+        while (true) {
+            std::unique_ptr<Job> job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                ready_.wait(lock, [this]() { return static_cast<bool>(queued_); });
+                job = std::move(queued_);
+                running_ = true;
+                runningId_ = job->imageId;
+                runningKey_ = job->key;
+            }
+
+            const long long startUs = edittrace::enabled() ? edittrace::nowUs() : 0;
+            bool ok = false;
+            // An exception escaping a detached thread aborts the app.
+            try {
+                const auto depth = PartnerDepthStore::getInstance().getSceneDepth(
+                    job->imageId, *job->input, job->fullW, job->fullH, job->workingProfile);
+                ok = depth && depth->valid();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "Scene depth: estimation threw: %s\n", e.what());
+            } catch (...) {
+                std::fprintf(stderr, "Scene depth: estimation threw an unknown exception\n");
+            }
+            job->input.reset();
+            if (edittrace::enabled()) {
+                edittrace::logf("[sceneDepth] worker %s img=%s %.0fms", ok ? "ready" : "failed",
+                                job->imageId.c_str(), (edittrace::nowUs() - startUs) / 1000.0);
+            }
+
+            std::lock_guard<std::mutex> fire(fireMutex_);
+            std::vector<std::function<void()>> callbacks;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                running_ = false;
+                doneId_ = job->imageId;
+                doneKey_ = job->key;
+                doneOk_ = ok;
+                doneAt_ = std::chrono::steady_clock::now();
+                for (auto it = waiters_.begin(); it != waiters_.end();) {
+                    if (it->imageId == job->imageId && it->key == job->key) {
+                        callbacks.push_back(std::move(it->onReady));
+                        it = waiters_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            if (ok) {
+                for (const auto& callback : callbacks) {
+                    callback();
+                }
+            }
+        }
+    }
+
+    std::mutex mutex_;
+    std::mutex fireMutex_;
+    std::condition_variable ready_;
+    std::unique_ptr<Job> queued_;
+    bool started_ = false;
+    bool running_ = false;
+    std::string runningId_;
+    std::uint64_t runningKey_ = 0;
+    std::vector<Waiter> waiters_;
+    // The last photo estimated here and whether it gave a map. One entry is
+    // enough: it only saves rebuilding the input on every pass of the open
+    // photo, and PartnerDepthStore keeps the maps themselves.
+    std::string doneId_;
+    std::uint64_t doneKey_ = 0;
+    bool doneOk_ = false;
+    std::chrono::steady_clock::time_point doneAt_;
+};
+
+// Everything the depth estimate depends on: the frame's geometry and the
+// profile its pixels are in.
+std::uint64_t sceneDepthKey(const procparams::ProcParams& params)
+{
+    std::uint64_t key = aiMaskGeometryKey(params);
+    for (const char c : params.icm.workingProfile.raw()) {
+        key = (key ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+    }
+    return key;
+}
+
+}
+
+SceneDepthRequest requestSceneDepth(ImageSource* source, const procparams::ProcParams& params,
+                                    const ColorTemp& wb, bool multiThread,
+                                    const void* owner, std::function<void()> onReady)
+{
+    if (!source || !PartnerDepthStore::getInstance().available()) {
+        return SceneDepthRequest::UNAVAILABLE;
+    }
+
+    const std::string imageId = source->getFileName().raw();
+    const std::uint64_t key = sceneDepthKey(params);
+    SceneDepthWorker& worker = SceneDepthWorker::instance();
+    SceneDepthRequest state = SceneDepthRequest::UNAVAILABLE;
+    int fullW = 0;
+    int fullH = 0;
+    source->getFullSize(fullW, fullH, getCoarseBitMask(params.coarse));
+    const bool haveMap = static_cast<bool>(
+        PartnerDepthStore::getInstance().peekSceneDepth(imageId, fullW, fullH, params.icm.workingProfile));
+    if (worker.known(imageId, key, haveMap, owner, onReady, state)) {
+        return state;
+    }
+
+    std::unique_ptr<Imagefloat> input = buildAIMaskInput(source, params, wb, AI_MASK_INPUT_DIMENSION, multiThread);
+    if (!input) {
+        return SceneDepthRequest::UNAVAILABLE;
+    }
+
+    std::unique_ptr<SceneDepthWorker::Job> job(new SceneDepthWorker::Job());
+    job->fullW = fullW;
+    job->fullH = fullH;
+    job->imageId = imageId;
+    job->key = key;
+    job->workingProfile = params.icm.workingProfile;
+    job->input = std::move(input);
+    worker.submit(std::move(job), owner, onReady);
+    return SceneDepthRequest::PENDING;
+}
+
+bool ensureSceneDepth(ImageSource* source, const procparams::ProcParams& params,
+                      const ColorTemp& wb, bool multiThread)
+{
+    if (!source || !PartnerDepthStore::getInstance().available()) {
+        return false;
+    }
+
+    const std::unique_ptr<Imagefloat> input = buildAIMaskInput(source, params, wb, AI_MASK_INPUT_DIMENSION, multiThread);
+    if (!input) {
+        return false;
+    }
+
+    int fullW = 0;
+    int fullH = 0;
+    source->getFullSize(fullW, fullH, getCoarseBitMask(params.coarse));
+    const std::string imageId = source->getFileName().raw();
+    const auto depth = PartnerDepthStore::getInstance().getSceneDepth(imageId, *input, fullW, fullH,
+                                                                      params.icm.workingProfile);
+    const bool ok = depth && depth->valid();
+    SceneDepthWorker::instance().markDone(imageId, sceneDepthKey(params), ok);
+    return ok;
+}
+
+void cancelSceneDepthRequests(const void* owner)
+{
+    SceneDepthWorker::instance().forget(owner);
+}
+
 }

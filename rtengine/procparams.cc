@@ -773,7 +773,12 @@ LensBlurParams::LensBlurParams():
     cateye(0.0),
     bokeh(50.0),
     depth(50),
-    range(30)
+    range(30),
+    model(2),
+    lens(),
+    aperture(1.4),
+    focusX(-1.0),
+    focusY(-1.0)
 {
 }
 
@@ -786,7 +791,12 @@ bool LensBlurParams::operator==(const LensBlurParams &other) const
         && cateye == other.cateye
         && bokeh == other.bokeh
         && depth == other.depth
-        && range == other.range;
+        && range == other.range
+        && model == other.model
+        && lens == other.lens
+        && aperture == other.aperture
+        && focusX == other.focusX
+        && focusY == other.focusY;
 }
 
 bool LensBlurParams::operator!=(const LensBlurParams &other) const
@@ -4410,6 +4420,11 @@ int ProcParams::save(const Glib::ustring& fname, const Glib::ustring& fname2, bo
         saveToKeyfile(!pedited || pedited->lensBlur.bokeh, "Lens Blur", "Bokeh", lensBlur.bokeh, keyFile);
         saveToKeyfile(!pedited || pedited->lensBlur.depth, "Lens Blur", "Depth", lensBlur.depth, keyFile);
         saveToKeyfile(!pedited || pedited->lensBlur.range, "Lens Blur", "Range", lensBlur.range, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.model, "Lens Blur", "Model", lensBlur.model, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.lens, "Lens Blur", "Lens", lensBlur.lens, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.aperture, "Lens Blur", "Aperture", lensBlur.aperture, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.focusX, "Lens Blur", "FocusX", lensBlur.focusX, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.focusY, "Lens Blur", "FocusY", lensBlur.focusY, keyFile);
 
 // Channel mixer
         saveToKeyfile(!pedited || pedited->chmixer.enabled, "Channel Mixer", "Enabled", chmixer.enabled, keyFile);
@@ -6023,6 +6038,19 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
             assignFromKeyfile(keyFile, "Lens Blur", "Bokeh", lensBlur.bokeh, pedited->lensBlur.bokeh);
             assignFromKeyfile(keyFile, "Lens Blur", "Depth", lensBlur.depth, pedited->lensBlur.depth);
             assignFromKeyfile(keyFile, "Lens Blur", "Range", lensBlur.range, pedited->lensBlur.range);
+            if (keyFile.has_key("Lens Blur", "Model")) {
+                assignFromKeyfile(keyFile, "Lens Blur", "Model", lensBlur.model, pedited->lensBlur.model);
+            } else if (keyFile.has_key("Lens Blur", "Enabled") || keyFile.has_key("Lens Blur", "Amount")) {
+                // Written before the depth model: keep the look it was saved with.
+                lensBlur.model = 1;
+                if (pedited) {
+                    pedited->lensBlur.model = true;
+                }
+            }
+            assignFromKeyfile(keyFile, "Lens Blur", "Lens", lensBlur.lens, pedited->lensBlur.lens);
+            assignFromKeyfile(keyFile, "Lens Blur", "Aperture", lensBlur.aperture, pedited->lensBlur.aperture);
+            assignFromKeyfile(keyFile, "Lens Blur", "FocusX", lensBlur.focusX, pedited->lensBlur.focusX);
+            assignFromKeyfile(keyFile, "Lens Blur", "FocusY", lensBlur.focusY, pedited->lensBlur.focusY);
         }
 
         if (keyFile.has_group("Luminance Curve")) {

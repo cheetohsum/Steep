@@ -311,6 +311,16 @@ struct LensBlurParams {
     double bokeh;          // 0-100, default 50 (bokeh boost/highlight bloom)
     int depth;             // 0-100, default 50 (focus depth)
     int range;             // 0-100, default 30 (focus transition range)
+    // 1: the original look (one blur radius cross-faded by depth or, with no
+    // depth map, by brightness). 2: per-pixel blur from the scene depth map,
+    // drawn by `lens`. A pp3 written before the key existed loads as 1.
+    int model;
+    Glib::ustring lens;    // lenscharacter id; empty = shape and cat eye above
+    double aperture;       // f-number, never wider than the lens allows
+    // Where focus was placed on the frame (0..1 of the full frame after
+    // transforms); negative = no point, `depth` is the focus distance.
+    double focusX;
+    double focusY;
 
     LensBlurParams();
 

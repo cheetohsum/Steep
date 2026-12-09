@@ -1655,6 +1655,13 @@ private:
 
         if (params.lensBlur.enabled) {
             // labView is still the whole uncropped frame here.
+#ifdef RT_AI_MASKING
+            // The depth model draws from the photo's depth map; an export
+            // estimates it here when the session has not already.
+            if (params.lensBlur.model >= 2 && params.lensBlur.amount > 0.0) {
+                ensureSceneDepth(imgsrc, params, currWB, true);
+            }
+#endif
             const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
                 imgsrc->getFileName().raw(), fw, fh, params.icm.workingProfile);
             ipf.lensBlur(labView, params.lensBlur, fw, fh, 0, 0, 1, sceneDepth.get());

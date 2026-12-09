@@ -283,6 +283,11 @@ void ParamsEdited::set(bool v)
     lensBlur.bokeh = v;
     lensBlur.depth = v;
     lensBlur.range = v;
+    lensBlur.model = v;
+    lensBlur.lens = v;
+    lensBlur.aperture = v;
+    lensBlur.focusX = v;
+    lensBlur.focusY = v;
     rgbCurves.enabled = v;
     rgbCurves.lumamode       = v;
     rgbCurves.mastercurve    = v;
@@ -1191,6 +1196,11 @@ void ParamsEdited::initFrom(const std::vector<rtengine::procparams::ProcParams>&
         lensBlur.bokeh = lensBlur.bokeh && p.lensBlur.bokeh == other.lensBlur.bokeh;
         lensBlur.depth = lensBlur.depth && p.lensBlur.depth == other.lensBlur.depth;
         lensBlur.range = lensBlur.range && p.lensBlur.range == other.lensBlur.range;
+        lensBlur.model = lensBlur.model && p.lensBlur.model == other.lensBlur.model;
+        lensBlur.lens = lensBlur.lens && p.lensBlur.lens == other.lensBlur.lens;
+        lensBlur.aperture = lensBlur.aperture && p.lensBlur.aperture == other.lensBlur.aperture;
+        lensBlur.focusX = lensBlur.focusX && p.lensBlur.focusX == other.lensBlur.focusX;
+        lensBlur.focusY = lensBlur.focusY && p.lensBlur.focusY == other.lensBlur.focusY;
 
         rgbCurves.enabled = rgbCurves.enabled && p.rgbCurves.enabled == other.rgbCurves.enabled;
         rgbCurves.lumamode = rgbCurves.lumamode && p.rgbCurves.lumamode == other.rgbCurves.lumamode;
@@ -3294,6 +3304,21 @@ void ParamsEdited::combine(rtengine::procparams::ProcParams& toEdit, const rteng
     }
     if (lensBlur.range) {
         toEdit.lensBlur.range = mods.lensBlur.range;
+    }
+    if (lensBlur.model) {
+        toEdit.lensBlur.model = mods.lensBlur.model;
+    }
+    if (lensBlur.lens) {
+        toEdit.lensBlur.lens = mods.lensBlur.lens;
+    }
+    if (lensBlur.aperture) {
+        toEdit.lensBlur.aperture = mods.lensBlur.aperture;
+    }
+    if (lensBlur.focusX) {
+        toEdit.lensBlur.focusX = mods.lensBlur.focusX;
+    }
+    if (lensBlur.focusY) {
+        toEdit.lensBlur.focusY = mods.lensBlur.focusY;
     }
 
     if (rgbCurves.enabled) {

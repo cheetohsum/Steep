@@ -582,6 +582,7 @@ ImProcCoordinator::~ImProcCoordinator()
 #ifdef RT_AI_MASKING
     // Before anything else: a mask analysis finishing now would start a pass.
     cancelAIMaskRequests(this);
+    cancelSceneDepthRequests(this);
 #endif
     {
         std::lock_guard<std::mutex> lock(fullQualityTwinMutex);
@@ -2748,7 +2749,18 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
             }
 
             if (params->lensBlur.enabled) {
-                // Only a depth map some AI mask already paid for; never estimated here.
+#ifdef RT_AI_MASKING
+                // The depth model needs the photo's depth map: asked for on
+                // the scene depth worker, and this pass draws without the
+                // blur until it lands. The original look only ever uses a
+                // map some AI mask already paid for.
+                if (params->lensBlur.model >= 2 && params->lensBlur.amount > 0.0) {
+                    requestSceneDepth(imgsrc, *params, currWB, true, this, [this]() {
+                        // Never params, so safe off the GUI thread.
+                        startProcessing(LUMINANCECURVE);
+                    });
+                }
+#endif
                 const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
                     imgsrc->getFileName().raw(), fw, fh, params->icm.workingProfile);
                 ipf.lensBlur(nprevl, params->lensBlur, fw, fh, 0, 0, std::max(scale, 1), sceneDepth.get());

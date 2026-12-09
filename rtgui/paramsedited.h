@@ -189,6 +189,11 @@ struct LensBlurParamsEdited {
     bool bokeh;
     bool depth;
     bool range;
+    bool model;
+    bool lens;
+    bool aperture;
+    bool focusX;
+    bool focusY;
 };
 
 struct RGBCurvesParamsEdited {
