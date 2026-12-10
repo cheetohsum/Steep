@@ -8,7 +8,7 @@
  *  editor does, with no GTK at all:
  *
  *    STEEP_CLI_EDIT_BENCH=<raw file>     run the bench instead of the CLI
- *    STEEP_CLI_EDIT_BENCH_TARGET=<name>  locallab (default) | chmixer |
+ *    STEEP_CLI_EDIT_BENCH_TARGET=<name>  locallab (default) | lensblur | chmixer |
  *                                        vibrance | exposure | spotsel | pan |
  *                                        wb | grain | gradient
  *    STEEP_CLI_EDIT_BENCH_STEPS=<n>      edits to time (default 30)
@@ -229,6 +229,15 @@ void applyEdit(rtengine::procparams::ProcParams& p, const std::string& target, i
         p.grain.enabled = true;
         p.grain.strength = 20 + 10 * wave;
         event = -EFFECTS;
+    } else if (target == "lensblur") {
+        // Lens Blur's Amount dragged, on a tilted plane (no depth map to
+        // wait for): every step redraws the blur. The panel's events map to
+        // RGBCURVE.
+        p.lensBlur.enabled = true;
+        p.lensBlur.model = 2;
+        p.lensBlur.focusMode = 1;
+        p.lensBlur.amount = 30 + 5 * wave;
+        event = -RGBCURVE;
     } else if (target == "gradient") {
         p.gradient.enabled = true;
         p.gradient.strength = 0.5 + 0.25 * wave;
@@ -624,7 +633,11 @@ int runHeadlessEditBench(const char* file)
         int event = rtengine::EvExpComp;
         applyEdit(*p, target, 2, event);
         seen = cropListener.count();
-        ipc->endUpdateParams(rtengine::ProcEvent(event));
+        if (event < 0) {
+            ipc->endUpdateParams(-event);
+        } else {
+            ipc->endUpdateParams(rtengine::ProcEvent(event));
+        }
         timePass(ipc, cropListener, seen, BenchClock::now());
     }
 

@@ -46,6 +46,9 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     EvLensBlurLens = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_LENS");
     EvLensBlurAperture = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_APERTURE");
     EvLensBlurFocusPoint = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_FOCUSPOINT");
+    EvLensBlurFocusMode = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_FOCUSMODE");
+    EvLensBlurPlaneAngle = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_PLANEANGLE");
+    EvLensBlurGlow = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_GLOW");
 
     auto *summaryBox = getSummaryBox();
 
@@ -145,6 +148,11 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     bokeh->setAdjusterListener(this);
     bokehContent->pack_start(*bokeh);
 
+    glow = Gtk::manage(new Adjuster(M("TP_LENSBLUR_GLOW"), 0., 100., 1., 0.));
+    glow->setAdjusterListener(this);
+    glow->set_tooltip_text(M("TP_LENSBLUR_GLOW_TOOLTIP"));
+    bokehContent->pack_start(*glow);
+
     summaryBox->pack_start(*bokehContent, Gtk::PACK_SHRINK);
 
     // --- Focus Range section (clickable header) ---
@@ -159,6 +167,15 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     // Focus content (hidden by default)
     focusContent = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
     focusContent->set_no_show_all(true);
+
+    // What decides how far out of focus each part of the picture is.
+    focusMode = Gtk::manage(new MyComboBoxText());
+    focusMode->append("0", M("TP_LENSBLUR_FOCUSMODE_DEPTH"));
+    focusMode->append("1", M("TP_LENSBLUR_FOCUSMODE_PLANE"));
+    focusMode->set_active_id("0");
+    focusMode->set_tooltip_text(M("TP_LENSBLUR_FOCUSMODE_TOOLTIP"));
+    focusModeConn = focusMode->signal_changed().connect(sigc::mem_fun(*this, &LensBlur::focusModeChanged));
+    focusContent->pack_start(*focusMode, Gtk::PACK_SHRINK);
 
     // Focus point: click or drag on the photo while the button is down.
     auto *pickRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
@@ -183,7 +200,7 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     depth->set_tooltip_text(M("TP_LENSBLUR_DEPTH_TOOLTIP"));
     focusContent->pack_start(*depth);
 
-    Gtk::Box *nearFarBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL));
+    nearFarBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL));
     Gtk::Label *nearLabel = Gtk::manage(new Gtk::Label(M("TP_LENSBLUR_NEAR")));
     nearLabel->set_halign(Gtk::ALIGN_START);
     nearLabel->get_style_context()->add_class("dim-label");
@@ -198,6 +215,11 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     range = Gtk::manage(new Adjuster(M("TP_LENSBLUR_RANGE"), 0., 100., 1., 30.));
     range->setAdjusterListener(this);
     focusContent->pack_start(*range);
+
+    planeAngle = Gtk::manage(new Adjuster(M("TP_LENSBLUR_PLANEANGLE"), -90., 90., 1., 0.));
+    planeAngle->setAdjusterListener(this);
+    planeAngle->set_tooltip_text(M("TP_LENSBLUR_PLANEANGLE_TOOLTIP"));
+    focusContent->pack_start(*planeAngle);
 
     summaryBox->pack_start(*focusContent, Gtk::PACK_SHRINK);
 
@@ -218,6 +240,11 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     dot->radius = 2;
     dot->filled = true;
     EditSubscriber::visibleGeometry.push_back(dot);
+    // The line of focus of a tilted plane.
+    Line *focusLine = new Line();
+    focusLine->datum = Geometry::IMAGE;
+    focusLine->innerLineWidth = 2;
+    EditSubscriber::visibleGeometry.push_back(focusLine);
 
     EditRectangle *frame = new EditRectangle();
     frame->datum = Geometry::IMAGE;
@@ -234,6 +261,22 @@ LensBlur::~LensBlur()
     }
     for (auto *g : mouseOverGeometry) {
         delete g;
+    }
+}
+
+bool LensBlur::planeMode() const
+{
+    return focusMode->get_active_id() == "1";
+}
+
+void LensBlur::focusModeChanged()
+{
+    updateSensitivity();
+    updateGeometry();
+    model = 2;
+    autoEnable();
+    if (listener && getEnabled()) {
+        listener->panelChanged(EvLensBlurFocusMode, focusMode->get_active_text());
     }
 }
 
@@ -257,7 +300,13 @@ void LensBlur::updateSensitivity()
         b->set_sensitive(custom);
     }
     cateye->set_sensitive(custom);
+    glow->set_sensitive(custom);
     clearFocus->set_sensitive(focusX >= 0.0 && focusY >= 0.0);
+    // A tilted plane has an angle and no focus distance.
+    const bool plane = planeMode();
+    depth->set_sensitive(!plane);
+    nearFarBox->set_sensitive(!plane);
+    planeAngle->set_sensitive(plane);
 }
 
 void LensBlur::setEditProvider(EditDataProvider *provider)
@@ -303,9 +352,20 @@ void LensBlur::updateGeometry()
 
     const bool placed = focusX >= 0.0 && focusY >= 0.0;
     const rtengine::Coord centre(static_cast<int>(focusX * imW), static_cast<int>(focusY * imH));
-    for (auto *g : visibleGeometry) {
-        static_cast<Circle*>(g)->center = centre;
-        g->setVisible(placed);
+    for (int i = 0; i < 2; ++i) {
+        static_cast<Circle*>(visibleGeometry.at(i))->center = centre;
+        visibleGeometry.at(i)->setVisible(placed);
+    }
+    {
+        // Through the focus point, or the middle of the frame, across it.
+        Line *focusLine = static_cast<Line*>(visibleGeometry.at(2));
+        const double cx = (placed ? focusX : 0.5) * imW;
+        const double cy = (placed ? focusY : 0.5) * imH;
+        const double a = planeAngle->getValue() * rtengine::RT_PI / 180.0;
+        const double reach = std::sqrt(double(imW) * imW + double(imH) * imH);
+        focusLine->begin = rtengine::Coord(static_cast<int>(cx - reach * std::cos(a)), static_cast<int>(cy - reach * std::sin(a)));
+        focusLine->end = rtengine::Coord(static_cast<int>(cx + reach * std::cos(a)), static_cast<int>(cy + reach * std::sin(a)));
+        focusLine->setVisible(planeMode());
     }
     static_cast<EditRectangle*>(mouseOverGeometry.at(0))->setXYWH(0, 0, imW, imH);
 }
@@ -430,6 +490,8 @@ void LensBlur::read(const ProcParams *pp, const ParamsEdited *pedited)
         depth->setEditedState(pedited->lensBlur.depth ? Edited : UnEdited);
         range->setEditedState(pedited->lensBlur.range ? Edited : UnEdited);
         aperture->setEditedState(pedited->lensBlur.aperture ? Edited : UnEdited);
+        glow->setEditedState(pedited->lensBlur.glow ? Edited : UnEdited);
+        planeAngle->setEditedState(pedited->lensBlur.planeAngle ? Edited : UnEdited);
         set_inconsistent(multiImage && !pedited->lensBlur.enabled);
     }
 
@@ -440,6 +502,15 @@ void LensBlur::read(const ProcParams *pp, const ParamsEdited *pedited)
     depth->setValue(pp->lensBlur.depth);
     range->setValue(pp->lensBlur.range);
     aperture->setValue(pp->lensBlur.aperture);
+    glow->setValue(pp->lensBlur.glow);
+    planeAngle->setValue(pp->lensBlur.planeAngle);
+    {
+        const bool wasBlocked = focusModeConn.block(true);
+        focusMode->set_active_id(pp->lensBlur.focusMode == 1 ? "1" : "0");
+        if (!wasBlocked) {
+            focusModeConn.block(false);
+        }
+    }
     model = pp->lensBlur.model;
     {
         const bool wasBlocked = lensConn.block(true);
@@ -480,6 +551,9 @@ void LensBlur::write(ProcParams *pp, ParamsEdited *pedited)
     pp->lensBlur.depth = depth->getValue();
     pp->lensBlur.range = range->getValue();
     pp->lensBlur.aperture = aperture->getValue();
+    pp->lensBlur.glow = glow->getValue();
+    pp->lensBlur.planeAngle = planeAngle->getValue();
+    pp->lensBlur.focusMode = planeMode() ? 1 : 0;
     pp->lensBlur.lens = lens->get_active_id();
     pp->lensBlur.focusX = focusX;
     pp->lensBlur.focusY = focusY;
@@ -500,6 +574,9 @@ void LensBlur::write(ProcParams *pp, ParamsEdited *pedited)
         pedited->lensBlur.depth = depth->getEditedState();
         pedited->lensBlur.range = range->getEditedState();
         pedited->lensBlur.aperture = aperture->getEditedState();
+        pedited->lensBlur.glow = glow->getEditedState();
+        pedited->lensBlur.planeAngle = planeAngle->getEditedState();
+        pedited->lensBlur.focusMode = true;
         pedited->lensBlur.lens = true;
         pedited->lensBlur.focusX = true;
         pedited->lensBlur.focusY = true;
@@ -516,6 +593,8 @@ void LensBlur::setDefaults(const ProcParams *defParams, const ParamsEdited *pedi
     depth->setDefault(defParams->lensBlur.depth);
     range->setDefault(defParams->lensBlur.range);
     aperture->setDefault(defParams->lensBlur.aperture);
+    glow->setDefault(defParams->lensBlur.glow);
+    planeAngle->setDefault(defParams->lensBlur.planeAngle);
 
     if (pedited) {
         amount->setDefaultEditedState(pedited->lensBlur.amount ? Edited : UnEdited);
@@ -524,6 +603,8 @@ void LensBlur::setDefaults(const ProcParams *defParams, const ParamsEdited *pedi
         depth->setDefaultEditedState(pedited->lensBlur.depth ? Edited : UnEdited);
         range->setDefaultEditedState(pedited->lensBlur.range ? Edited : UnEdited);
         aperture->setDefaultEditedState(pedited->lensBlur.aperture ? Edited : UnEdited);
+        glow->setDefaultEditedState(pedited->lensBlur.glow ? Edited : UnEdited);
+        planeAngle->setDefaultEditedState(pedited->lensBlur.planeAngle ? Edited : UnEdited);
     } else {
         amount->setDefaultEditedState(Irrelevant);
         cateye->setDefaultEditedState(Irrelevant);
@@ -531,14 +612,19 @@ void LensBlur::setDefaults(const ProcParams *defParams, const ParamsEdited *pedi
         depth->setDefaultEditedState(Irrelevant);
         range->setDefaultEditedState(Irrelevant);
         aperture->setDefaultEditedState(Irrelevant);
+        glow->setDefaultEditedState(Irrelevant);
+        planeAngle->setDefaultEditedState(Irrelevant);
     }
 }
 
 void LensBlur::adjusterChanged(Adjuster *a, double newval)
 {
-    if (a == aperture) {
-        // Only the depth model has an aperture.
+    if (a == aperture || a == glow || a == planeAngle) {
+        // Only the depth model has these.
         model = 2;
+    }
+    if (a == planeAngle) {
+        updateGeometry();
     }
     autoEnable();
     if (listener && getEnabled()) {
@@ -554,6 +640,10 @@ void LensBlur::adjusterChanged(Adjuster *a, double newval)
             listener->panelChanged(EvLensBlurRange, a->getTextValue());
         } else if (a == aperture) {
             listener->panelChanged(EvLensBlurAperture, Glib::ustring("f/") + a->getTextValue());
+        } else if (a == glow) {
+            listener->panelChanged(EvLensBlurGlow, a->getTextValue());
+        } else if (a == planeAngle) {
+            listener->panelChanged(EvLensBlurPlaneAngle, a->getTextValue());
         }
     }
 }
@@ -609,4 +699,6 @@ void LensBlur::setBatchMode(bool batchMode)
     depth->showEditedCB();
     range->showEditedCB();
     aperture->showEditedCB();
+    glow->showEditedCB();
+    planeAngle->showEditedCB();
 }

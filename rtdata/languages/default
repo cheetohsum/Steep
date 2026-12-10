@@ -1942,6 +1942,9 @@ HISTORY_MSG_LENSBLUR_RANGE;Lens blur - Range
 HISTORY_MSG_LENSBLUR_LENS;Lens blur - Lens
 HISTORY_MSG_LENSBLUR_APERTURE;Lens blur - Aperture
 HISTORY_MSG_LENSBLUR_FOCUSPOINT;Lens blur - Focus point
+HISTORY_MSG_LENSBLUR_FOCUSMODE;Lens blur - Focus from
+HISTORY_MSG_LENSBLUR_PLANEANGLE;Lens blur - Plane angle
+HISTORY_MSG_LENSBLUR_GLOW;Lens blur - Glow
 HISTORY_MSG_DEFRINGE_PURPLE_AMOUNT;Defringe - Purple amount
 HISTORY_MSG_DEFRINGE_PURPLE_HUE_LOW;Defringe - Purple hue low
 HISTORY_MSG_DEFRINGE_PURPLE_HUE_HIGH;Defringe - Purple hue high
@@ -4079,6 +4082,14 @@ TP_LENSBLUR_PICKFOCUS_TOOLTIP;Click or drag on the photo to place focus there. T
 TP_LENSBLUR_CLEARFOCUS;Clear
 TP_LENSBLUR_CLEARFOCUS_TOOLTIP;Remove the focus point; Focus Depth decides again.
 TP_LENSBLUR_FOCUSPOINT_NONE;None
+TP_LENSBLUR_FOCUSMODE_DEPTH;Scene depth
+TP_LENSBLUR_FOCUSMODE_PLANE;Tilted plane (miniature)
+TP_LENSBLUR_FOCUSMODE_TOOLTIP;Scene depth: each part of the photo is blurred by its distance from the focus distance, on the photo's depth map.
+Tilted plane: a tilt lens. Sharp along a line through the focus point (the middle of the frame without one), blur growing with distance from the line, with the far side behind focus. Needs no depth map.
+TP_LENSBLUR_PLANEANGLE;Plane angle
+TP_LENSBLUR_PLANEANGLE_TOOLTIP;Tilted plane only: angle of the line of focus. 0 is a level band across the frame.
+TP_LENSBLUR_GLOW;Glow
+TP_LENSBLUR_GLOW_TOOLTIP;The veil a fast lens lays around bright things wide open. Custom lens only: a named lens brings its own, and loses it when stopped down.
 TP_LOCALLAB_ACTIV;Luminance only
 TP_LOCALLAB_ACTIVSPOT;Enable spot
 TP_LOCALLAB_ADJ;Equalizer color

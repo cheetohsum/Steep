@@ -11,7 +11,10 @@ the depth model promises:
   5. each lens character draws its signature disc;
   6. a pp3 written before the Model key renders as the old binary did;
   7. a coarse, misplaced depth edge is put back on the picture's edge;
-  8. the blur is applied to scene light, before exposure and the curves.
+  8. the blur is applied to scene light, before exposure and the curves;
+  9. colour fringe is a graded tint, not a hard ring;
+ 10. a tilted focus plane blurs by distance from a line, with no depth map;
+ 11. focus glow lays a halo around a light in focus and keeps its energy.
 
 Run after ANY change to rtengine/iplensblur.cc, rtengine/lenscharacter.h or
 the pp3 load/save of [Lens Blur].
@@ -304,6 +307,66 @@ d0, f0 = disc_level(0)
 d2, f2 = disc_level(2)
 check("two stops of exposure lift the disc four-fold (blur is on scene light)", abs(d2 / max(d0, 1e-9) - 4.0) < 0.8,
       "disc above background: %.4f -> %.4f (x%.2f); background x%.2f" % (d0, d2, d2 / max(d0, 1e-9), f2 / max(f0, 1e-9)))
+
+# --- 9: colour fringe is a graded tint, not a hard ring ----------------------
+# A large clipped light far behind focus, drawn by the lens with the most
+# longitudinal colour. Around its disc green may lead red and blue, but as a
+# ramp: nowhere a pixel that is fully lit in green and unlit in red.
+big = np.full((H, W, 3), 4, np.float64)
+big[H // 2 - 30:H // 2 + 31, W // 2 - 30:W // 2 + 31] = 255
+big_png = write_png("big.png", big)
+far_all = write_pgm("far_all.pgm", np.ones((H, W)))
+focus_none = blur_pp3("fringe.pp3", amount=100, lens="canon-ef-85-1.2l", aperture=1.2, bokeh=50)
+fr = linear(render(focus_none, big_png, "fringe", far_all))
+peak = fr[..., 1].max()
+excess = (fr[..., 1] - 0.5 * (fr[..., 0] + fr[..., 2])) / max(peak, 1e-9)
+check("fringe: green leads red and blue around a far light", excess.max() > 0.02, "largest green excess %.3f of the light" % excess.max())
+check("...as a tint, never a hard pure-green ring", excess.max() < 0.45, "largest green excess %.3f of the light" % excess.max())
+ring = excess[H // 2] > 0.5 * excess.max()
+runs = np.diff(np.nonzero(np.diff(np.concatenate(([0], ring.astype(int), [0]))))[0])[::2]
+check("...and wide enough to be a gradient", len(runs) > 0 and runs.max() >= 3, "widest tinted stretch %d px" % (runs.max() if len(runs) else 0))
+
+# --- 10: tilted focus plane: no depth map, sharp along a line ----------------
+# Fine vertical stripes over the frame. Plane mode, line through the middle:
+# the middle row keeps its pixels, rows above and below lose their contrast,
+# and equally (the plane is symmetric in blur size).
+stripes2 = np.where((np.arange(W) // 2) % 2 == 0, 30, 200)
+plane_png = write_png("plane.png", np.repeat(np.repeat(stripes2[None, :, None], H, axis=0), 3, axis=2))
+plane_off = render(OFF, plane_png, "plane_off")
+plane_extra = "FocusMode=1" + chr(10) + "PlaneAngle=0" + chr(10)
+plane = render(blur_pp3("plane.pp3", amount=60, rng=10, extra=plane_extra), plane_png, "plane_on")
+
+
+def row_contrast(img, y):
+    row = linear(img)[y, W // 4:3 * W // 4, 1]
+    return row.max() - row.min()
+
+
+c_mid, c_top, c_bottom = (row_contrast(plane, y) for y in (H // 2, 12, H - 13))
+c_full = row_contrast(plane_off, H // 2)
+check("tilted plane: the line of focus keeps its exact pixels", np.array_equal(plane[H // 2 - 2:H // 2 + 3], plane_off[H // 2 - 2:H // 2 + 3]))
+check("...blur grows away from it, without a depth map", c_top < 0.3 * c_full and c_bottom < 0.3 * c_full,
+      "stripe contrast top %.3f, middle %.3f, bottom %.3f of %.3f" % (c_top, c_mid, c_bottom, c_full))
+check("...the same on both sides", abs(c_top - c_bottom) < 0.05 * c_full)
+turned = render(blur_pp3("plane90.pp3", amount=60, rng=10, extra="FocusMode=1" + chr(10) + "PlaneAngle=90" + chr(10)),
+                plane_png, "plane90")
+check("...and the line turns with the angle", np.array_equal(turned[20:H - 20, W // 2 - 1:W // 2 + 2], plane_off[20:H - 20, W // 2 - 1:W // 2 + 2])
+      and (linear(turned)[H // 2, 10:60, 1].max() - linear(turned)[H // 2, 10:60, 1].min()) < 0.3 * c_full)
+
+# --- 11: focus glow: a veil around what is bright and in focus ---------------
+# One light, everything at the focus distance: nothing is out of focus, so a
+# lens without glow changes nothing and one with glow lays a faint halo.
+glow_extra = "Glow=100" + chr(10)
+none_far = write_pgm("near_all.pgm", np.zeros((H, W)))
+g_on = linear(render(blur_pp3("glow.pp3", amount=50, extra=glow_extra), light_png, "glow_on", none_far))[..., 1]
+g_off = linear(render(blur_pp3("glow0.pp3", amount=50), light_png, "glow_off", none_far))[..., 1]
+g_plain = linear(render(OFF, light_png, "glow_plain"))[..., 1]
+cy, cx = H // 2, W // 2
+check("no glow: a picture wholly in focus is untouched", np.array_equal(g_off, g_plain))
+check("glow: a halo beside a light in focus", g_on[cy, cx + 7] > g_plain[cy, cx + 7] * 1.2,
+      "7 px from the light: %.5f, without %.5f" % (g_on[cy, cx + 7], g_plain[cy, cx + 7]))
+check("...that keeps the light's core", g_on[cy, cx] > 0.6 * g_plain[cy, cx])
+check("...and its energy", abs(g_on.sum() / g_plain.sum() - 1.0) < 0.03, "ratio %.4f" % (g_on.sum() / g_plain.sum()))
 
 # --- 6: the original look is untouched ---------------------------------------
 legacy = write_pp3("legacy.pp3", "[Lens Blur]\nEnabled=true\nAmount=30\nShape=6blade\nCatEye=20\nBokeh=50\nDepth=50\nRange=30\n")

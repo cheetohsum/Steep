@@ -2055,7 +2055,7 @@ void ToolPanelCoordinator::setGlobalOnlyToolsSensitive(bool sensitive)
     const Glib::ustring why = sensitive ? Glib::ustring() : M("MASK_GLOBAL_ONLY_TOOL_TOOLTIP");
     for (ToolPanel* panel : std::initializer_list<ToolPanel*>{
              hsvequalizer, pointcolor, rgbcurves, dirpyrdenoise, aidenoise, preprocess,
-             lighteffects, pcvignette, tiltshift, filmPresets, doubleExposure}) {
+             lighteffects, pcvignette, lensblur, tiltshift, filmPresets, doubleExposure}) {
         auto* foldable = dynamic_cast<FoldableToolPanel*>(panel);
         if (foldable && foldable->getExpander()) {
             foldable->getExpander()->set_sensitive(sensitive);
@@ -2992,6 +2992,7 @@ void ToolPanelCoordinator::populateEditPanel()
         addLabelledEffect(nullptr, grain, true);
         addLabelledEffect(nullptr, lighteffects, false);
         addLabelledEffect("TP_PCVIGNETTE_LABEL", pcvignette, true);
+        addLabelledEffect("TP_LENSBLUR_LABEL", lensblur, true);
         addLabelledEffect("TP_TILTSHIFT_LABEL", tiltshift, true);
         addLabelledEffect("TP_FILMPRESETS_LABEL", filmPresets, true);
         addLabelledEffect("TP_DOUBLEEXPOSURE_LABEL", doubleExposure, true);
@@ -3094,8 +3095,6 @@ void ToolPanelCoordinator::populateEditPanel()
     defringe->setFlatMode(true);
     addPanel(calibrationGroup->getContentBox(), lensProf, 1);
     lensProf->setFlatMode(true);
-    addPanel(calibrationGroup->getContentBox(), lensblur, 1);
-    lensblur->setFlatMode(true);
 
     // --- Reset callbacks for each group ---
     lightGroup->setResetCallback([this]() {
@@ -3115,7 +3114,7 @@ void ToolPanelCoordinator::populateEditPanel()
     });
 
     effectsGroup->setResetCallback([this]() {
-        resetGroupToNeutral({texture, clarity, grain, lighteffects, tiltshift, pcvignette,
+        resetGroupToNeutral({texture, clarity, grain, lighteffects, lensblur, tiltshift, pcvignette,
                              filmPresets, doubleExposure, softlight}, effectsStrip_);
     });
 
@@ -6452,7 +6451,7 @@ std::vector<ToolPanel*> ToolPanelCoordinator::groupToolPanels() const
         // Detail
         sharpening, dirpyrdenoise, dehaze,
         // Effects
-        texture, clarity, grain, lighteffects, tiltshift, pcvignette,
+        texture, clarity, grain, lighteffects, lensblur, tiltshift, pcvignette,
         filmPresets, doubleExposure, softlight,
         // Spot removal
         spot,
@@ -6606,6 +6605,7 @@ void ToolPanelCoordinator::updateResetButtons(const ProcParams* written)
                      || !(current.clarity == n.clarity)
                      || !(current.grain == n.grain)
                      || !(current.lightEffects == n.lightEffects)
+                     || !(current.lensBlur == n.lensBlur)
                      || !(current.tiltShift == n.tiltShift)
                      || !(current.pcvignette == n.pcvignette)
                      || !(current.filmPresets == n.filmPresets)

@@ -778,7 +778,10 @@ LensBlurParams::LensBlurParams():
     lens(),
     aperture(1.4),
     focusX(-1.0),
-    focusY(-1.0)
+    focusY(-1.0),
+    focusMode(0),
+    planeAngle(0.0),
+    glow(0.0)
 {
 }
 
@@ -796,7 +799,10 @@ bool LensBlurParams::operator==(const LensBlurParams &other) const
         && lens == other.lens
         && aperture == other.aperture
         && focusX == other.focusX
-        && focusY == other.focusY;
+        && focusY == other.focusY
+        && focusMode == other.focusMode
+        && planeAngle == other.planeAngle
+        && glow == other.glow;
 }
 
 bool LensBlurParams::operator!=(const LensBlurParams &other) const
@@ -4425,6 +4431,9 @@ int ProcParams::save(const Glib::ustring& fname, const Glib::ustring& fname2, bo
         saveToKeyfile(!pedited || pedited->lensBlur.aperture, "Lens Blur", "Aperture", lensBlur.aperture, keyFile);
         saveToKeyfile(!pedited || pedited->lensBlur.focusX, "Lens Blur", "FocusX", lensBlur.focusX, keyFile);
         saveToKeyfile(!pedited || pedited->lensBlur.focusY, "Lens Blur", "FocusY", lensBlur.focusY, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.focusMode, "Lens Blur", "FocusMode", lensBlur.focusMode, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.planeAngle, "Lens Blur", "PlaneAngle", lensBlur.planeAngle, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.glow, "Lens Blur", "Glow", lensBlur.glow, keyFile);
 
 // Channel mixer
         saveToKeyfile(!pedited || pedited->chmixer.enabled, "Channel Mixer", "Enabled", chmixer.enabled, keyFile);
@@ -6053,6 +6062,9 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
             assignFromKeyfile(keyFile, "Lens Blur", "Aperture", lensBlur.aperture, pedited->lensBlur.aperture);
             assignFromKeyfile(keyFile, "Lens Blur", "FocusX", lensBlur.focusX, pedited->lensBlur.focusX);
             assignFromKeyfile(keyFile, "Lens Blur", "FocusY", lensBlur.focusY, pedited->lensBlur.focusY);
+            assignFromKeyfile(keyFile, "Lens Blur", "FocusMode", lensBlur.focusMode, pedited->lensBlur.focusMode);
+            assignFromKeyfile(keyFile, "Lens Blur", "PlaneAngle", lensBlur.planeAngle, pedited->lensBlur.planeAngle);
+            assignFromKeyfile(keyFile, "Lens Blur", "Glow", lensBlur.glow, pedited->lensBlur.glow);
         }
 
         if (keyFile.has_group("Luminance Curve")) {

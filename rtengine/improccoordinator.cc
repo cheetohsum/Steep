@@ -1868,10 +1868,12 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
 #ifdef RT_AI_MASKING
             // The map is asked for on the scene depth worker; passes draw
             // without the blur until it lands.
-            requestSceneDepth(imgsrc, *params, currWB, true, this, [this]() {
-                // Never params, so safe off the GUI thread.
-                startProcessing(RGBCURVE);
-            });
+            if (ImProcFunctions::lensBlurSceneNeedsDepth(params->lensBlur)) {
+                requestSceneDepth(imgsrc, *params, currWB, true, this, [this]() {
+                    // Never params, so safe off the GUI thread.
+                    startProcessing(RGBCURVE);
+                });
+            }
 #endif
             const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
                 imgsrc->getFileName().raw(), fw, fh, params->icm.workingProfile);

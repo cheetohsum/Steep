@@ -322,6 +322,13 @@ struct LensBlurParams {
     // transforms); negative = no point, `depth` is the focus distance.
     double focusX;
     double focusY;
+    // 0: blur from the scene depth map. 1: a tilted focus plane (tilt lens,
+    // miniature look): sharp along a line through the focus point (the
+    // frame centre without one) at planeAngle, blur growing with distance
+    // from it. Needs no depth map.
+    int focusMode;
+    double planeAngle;     // degrees, 0 = a horizontal band, -90..90
+    double glow;           // 0-100: wide-open veil, when no lens is chosen
 
     LensBlurParams();
 

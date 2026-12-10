@@ -36,8 +36,14 @@ private:
     Adjuster *depth;
     Adjuster *range;
     Adjuster *aperture;
+    Adjuster *glow;
+    Adjuster *planeAngle;
     MyComboBoxText *lens;
     sigc::connection lensConn;
+    // "0": blur from the scene depth map. "1": a tilted focus plane.
+    MyComboBoxText *focusMode;
+    sigc::connection focusModeConn;
+    Gtk::Box *nearFarBox;
 
     // Focus point on the canvas: placed by clicking or dragging on the
     // photo while `pickFocus` is down. Negative = none (the Focus distance
@@ -77,11 +83,16 @@ private:
     rtengine::ProcEvent EvLensBlurLens;
     rtengine::ProcEvent EvLensBlurAperture;
     rtengine::ProcEvent EvLensBlurFocusPoint;
+    rtengine::ProcEvent EvLensBlurFocusMode;
+    rtengine::ProcEvent EvLensBlurPlaneAngle;
+    rtengine::ProcEvent EvLensBlurGlow;
 
     void shapeToggled(Gtk::ToggleButton *btn, const Glib::ustring &shapeName);
     void toggleBokeh();
     void toggleFocus();
     void lensChanged();
+    void focusModeChanged();
+    bool planeMode() const;
     void pickToggled();
     void clearFocusPoint();
     void setFocusPoint(double x, double y, bool notify);

@@ -17,7 +17,9 @@
  */
 
 #include "improcfun.h"
+#include "array2D.h"
 #include "color.h"
+#include "gauss.h"
 #include "imagefloat.h"
 #include "labimage.h"
 #include "lenscharacter.h"
@@ -385,6 +387,7 @@ void legacyLensBlur(LabImage *lab, const LensBlurParams &params, int fw, int fh,
 // spreads the energy it had before the curve's shoulder flattened it.
 
 constexpr float kLayerGatherRadius = 7.f;
+constexpr float kLayerGatherMax = 20.f;
 constexpr int kZonesX = 12;
 constexpr int kZonesY = 8;
 constexpr int kBandRows = 64;
@@ -393,7 +396,8 @@ struct LensTap {
     int dx;
     int dy;
     float w;    // green kernel (also the weight and the coverage)
-    float wc;   // red and blue kernel: differs under longitudinal colour
+    float wc;   // red and blue kernel: differs under longitudinal colour.
+                // Scaled to the green kernel's total, so both add up alike.
 };
 
 // Weight of the aperture at (px, py) cells from the disc's centre.
@@ -463,7 +467,9 @@ float apertureWeight(float px, float py, float radius, const lenscharacter::Trai
 
 // The disc of one layer at one place in the frame. (hx, hy) points from the
 // frame centre to that place, length 1 at the corner; `back` is behind focus.
-std::vector<LensTap> lensKernel(float radius, const lenscharacter::Traits &t, bool back, float hx, float hy)
+// `fringeGain` (0..1) scales the colour fringe: see compositeLayer.
+std::vector<LensTap> lensKernel(float radius, const lenscharacter::Traits &t, bool back, float hx, float hy,
+                                float fringeGain)
 {
     std::vector<LensTap> taps;
 
@@ -478,26 +484,57 @@ std::vector<LensTap> lensKernel(float radius, const lenscharacter::Traits &t, bo
     const float shiftY = shift * hy;
     // Longitudinal colour: behind focus green focuses longer, so its disc is
     // the larger and rims the highlight green; in front it is the smaller.
-    const float colourScale = 1.f - 0.07f * t.fringe * (back ? 1.f : -1.f);
-    const float reach = radius * std::max(1.f, colourScale) + 0.5f * std::sqrt(shiftX * shiftX + shiftY * shiftY);
+    //
+    // Red and blue are not one wavelength each: their discs are a spread of
+    // sizes from green's own to twice the mean difference. Two hard discs
+    // of different size leave a hard ring of pure green around every bright
+    // edge; the spread gives the graded tint a lens does.
+    const float colourShift = 0.07f * t.fringe * fringeGain * (back ? -1.f : 1.f);
+    constexpr int kSpread = 5;
+    const float reach = radius * std::max(1.f, 1.f + 2.f * colourShift)
+                        + 0.5f * std::sqrt(shiftX * shiftX + shiftY * shiftY);
     const int extent = static_cast<int>(std::ceil(reach + 1.f));
-    const bool fringed = std::fabs(colourScale - 1.f) > 1e-3f;
+    const bool fringed = std::fabs(colourShift) > 1e-4f;
+    double total = 0.0;
+    double totalColour = 0.0;
 
     for (int dy = -extent; dy <= extent; ++dy) {
         for (int dx = -extent; dx <= extent; ++dx) {
             const float w = apertureWeight(dx, dy, radius, t, edge, shiftX, shiftY);
-            const float wc = fringed
-                ? apertureWeight(dx / colourScale, dy / colourScale, radius, t, edge, shiftX, shiftY)
-                : w;
+            float wc = w;
+
+            if (fringed) {
+                wc = 0.f;
+
+                for (int k = 0; k < kSpread; ++k) {
+                    const float scale = 1.f + colourShift * (2.f * (k + 0.5f) / kSpread);
+                    // The same light over a disc of another size.
+                    wc += apertureWeight(dx / scale, dy / scale, radius, t, edge, shiftX, shiftY) / (scale * scale);
+                }
+
+                wc /= kSpread;
+            }
 
             if (w > 0.f || wc > 0.f) {
                 taps.push_back({dx, dy, w, wc});
+                total += w;
+                totalColour += wc;
             }
         }
     }
 
-    if (taps.empty()) {
+    if (taps.empty() || total <= 0.0) {
+        taps.clear();
         taps.push_back({0, 0, 1.f, 1.f});
+        return taps;
+    }
+
+    if (fringed && totalColour > 0.0) {
+        const float norm = static_cast<float>(total / totalColour);
+
+        for (LensTap &tap : taps) {
+            tap.wc *= norm;
+        }
     }
 
     return taps;
@@ -557,10 +594,33 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
     const int H = f.H;
     const float radius = std::fabs(layer.centre);
     const bool back = layer.centre >= 0.f;
-    const int factor = std::max(1, static_cast<int>(std::ceil(radius / kLayerGatherRadius)));
+    // Cells across the disc's radius. The rim of a disc is as soft as one
+    // cell, so a large disc on a fixed seven cells shows a blocky, woolly
+    // outline at full size. The work per layer goes with cells^4 / radius^2:
+    // letting the cells grow with the root of the radius keeps it level
+    // while a large disc gets a crisp edge.
+    //
+    // A reduced preview (fit zoom) shows each of its pixels smaller than a
+    // screen pixel's worth of the photo: it gets by on coarser cells, which
+    // is what keeps a drag of the blur's own sliders moving. At 1:1 and in
+    // export the full count is used.
+    const bool reduced = f.scale >= 1.99;
+    const float gather = whole ? kLayerGatherRadius
+        : reduced ? std::max(4.5f, std::min(12.f, 1.6f * std::sqrt(radius)))
+        : std::max(kLayerGatherRadius, std::min(kLayerGatherMax, 2.25f * std::sqrt(radius)));
+    const int factor = std::max(1, static_cast<int>(std::ceil(radius / gather)));
     const int sw = (W + factor - 1) / factor;
     const int sh = (H + factor - 1) / factor;
     const float smallRadius = radius / factor;
+
+    // The colour fringe is a difference in disc size of a few percent. On a
+    // disc so small that this is under a pixel of the photograph there is
+    // no fringe to see, only single pixels of the layer tinted green or
+    // magenta along every depth edge: it comes in between half a pixel and
+    // a pixel and a half. In pixels of the full frame, so a reduced preview
+    // and the export agree on which discs have one.
+    const float fringeGain = whole ? 0.f
+        : rtengine::LIM01(static_cast<float>(0.07 * f.traits->fringe * radius * f.scale) - 0.5f);
 
     // One kernel per zone of the frame when the disc changes with position.
     const bool zoned = !whole && f.traits->catEye > 0.02f && smallRadius >= 1.5f;
@@ -572,12 +632,23 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
     const lenscharacter::Traits plain;
     int extent = 0;
 
+    // Drawing the kernels is real work with a cat eye (one per zone, each a
+    // few thousand aperture evaluations): spread over the threads.
+#ifdef _OPENMP
+    #pragma omp parallel for collapse(2) schedule(dynamic, 1) if (zoned)
+#endif
     for (int zy = 0; zy < zonesY; ++zy) {
         for (int zx = 0; zx < zonesX; ++zx) {
             const float hx = zoned ? static_cast<float>(((zx + 0.5) / zonesX - 0.5) * f.fullW / halfDiagonal) : 0.f;
             const float hy = zoned ? static_cast<float>(((zy + 0.5) / zonesY - 0.5) * f.fullH / halfDiagonal) : 0.f;
+            kernels[static_cast<size_t>(zy) * zonesX + zx] = lensKernel(smallRadius, whole ? plain : *f.traits, back, hx, hy,
+                                                                        fringeGain);
+        }
+    }
+
+    for (int zy = 0; zy < zonesY; ++zy) {
+        for (int zx = 0; zx < zonesX; ++zx) {
             auto &taps = kernels[static_cast<size_t>(zy) * zonesX + zx];
-            taps = lensKernel(smallRadius, whole ? plain : *f.traits, back, hx, hy);
             auto &offs = offsets[static_cast<size_t>(zy) * zonesX + zx];
             offs.reserve(taps.size());
 
@@ -723,7 +794,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                     const size_t zone = static_cast<size_t>(zoneRow + zoneOfColumn[gx]);
                     const auto &taps = kernels[zone];
                     const float *centre = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 5];
-                    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f, awc = 0.f, am = 0.f, tw = 0.f;
+                    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f, am = 0.f, tw = 0.f;
 
                     if (rowInside && gx >= extent && gx < sw - extent) {
                         const auto &offs = offsets[zone];
@@ -736,7 +807,6 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                             ay += w * p[1];
                             az += wc * p[2];
                             aw += w * p[3];
-                            awc += wc * p[3];
                             am += w * p[4];
                             tw += w;
                         }
@@ -756,7 +826,6 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                             ay += t.w * p[1];
                             az += t.wc * p[2];
                             aw += t.w * p[3];
-                            awc += t.wc * p[3];
                             am += t.w * p[4];
                             tw += t.w;
                         }
@@ -764,15 +833,18 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
 
                     // No pixel of the layer within reach: nothing to show
                     // here, whatever the layer would cover.
-                    if (tw <= 0.f || aw <= 1e-9f * tw || awc <= 0.f) {
+                    if (tw <= 0.f || aw <= 1e-9f * tw) {
                         continue;
                     }
 
+                    // All three over green's weight: where red and blue
+                    // reach less of a light than green does they are that
+                    // much darker, not full strength or absent.
                     const float cover = std::min(1.f, am / tw);
                     float *o = &blurred[(static_cast<size_t>(gy - b0) * sw + gx) * 4];
-                    o[0] = cover * ax / awc;
+                    o[0] = cover * ax / aw;
                     o[1] = cover * ay / aw;
-                    o[2] = cover * az / awc;
+                    o[2] = cover * az / aw;
                     o[3] = cover;
                 }
             }
@@ -1039,8 +1111,43 @@ constexpr float DepthReader::kStep;
 constexpr float DepthReader::kInvColour2;
 constexpr float DepthReader::kInvSpace2;
 
+// Focus glow: spherical aberration wide open lays a faint, wide copy of the
+// picture over the sharp one. On scene light, so it only shows around what
+// is bright, as it does on film.
+void focusGlow(Imagefloat *img, float glow, double diagonal)
+{
+    const float mix = 0.35f * std::min(1.f, glow);
+    const double sigma = 0.004 * diagonal;
+
+    if (mix < 0.004f || sigma < 0.6) {
+        return;
+    }
+
+    const int W = img->getWidth();
+    const int H = img->getHeight();
+    array2D<float> veil(W, H);
+    float **const channels[3] = {img->r.ptrs, img->g.ptrs, img->b.ptrs};
+
+    for (float **channel : channels) {
+        gaussianBlur(channel, veil, W, H, sigma);
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int y = 0; y < H; ++y) {
+            float *row = channel[y];
+            const float *v = veil[y];
+
+            for (int x = 0; x < W; ++x) {
+                row[x] += mix * (v[x] - row[x]);
+            }
+        }
+    }
+}
+
+// `depth` may be null when the focus is a tilted plane.
 bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams &params, double expcomp,
-                   int fw, int fh, int originX, int originY, double scale, const PartnerDepth &depth)
+                   int fw, int fh, int originX, int originY, double scale, const PartnerDepth *depth)
 {
     const int W = src->getWidth();
     const int H = src->getHeight();
@@ -1051,7 +1158,10 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
     const lenscharacter::Character *lens = lenscharacter::find(params.lens.raw());
     const lenscharacter::Traits traits = lens
         ? lenscharacter::traitsOf(*lens, params.aperture)
-        : lenscharacter::genericTraits(bladeCount(params.shape), params.cateye / 100.0, params.aperture);
+        : lenscharacter::genericTraits(bladeCount(params.shape), params.cateye / 100.0, params.aperture,
+                                       params.glow / 100.0);
+    const bool plane = params.focusMode == 1;
+    const double diagonal = std::sqrt(fullW * fullW + fullH * fullH);
 
     // Radius of a point at infinity with focus on the nearest thing, in
     // pixels of this buffer.
@@ -1062,21 +1172,47 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
         return false;
     }
 
-    float uFocus = lenscharacter::inverseDistance(params.depth / 100.f, depth.farRatio);
-
-    if (params.focusX >= 0.0 && params.focusY >= 0.0) {
-        focusAtPoint(depth, params.focusX * fullW, params.focusY * fullH, uFocus);
+    if (!plane && (!depth || !depth->valid())) {
+        return false;
     }
 
-    // The level exposure compensation will bring to white.
-    const float white = static_cast<float>(65535.0 / std::pow(2.0, std::max(-8.0, std::min(8.0, expcomp))));
+    const bool pointed = params.focusX >= 0.0 && params.focusY >= 0.0;
+    float uFocus = 0.f;
+
+    if (!plane) {
+        uFocus = lenscharacter::inverseDistance(params.depth / 100.f, depth->farRatio);
+
+        if (pointed) {
+            focusAtPoint(*depth, params.focusX * fullW, params.focusY * fullH, uFocus);
+        }
+    }
+
+    // Tilted plane: the line of focus runs through the focus point, or the
+    // middle of the frame.
+    const double lineX = (pointed ? params.focusX : 0.5) * fullW;
+    const double lineY = (pointed ? params.focusY : 0.5) * fullH;
+    // lenscharacter::planeOffset, with its trigonometry taken out of the loop.
+    const double planeSin = std::sin(params.planeAngle * RT_PI / 180.0);
+    const double planeCos = std::cos(params.planeAngle * RT_PI / 180.0);
+    const double planeScale = 1.0 / std::max(1.0, 0.5 * diagonal);
+
+    // White is where the data clips, whatever exposure compensation does to
+    // it afterwards: the highlight boost is for light the file could not
+    // hold. Nothing here depends on the tone settings, so an exposure drag
+    // reuses the blurred image instead of drawing it again.
+    (void)expcomp;
+    const float white = 65535.f;
     static const bool noRefine = []() {
         // Verification switch: STEEP_LENSBLUR_NO_REFINE=1 reads the depth
         // map by plain interpolation, as before the edge refinement.
         const char *const value = std::getenv("STEEP_LENSBLUR_NO_REFINE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    const DepthReader reader(depth, *src, fullW, fullH, originX, originY, s, white, !noRefine);
+    std::unique_ptr<DepthReader> reader;
+
+    if (!plane) {
+        reader.reset(new DepthReader(*depth, *src, fullW, fullH, originX, originY, s, white, !noRefine));
+    }
 
     const float tolerance = lenscharacter::toleranceOf(params.range);
     std::vector<float> coc(static_cast<size_t>(W) * H);
@@ -1093,11 +1229,21 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
         const float *b = src->b(y);
 
         for (int x = 0; x < W; ++x) {
-            const float d = reader.at(x, y, r[x], g[x], b[x]);
-            // What the estimator could not see stays as it is.
-            const float c = d < 0.f
-                ? 0.f
-                : maxRadius * lenscharacter::signedBlur(lenscharacter::inverseDistance(d, depth.farRatio), uFocus, tolerance);
+            float c;
+
+            if (plane) {
+                // The far side of the line is behind focus.
+                const float offset = static_cast<float>(
+                    ((originX + x * s - lineX) * planeSin - (originY + y * s - lineY) * planeCos) * planeScale);
+                c = maxRadius * lenscharacter::signedBlur(-offset, 0.f, tolerance);
+            } else {
+                const float d = reader->at(x, y, r[x], g[x], b[x]);
+                // What the estimator could not see stays as it is.
+                c = d < 0.f
+                    ? 0.f
+                    : maxRadius * lenscharacter::signedBlur(lenscharacter::inverseDistance(d, depth->farRatio), uFocus, tolerance);
+            }
+
             row[x] = c;
             nearest = std::min(nearest, c);
             farthest = std::max(farthest, c);
@@ -1105,7 +1251,21 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
     }
 
     if (farthest < 0.5f && nearest > -0.5f) {
-        return false;
+        if (traits.glow <= 0.01f) {
+            return false;
+        }
+
+        // Nothing out of focus, but the lens still veils.
+        if (dst != src) {
+            for (int y = 0; y < H; ++y) {
+                std::copy(src->r(y), src->r(y) + W, dst->r(y));
+                std::copy(src->g(y), src->g(y) + W, dst->g(y));
+                std::copy(src->b(y), src->b(y) + W, dst->b(y));
+            }
+        }
+
+        focusGlow(dst, traits.glow, diagonal / s);
+        return true;
     }
 
     // Signed centres, nearest first.
@@ -1190,6 +1350,7 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
         }
     }
 
+    focusGlow(dst, traits.glow, diagonal / s);
     return true;
 }
 
@@ -1281,12 +1442,19 @@ bool ImProcFunctions::lensBlurSceneActive(const LensBlurParams &params)
     return params.enabled && params.amount > 0.0 && params.model >= 2;
 }
 
+bool ImProcFunctions::lensBlurSceneNeedsDepth(const LensBlurParams &params)
+{
+    return lensBlurSceneActive(params) && params.focusMode != 1;
+}
+
 std::string ImProcFunctions::lensBlurSceneKey(const LensBlurParams &params, double expcomp)
 {
-    char numbers[192];
-    std::snprintf(numbers, sizeof(numbers), "%d|%.4f|%.4f|%.4f|%d|%d|%.4f|%.6f|%.6f|%.4f|", params.model, params.amount,
-                  params.cateye, params.bokeh, params.depth, params.range, params.aperture, params.focusX,
-                  params.focusY, expcomp);
+    char numbers[256];
+    // Exposure compensation is not part of it: see depthLensBlur's white.
+    (void)expcomp;
+    std::snprintf(numbers, sizeof(numbers), "%d|%.4f|%.4f|%.4f|%d|%d|%.4f|%.6f|%.6f|%d|%.4f|%.4f|", params.model,
+                  params.amount, params.cateye, params.bokeh, params.depth, params.range, params.aperture,
+                  params.focusX, params.focusY, params.focusMode, params.planeAngle, params.glow);
     return std::string(numbers) + params.shape.raw() + "|" + params.lens.raw();
 }
 
@@ -1309,9 +1477,10 @@ bool ImProcFunctions::lensBlurScene(const Imagefloat *src, Imagefloat *dst, cons
     }
 
     // No map (yet): the picture is left alone. Brightness is not distance.
-    if (!depth || !depth->valid()) {
+    // A tilted plane needs none.
+    if (lensBlurSceneNeedsDepth(params) && (!depth || !depth->valid())) {
         return false;
     }
 
-    return depthLensBlur(src, dst, params, expcomp, fw, fh, originX, originY, scale, *depth);
+    return depthLensBlur(src, dst, params, expcomp, fw, fh, originX, originY, scale, depth);
 }

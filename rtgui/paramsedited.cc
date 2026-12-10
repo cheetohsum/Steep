@@ -288,6 +288,9 @@ void ParamsEdited::set(bool v)
     lensBlur.aperture = v;
     lensBlur.focusX = v;
     lensBlur.focusY = v;
+    lensBlur.focusMode = v;
+    lensBlur.planeAngle = v;
+    lensBlur.glow = v;
     rgbCurves.enabled = v;
     rgbCurves.lumamode       = v;
     rgbCurves.mastercurve    = v;
@@ -1201,6 +1204,9 @@ void ParamsEdited::initFrom(const std::vector<rtengine::procparams::ProcParams>&
         lensBlur.aperture = lensBlur.aperture && p.lensBlur.aperture == other.lensBlur.aperture;
         lensBlur.focusX = lensBlur.focusX && p.lensBlur.focusX == other.lensBlur.focusX;
         lensBlur.focusY = lensBlur.focusY && p.lensBlur.focusY == other.lensBlur.focusY;
+        lensBlur.focusMode = lensBlur.focusMode && p.lensBlur.focusMode == other.lensBlur.focusMode;
+        lensBlur.planeAngle = lensBlur.planeAngle && p.lensBlur.planeAngle == other.lensBlur.planeAngle;
+        lensBlur.glow = lensBlur.glow && p.lensBlur.glow == other.lensBlur.glow;
 
         rgbCurves.enabled = rgbCurves.enabled && p.rgbCurves.enabled == other.rgbCurves.enabled;
         rgbCurves.lumamode = rgbCurves.lumamode && p.rgbCurves.lumamode == other.rgbCurves.lumamode;
@@ -3319,6 +3325,15 @@ void ParamsEdited::combine(rtengine::procparams::ProcParams& toEdit, const rteng
     }
     if (lensBlur.focusY) {
         toEdit.lensBlur.focusY = mods.lensBlur.focusY;
+    }
+    if (lensBlur.focusMode) {
+        toEdit.lensBlur.focusMode = mods.lensBlur.focusMode;
+    }
+    if (lensBlur.planeAngle) {
+        toEdit.lensBlur.planeAngle = mods.lensBlur.planeAngle;
+    }
+    if (lensBlur.glow) {
+        toEdit.lensBlur.glow = mods.lensBlur.glow;
     }
 
     if (rgbCurves.enabled) {

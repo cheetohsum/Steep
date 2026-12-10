@@ -49,6 +49,7 @@ struct Character {
     float squeeze;           // anamorphic: disc height over width (1 = spherical)
     float obstruction;       // central obstruction over the aperture radius
     float fringe;            // longitudinal colour: green behind, magenta in front
+    float glow;              // spherical aberration wide open: a veil around what is in focus
 };
 
 inline const std::vector<Character>& all()
@@ -56,24 +57,24 @@ inline const std::vector<Character>& all()
     static const std::vector<Character> list = {
         // The double Gauss look: discs with a light outline, a clear cat eye
         // off axis and visible colour fringing wide open.
-        {"zeiss-planar-50-1.4", "Zeiss Planar T* 50mm f/1.4", 50.f, 1.4f, false, 9, 0.85f, 0.35f, -0.25f, 0.55f, 1.f, 0.f, 0.50f},
+        {"zeiss-planar-50-1.4", "Zeiss Planar T* 50mm f/1.4", 50.f, 1.4f, false, 9, 0.85f, 0.35f, -0.25f, 0.55f, 1.f, 0.f, 0.50f, 0.25f},
         // Under-corrected spherical aberration by design: a feathered
         // background, a harder foreground.
-        {"zeiss-c-sonnar-50-1.5", "Zeiss C Sonnar T* 50mm f/1.5", 50.f, 1.5f, false, 10, 0.90f, -0.30f, 0.30f, 0.50f, 1.f, 0.f, 0.35f},
+        {"zeiss-c-sonnar-50-1.5", "Zeiss C Sonnar T* 50mm f/1.5", 50.f, 1.5f, false, 10, 0.90f, -0.30f, 0.30f, 0.50f, 1.f, 0.f, 0.35f, 0.45f},
         // The apochromatic reference: even discs, almost no fringe.
-        {"zeiss-otus-55-1.4", "Zeiss Otus 55mm f/1.4", 55.f, 1.4f, false, 9, 0.95f, 0.05f, 0.f, 0.35f, 1.f, 0.f, 0.03f},
+        {"zeiss-otus-55-1.4", "Zeiss Otus 55mm f/1.4", 55.f, 1.4f, false, 9, 0.95f, 0.05f, 0.f, 0.35f, 1.f, 0.f, 0.03f, 0.02f},
         // Swirl: a Biotar copy whose discs close to slivers toward the corners.
-        {"helios-44-2-58-2", "Helios 44-2 58mm f/2", 58.f, 2.f, false, 8, 0.80f, 0.30f, -0.20f, 0.95f, 1.f, 0.f, 0.30f},
+        {"helios-44-2-58-2", "Helios 44-2 58mm f/2", 58.f, 2.f, false, 8, 0.80f, 0.30f, -0.20f, 0.95f, 1.f, 0.f, 0.30f, 0.30f},
         // The soap bubble triplet.
-        {"meyer-trioplan-100-2.8", "Meyer-Optik Trioplan 100mm f/2.8", 100.f, 2.8f, false, 15, 1.f, 1.f, -0.60f, 0.30f, 1.f, 0.f, 0.25f},
-        {"canon-ef-85-1.2l", "Canon EF 85mm f/1.2L", 85.f, 1.2f, false, 8, 0.90f, 0.10f, -0.05f, 0.80f, 1.f, 0.f, 0.70f},
-        {"leica-noctilux-50-1.0", "Leica Noctilux-M 50mm f/1", 50.f, 1.f, false, 10, 0.95f, 0.20f, -0.15f, 0.85f, 1.f, 0.f, 0.45f},
+        {"meyer-trioplan-100-2.8", "Meyer-Optik Trioplan 100mm f/2.8", 100.f, 2.8f, false, 15, 1.f, 1.f, -0.60f, 0.30f, 1.f, 0.f, 0.25f, 0.35f},
+        {"canon-ef-85-1.2l", "Canon EF 85mm f/1.2L", 85.f, 1.2f, false, 8, 0.90f, 0.10f, -0.05f, 0.80f, 1.f, 0.f, 0.70f, 0.30f},
+        {"leica-noctilux-50-1.0", "Leica Noctilux-M 50mm f/1", 50.f, 1.f, false, 10, 0.95f, 0.20f, -0.15f, 0.85f, 1.f, 0.f, 0.45f, 0.50f},
         // Apodisation filter: discs that fade out toward their edge.
-        {"fujifilm-xf-56-1.2-apd", "Fujifilm XF 56mm f/1.2 R APD", 56.f, 1.2f, false, 7, 0.90f, -0.90f, -0.90f, 0.40f, 1.f, 0.f, 0.15f},
-        {"petzval-85-2.2", "Petzval 85mm f/2.2", 85.f, 2.2f, false, 0, 1.f, 0.25f, -0.20f, 1.f, 1.f, 0.f, 0.30f},
-        {"anamorphic-2x-50-2", "Anamorphic 2x cine 50mm T2", 50.f, 2.f, false, 0, 1.f, 0.10f, -0.05f, 0.50f, 2.f, 0.f, 0.20f},
+        {"fujifilm-xf-56-1.2-apd", "Fujifilm XF 56mm f/1.2 R APD", 56.f, 1.2f, false, 7, 0.90f, -0.90f, -0.90f, 0.40f, 1.f, 0.f, 0.15f, 0.10f},
+        {"petzval-85-2.2", "Petzval 85mm f/2.2", 85.f, 2.2f, false, 0, 1.f, 0.25f, -0.20f, 1.f, 1.f, 0.f, 0.30f, 0.40f},
+        {"anamorphic-2x-50-2", "Anamorphic 2x cine 50mm T2", 50.f, 2.f, false, 0, 1.f, 0.10f, -0.05f, 0.50f, 2.f, 0.f, 0.20f, 0.15f},
         // Catadioptric: every disc is a ring.
-        {"reflex-nikkor-500-8", "Reflex-Nikkor 500mm f/8", 500.f, 8.f, true, 0, 1.f, 0.30f, 0.30f, 0.10f, 1.f, 0.45f, 0.f},
+        {"reflex-nikkor-500-8", "Reflex-Nikkor 500mm f/8", 500.f, 8.f, true, 0, 1.f, 0.30f, 0.30f, 0.10f, 1.f, 0.45f, 0.f, 0.10f},
     };
     return list;
 }
@@ -100,6 +101,7 @@ struct Traits {
     float squeeze = 1.f;
     float obstruction = 0.f;
     float fringe = 0.f;
+    float glow = 0.f;
     // Disc size against a 50mm f/1.4 wide open at the same framing: the
     // blur of a far background goes with focal length over f-number.
     float discScale = 1.f;
@@ -127,19 +129,23 @@ inline Traits traitsOf(const Character& lens, double aperture)
     t.squeeze = lens.squeeze;
     t.obstruction = lens.obstruction;
     t.fringe = lens.fringe * open;
+    // Spherical aberration goes with the fourth power of the aperture: one
+    // stop down most of the veil is gone.
+    t.glow = lens.glow * std::exp(-1.4f * stops);
     t.discScale = (lens.focal / n) / (kReferenceFocal / kReferenceAperture);
     return t;
 }
 
 // No lens chosen: the panel's shape buttons and cat eye slider, on the
 // reference lens.
-inline Traits genericTraits(int blades, double catEye, double aperture)
+inline Traits genericTraits(int blades, double catEye, double aperture, double glow = 0.0)
 {
     Traits t;
     t.blades = blades;
     t.roundness = blades >= 3 ? 0.f : 1.f;
     t.catEye = static_cast<float>(std::min(1.0, std::max(0.0, catEye)));
     t.discScale = kReferenceAperture / std::max(kReferenceAperture, static_cast<float>(aperture));
+    t.glow = static_cast<float>(std::min(1.0, std::max(0.0, glow)));
     return t;
 }
 
@@ -178,6 +184,18 @@ inline float signedBlur(float u, float uFocus, float tolerance)
 // the nearest thing, at Amount 100 on the reference lens. Amount 50 is about
 // what a 50mm f/1.4 gives a head-and-shoulders portrait.
 constexpr float kMaxRadiusOverDiagonal = 0.045f;
+
+// Tilted focus plane (a tilt lens, the miniature look): no depth map, the
+// plane of focus cuts the picture along a line and everything is as far out
+// of focus as it is far from that line. Returns the place of full-frame
+// point (x, y) on the same scale signedBlur reads, focus at 0: +1 half a
+// diagonal away on the far side (up the frame at angle 0), -1 on the near.
+inline float planeOffset(double x, double y, double lineX, double lineY, double angleDegrees, double diagonal)
+{
+    const double a = angleDegrees * 3.14159265358979323846 / 180.0;
+    const double distance = (x - lineX) * std::sin(a) - (y - lineY) * std::cos(a);
+    return static_cast<float>(distance / std::max(1.0, 0.5 * diagonal));
+}
 
 // Depth of field slider (0..100) to tolerance in inverse distance.
 inline float toleranceOf(int range)

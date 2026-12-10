@@ -42,6 +42,7 @@
 #include "jpeg.h"
 #include "labimage.h"
 #include "median.h"
+#include "partnerdepthstore.h"
 #include "procparams.h"
 #include "rawimage.h"
 #include "rawimagesource.h"
@@ -1454,6 +1455,27 @@ IImage8* Thumbnail::processImage (const procparams::ProcParams& params, eSensorT
         baseImg = trImg;
     }
 
+    // Lens Blur's depth model, where the editor applies it. A thumbnail
+    // never estimates depth: it draws the blur when the photo's map is
+    // already in the session (it has been opened, or masked), and always
+    // for a tilted plane, which needs none.
+    if (ImProcFunctions::lensBlurSceneActive(params.lensBlur)) {
+        const int fullW = std::lround(origFW * tscale);
+        const int fullH = std::lround(origFH * tscale);
+        const bool turned = params.coarse.rotate == 90 || params.coarse.rotate == 270;
+        const int frameFullW = turned ? fullH : fullW;
+        const int frameFullH = turned ? fullW : fullH;
+        std::shared_ptr<const PartnerDepth> sceneDepth;
+
+        if (ImProcFunctions::lensBlurSceneNeedsDepth(params.lensBlur) && metadata) {
+            sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
+                metadata->getFileName().raw(), frameFullW, frameFullH, params.icm.workingProfile);
+        }
+
+        ipf.lensBlurScene(baseImg, baseImg, params.lensBlur, params.toneCurve.expcomp, frameFullW, frameFullH, 0, 0,
+                          static_cast<double>(frameFullW) / std::max(1, fw), sceneDepth.get());
+    }
+
     // RGB processing
     double  expcomp = params.toneCurve.expcomp;
     int     bright = params.toneCurve.brightness;
@@ -1653,7 +1675,8 @@ IImage8* Thumbnail::processImage (const procparams::ProcParams& params, eSensorT
     }
 
     if (params.lensBlur.enabled) {
-        // No scene depth for thumbnails: the focus range falls back to luminance.
+        // The original look only, and with no scene depth: its focus range
+        // falls back to luminance. (The depth model ran above.)
         ipf.lensBlur(labView, params.lensBlur, frameW, frameH, 0, 0, frameScale);
     }
 

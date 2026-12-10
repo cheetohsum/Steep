@@ -194,6 +194,9 @@ struct LensBlurParamsEdited {
     bool aperture;
     bool focusX;
     bool focusY;
+    bool focusMode;
+    bool planeAngle;
+    bool glow;
 };
 
 struct RGBCurvesParamsEdited {

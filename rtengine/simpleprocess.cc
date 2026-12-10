@@ -1074,7 +1074,7 @@ private:
 #ifdef RT_AI_MASKING
         // An export estimates the depth map here when the session has not
         // already. (Not when a probe supplies the map: see iplensblur.cc.)
-        if (!std::getenv("STEEP_LENSBLUR_DEPTH")) {
+        if (ImProcFunctions::lensBlurSceneNeedsDepth(params.lensBlur) && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
             ensureSceneDepth(imgsrc, params, currWB, true);
         }
 #endif
