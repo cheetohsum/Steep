@@ -1684,10 +1684,6 @@ private:
             ipf.clarityContrast(labView, params.clarity, 1);
         }
 
-        if (params.tiltShift.enabled) {
-            ipf.tiltShiftEffect(labView, params.tiltShift, labView->W, labView->H, 0, 0, 1);
-        }
-
         if (params.lensBlur.enabled) {
             // labView is still the whole uncropped frame here. The original
             // look only: the depth model ran in sceneLensBlur().

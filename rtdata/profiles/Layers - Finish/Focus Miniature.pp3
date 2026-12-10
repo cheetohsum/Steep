@@ -7,10 +7,19 @@ Kind=look
 Id=layers-finish-focus-miniature
 Family=layer
 
-[TiltShift]
+[Lens Blur]
 Enabled=true
-Amount=70
-FocusPos=55
-FocusWidth=16
-Feather=50
-Angle=0
+Model=2
+Amount=52.5
+Shape=circle
+CatEye=0
+Bokeh=0
+Depth=50
+Range=48
+Lens=
+Aperture=1.4
+FocusX=0.5
+FocusY=0.55
+FocusMode=1
+PlaneAngle=0
+Glow=0

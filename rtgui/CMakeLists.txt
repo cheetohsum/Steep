@@ -51,7 +51,6 @@ set(RT_GUI_TOOL_PANEL_SOURCES
     tools/clarity.cc
     tools/grain.cc
     tools/lighteffects.cc
-    tools/tiltshift.cc
     tools/lensblur.cc
     tools/locallab.cc
     tools/locallabtools.cc

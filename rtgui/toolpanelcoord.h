@@ -74,7 +74,6 @@
 #include "tools/clarity.h"
 #include "tools/grain.h"
 #include "tools/lighteffects.h"
-#include "tools/tiltshift.h"
 #include "tools/lensblur.h"
 #include "tools/pcvignette.h"
 #include "tools/pointcolor.h"
@@ -168,7 +167,6 @@ protected:
     Clarity *clarity;
     Grain *grain;
     LightEffects *lighteffects;
-    TiltShift *tiltshift;
     LensBlur *lensblur;
     Spot* spot;
     Defringe* defringe;
@@ -509,7 +507,6 @@ public:
         CLARITY,
         GRAIN,
         LIGHT_EFFECTS,
-        TILT_SHIFT,
         LENS_BLUR,
         FILM_PRESETS,
         FILM_SIMULATION,

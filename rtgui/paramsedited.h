@@ -172,15 +172,6 @@ struct LightEffectsParamsEdited {
     bool flareAngle;
 };
 
-struct TiltShiftParamsEdited {
-    bool enabled;
-    bool amount;
-    bool focusPos;
-    bool focusWidth;
-    bool feather;
-    bool angle;
-};
-
 struct LensBlurParamsEdited {
     bool enabled;
     bool amount;
@@ -2001,7 +1992,6 @@ struct ParamsEdited {
     ClarityParamsEdited clarity;
     GrainParamsEdited grain;
     LightEffectsParamsEdited lightEffects;
-    TiltShiftParamsEdited tiltShift;
     LensBlurParamsEdited lensBlur;
     RGBCurvesParamsEdited rgbCurves;
     ColorToningEdited colorToning;

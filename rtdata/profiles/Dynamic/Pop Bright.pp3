@@ -114,14 +114,6 @@ Strength=0.38
 Feather=50
 Roundness=50
 
-[TiltShift]
-Enabled=false
-Amount=0
-FocusPos=50
-FocusWidth=20
-Feather=50
-Angle=0
-
 [Gradient]
 Enabled=false
 Degree=0

@@ -1924,10 +1924,6 @@ void Crop::update(int todo)
 
         // labnCrop is post-transform: its top-left sits at cropx/cropy of the
         // full frame (trafx/trafy is the pre-transform source window).
-        if (params.tiltShift.enabled) {
-            parent->ipf.tiltShiftEffect(labnCrop, params.tiltShift, parent->fw, parent->fh, cropx, cropy, std::max(skip, 1));
-        }
-
         if (params.lensBlur.enabled) {
             const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
                 parent->imgsrc->getFileName().raw(), parent->fw, parent->fh, params.icm.workingProfile);

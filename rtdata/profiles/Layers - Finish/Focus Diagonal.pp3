@@ -7,10 +7,19 @@ Kind=look
 Id=layers-finish-focus-diagonal
 Family=layer
 
-[TiltShift]
+[Lens Blur]
 Enabled=true
-Amount=60
-FocusPos=50
-FocusWidth=18
-Feather=50
-Angle=35
+Model=2
+Amount=45
+Shape=circle
+CatEye=0
+Bokeh=0
+Depth=50
+Range=54
+Lens=
+Aperture=1.4
+FocusX=0.5
+FocusY=0.5
+FocusMode=1
+PlaneAngle=35
+Glow=0

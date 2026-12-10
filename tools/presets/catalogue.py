@@ -82,6 +82,13 @@ def look(group, name, family, note, stock="cinema_reveal_35", **kw):
     GROUPS.setdefault(group, []).append(entry)
 
 
+def tilted_plane(amount, pos=50, width=20, angle=0):
+    """[Lens Blur] keys for a band of focus `width` percent of the height tall at `pos` percent from the top."""
+    return {"Enabled": "true", "Model": 2, "Amount": "%g" % (0.75 * amount), "Shape": "circle", "CatEye": 0,
+            "Bokeh": 0, "Depth": 50, "Range": min(100, 3 * width), "Lens": "", "Aperture": 1.4,
+            "FocusX": 0.5, "FocusY": "%g" % (pos / 100.0), "FocusMode": 1, "PlaneAngle": angle, "Glow": 0}
+
+
 def layer(group, name, note, **sections):
     GROUPS.setdefault(group, []).append({"name": name, "family": "layer", "note": note, "layers": sections})
 
@@ -664,9 +671,9 @@ _fx("Streak Diagonal", "A diagonal streak, as from a smeared front element.", fl
 layer(G, "Glow Off", "Removes glow and streaks.",
       **{"Light Effects": dict(Enabled="false", Threshold=70, Glow=0, GlowRadius=25, Halation=0, HalationSize=30,
                                HalationWarmth=70, Flare=0, FlareLength=40, FlareAngle=0)})
-layer(G, "Focus Miniature", "A thin horizontal band of focus.", TiltShift=dict(Enabled="true", Amount=70, FocusPos=55, FocusWidth=16, Feather=50, Angle=0))
-layer(G, "Focus Diagonal", "A slanted band of focus.", TiltShift=dict(Enabled="true", Amount=60, FocusPos=50, FocusWidth=18, Feather=50, Angle=35))
-layer(G, "Focus Off", "Removes the tilt-shift blur.", TiltShift=dict(Enabled="false", Amount=0, FocusPos=50, FocusWidth=20, Feather=50, Angle=0))
+layer(G, "Focus Miniature", "A thin horizontal band of focus.", **{"Lens Blur": tilted_plane(70, 55, 16, 0)})
+layer(G, "Focus Diagonal", "A slanted band of focus.", **{"Lens Blur": tilted_plane(60, 50, 18, 35)})
+layer(G, "Focus Off", "Removes the lens blur.", **{"Lens Blur": dict(Enabled="false")})
 layer(G, "Sky Graduated", "Darkens the top of the frame by a stop and a half.", Gradient=dict(Enabled="true", Degree=0, Feather=45, Strength=1.5, CenterX=0, CenterY=-15))
 layer(G, "Sky Graduated Off", "Removes the graduated filter.", Gradient=dict(Enabled="false", Degree=0, Feather=25, Strength=0.6, CenterX=0, CenterY=0))
 layer(G, "Detail Micro Contrast", "Fine texture brought forward.", Texture=dict(Enabled="true", Radius=20, Amount=25))

@@ -270,12 +270,6 @@ void ParamsEdited::set(bool v)
     lightEffects.flare = v;
     lightEffects.flareLength = v;
     lightEffects.flareAngle = v;
-    tiltShift.enabled = v;
-    tiltShift.amount = v;
-    tiltShift.focusPos = v;
-    tiltShift.focusWidth = v;
-    tiltShift.feather = v;
-    tiltShift.angle = v;
     lensBlur.enabled = v;
     lensBlur.amount = v;
     lensBlur.shape = v;
@@ -1185,12 +1179,6 @@ void ParamsEdited::initFrom(const std::vector<rtengine::procparams::ProcParams>&
         lightEffects.flare = lightEffects.flare && p.lightEffects.flare == other.lightEffects.flare;
         lightEffects.flareLength = lightEffects.flareLength && p.lightEffects.flareLength == other.lightEffects.flareLength;
         lightEffects.flareAngle = lightEffects.flareAngle && p.lightEffects.flareAngle == other.lightEffects.flareAngle;
-        tiltShift.enabled = tiltShift.enabled && p.tiltShift.enabled == other.tiltShift.enabled;
-        tiltShift.amount = tiltShift.amount && p.tiltShift.amount == other.tiltShift.amount;
-        tiltShift.focusPos = tiltShift.focusPos && p.tiltShift.focusPos == other.tiltShift.focusPos;
-        tiltShift.focusWidth = tiltShift.focusWidth && p.tiltShift.focusWidth == other.tiltShift.focusWidth;
-        tiltShift.feather = tiltShift.feather && p.tiltShift.feather == other.tiltShift.feather;
-        tiltShift.angle = tiltShift.angle && p.tiltShift.angle == other.tiltShift.angle;
 
         lensBlur.enabled = lensBlur.enabled && p.lensBlur.enabled == other.lensBlur.enabled;
         lensBlur.amount = lensBlur.amount && p.lensBlur.amount == other.lensBlur.amount;
@@ -3271,24 +3259,6 @@ void ParamsEdited::combine(rtengine::procparams::ProcParams& toEdit, const rteng
         toEdit.lightEffects.flareAngle = mods.lightEffects.flareAngle;
     }
 
-    if (tiltShift.enabled) {
-        toEdit.tiltShift.enabled = mods.tiltShift.enabled;
-    }
-    if (tiltShift.amount) {
-        toEdit.tiltShift.amount = mods.tiltShift.amount;
-    }
-    if (tiltShift.focusPos) {
-        toEdit.tiltShift.focusPos = mods.tiltShift.focusPos;
-    }
-    if (tiltShift.focusWidth) {
-        toEdit.tiltShift.focusWidth = mods.tiltShift.focusWidth;
-    }
-    if (tiltShift.feather) {
-        toEdit.tiltShift.feather = mods.tiltShift.feather;
-    }
-    if (tiltShift.angle) {
-        toEdit.tiltShift.angle = mods.tiltShift.angle;
-    }
 
     if (lensBlur.enabled) {
         toEdit.lensBlur.enabled = mods.lensBlur.enabled;

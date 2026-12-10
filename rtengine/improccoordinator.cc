@@ -2794,10 +2794,6 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange)
                 ipf.clarityContrast(nprevl, params->clarity, scale);
             }
 
-            if (params->tiltShift.enabled) {
-                ipf.tiltShiftEffect(nprevl, params->tiltShift, fw, fh, 0, 0, std::max(scale, 1));
-            }
-
             if (params->lensBlur.enabled) {
                 // The original look only (the depth model ran on the working
                 // image, before the curves): a depth map some AI mask

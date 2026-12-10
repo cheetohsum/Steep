@@ -284,23 +284,6 @@ struct LightEffectsParams {
 };
 
 /**
- * Parameters for tilt-shift (miniature/diorama) effect
- */
-struct TiltShiftParams {
-    bool enabled;
-    int amount;      // 0-100, default 0 (overall blur strength)
-    int focusPos;    // 0-100, default 50 (% from top)
-    int focusWidth;  // 0-100, default 20 (% of height)
-    int feather;     // 0-100, default 50
-    int angle;       // -45 to 45, default 0
-
-    TiltShiftParams();
-
-    bool operator==(const TiltShiftParams &other) const;
-    bool operator!=(const TiltShiftParams &other) const;
-};
-
-/**
  * Parameters for lens blur effect
  */
 struct LensBlurParams {
@@ -2340,7 +2323,6 @@ public:
     ClarityParams           clarity;         ///< Clarity parameters
     GrainParams             grain;           ///< Film grain parameters
     LightEffectsParams      lightEffects;    ///< Glow / halation / flare parameters
-    TiltShiftParams         tiltShift;       ///< Tilt-shift effect parameters
     LensBlurParams          lensBlur;        ///< Lens blur parameters
     RGBCurvesParams         rgbCurves;       ///< RGB curves parameters
     ColorToningParams       colorToning;     ///< Color Toning parameters

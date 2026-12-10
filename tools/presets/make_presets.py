@@ -54,7 +54,7 @@ ENUMS = {"Process": {"auto", "c41", "e6", "ecn2", "bw"},
          "Backing": {"auto", "intact", "removed"},
          "BWFilter": {"none", "yellow", "orange", "red", "green", "blue", "ortho"},
          "LensDesign": {"slr", "rangefinder", "telecentric"}}
-LAYER_SECTIONS = {"Grain", "Light Effects", "PCVignette", "Clarity", "Texture", "TiltShift", "Gradient"}
+LAYER_SECTIONS = {"Grain", "Light Effects", "PCVignette", "Clarity", "Texture", "Lens Blur", "Gradient"}
 LOOK_SECTIONS = LAYER_SECTIONS | {"Film Presets", "Color Grading", "ColorToning", "Luminance Curve",
                                   "Black & White", "SoftLight", "Dehaze"}
 ALLOWED_KEYS = {"Black & White": {"Enabled", "Method"},
@@ -143,8 +143,10 @@ def look_text(group, look):
     out += ["", "[PCVignette]", "Enabled=%s" % ("true" if strength else "false"), "Strength=%g" % strength,
             "Feather=%d" % feather, "Roundness=%d" % roundness]
     amount, pos, width, angle = (tuple(look.get("tilt", (0,))) + (50, 20, 0))[:4]
-    out += ["", "[TiltShift]", "Enabled=%s" % ("true" if amount else "false"), "Amount=%d" % amount,
-            "FocusPos=%d" % pos, "FocusWidth=%d" % width, "Feather=50", "Angle=%d" % angle]
+    # A band of focus: Lens Blur's tilted plane (the Tilt-Shift tool it replaced
+    # is gone). A look without one says nothing about Lens Blur.
+    if amount:
+        out += ["", "[Lens Blur]"] + ["%s=%s" % item for item in catalogue.tilted_plane(amount, pos, width, angle).items()]
     strength, degree, feather, centre = (tuple(look.get("grad", (0,))) + (0, 40, 0))[:4]
     out += ["", "[Gradient]", "Enabled=%s" % ("true" if strength else "false"), "Degree=%g" % degree,
             "Feather=%d" % feather, "Strength=%g" % strength, "CenterX=0", "CenterY=%d" % centre]

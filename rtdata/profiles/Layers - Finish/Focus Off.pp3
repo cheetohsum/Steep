@@ -1,4 +1,4 @@
-# Removes the tilt-shift blur.
+# Removes the lens blur.
 # Layer: carries only the sections below, so it stacks on the current look.
 # It never sets exposure or white balance.
 [Steep Look]
@@ -7,10 +7,5 @@ Kind=look
 Id=layers-finish-focus-off
 Family=layer
 
-[TiltShift]
+[Lens Blur]
 Enabled=false
-Amount=0
-FocusPos=50
-FocusWidth=20
-Feather=50
-Angle=0

@@ -114,13 +114,22 @@ Strength=0
 Feather=50
 Roundness=50
 
-[TiltShift]
+[Lens Blur]
 Enabled=true
-Amount=65
-FocusPos=50
-FocusWidth=16
-Feather=50
-Angle=35
+Model=2
+Amount=48.75
+Shape=circle
+CatEye=0
+Bokeh=0
+Depth=50
+Range=48
+Lens=
+Aperture=1.4
+FocusX=0.5
+FocusY=0.5
+FocusMode=1
+PlaneAngle=35
+Glow=0
 
 [Gradient]
 Enabled=false

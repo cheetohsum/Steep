@@ -740,32 +740,6 @@ bool LightEffectsParams::operator!=(const LightEffectsParams &other) const
     return !(*this == other);
 }
 
-TiltShiftParams::TiltShiftParams():
-    enabled(false),
-    amount(0),
-    focusPos(50),
-    focusWidth(20),
-    feather(50),
-    angle(0)
-{
-}
-
-bool TiltShiftParams::operator==(const TiltShiftParams &other) const
-{
-    return
-        enabled == other.enabled
-        && amount == other.amount
-        && focusPos == other.focusPos
-        && focusWidth == other.focusWidth
-        && feather == other.feather
-        && angle == other.angle;
-}
-
-bool TiltShiftParams::operator!=(const TiltShiftParams &other) const
-{
-    return !(*this == other);
-}
-
 LensBlurParams::LensBlurParams():
     enabled(false),
     amount(0.0),
@@ -4410,13 +4384,6 @@ int ProcParams::save(const Glib::ustring& fname, const Glib::ustring& fname2, bo
         saveToKeyfile(!pedited || pedited->lightEffects.flareLength, "Light Effects", "FlareLength", lightEffects.flareLength, keyFile);
         saveToKeyfile(!pedited || pedited->lightEffects.flareAngle, "Light Effects", "FlareAngle", lightEffects.flareAngle, keyFile);
 
-// Tilt-Shift
-        saveToKeyfile(!pedited || pedited->tiltShift.enabled, "TiltShift", "Enabled", tiltShift.enabled, keyFile);
-        saveToKeyfile(!pedited || pedited->tiltShift.amount, "TiltShift", "Amount", tiltShift.amount, keyFile);
-        saveToKeyfile(!pedited || pedited->tiltShift.focusPos, "TiltShift", "FocusPos", tiltShift.focusPos, keyFile);
-        saveToKeyfile(!pedited || pedited->tiltShift.focusWidth, "TiltShift", "FocusWidth", tiltShift.focusWidth, keyFile);
-        saveToKeyfile(!pedited || pedited->tiltShift.feather, "TiltShift", "Feather", tiltShift.feather, keyFile);
-        saveToKeyfile(!pedited || pedited->tiltShift.angle, "TiltShift", "Angle", tiltShift.angle, keyFile);
 
 // Lens Blur
         saveToKeyfile(!pedited || pedited->lensBlur.enabled, "Lens Blur", "Enabled", lensBlur.enabled, keyFile);
@@ -5724,7 +5691,7 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
         if (generalLook) {
             static const char* const lookGroups[] = {
                 "Steep Look", "Version", "Film Presets", "Color Grading", "ColorToning", "Luminance Curve",
-                "Black & White", "Grain", "Light Effects", "PCVignette", "TiltShift", "Gradient",
+                "Black & White", "Grain", "Light Effects", "PCVignette", "TiltShift", "Lens Blur", "Gradient",
                 "SoftLight", "Dehaze", "Clarity", "Texture"
             };
             if (keyFile.get_string("Steep Look", "Kind") != "look") {
@@ -6030,15 +5997,6 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
             assignFromKeyfile(keyFile, "Grain", "Style", grain.style, pedited->grain.style);
         }
 
-        if (keyFile.has_group("TiltShift")) {
-            assignFromKeyfile(keyFile, "TiltShift", "Enabled", tiltShift.enabled, pedited->tiltShift.enabled);
-            assignFromKeyfile(keyFile, "TiltShift", "Amount", tiltShift.amount, pedited->tiltShift.amount);
-            assignFromKeyfile(keyFile, "TiltShift", "FocusPos", tiltShift.focusPos, pedited->tiltShift.focusPos);
-            assignFromKeyfile(keyFile, "TiltShift", "FocusWidth", tiltShift.focusWidth, pedited->tiltShift.focusWidth);
-            assignFromKeyfile(keyFile, "TiltShift", "Feather", tiltShift.feather, pedited->tiltShift.feather);
-            assignFromKeyfile(keyFile, "TiltShift", "Angle", tiltShift.angle, pedited->tiltShift.angle);
-        }
-
         if (keyFile.has_group("Lens Blur")) {
             assignFromKeyfile(keyFile, "Lens Blur", "Enabled", lensBlur.enabled, pedited->lensBlur.enabled);
             assignFromKeyfile(keyFile, "Lens Blur", "Amount", lensBlur.amount, pedited->lensBlur.amount);
@@ -6065,6 +6023,45 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
             assignFromKeyfile(keyFile, "Lens Blur", "FocusMode", lensBlur.focusMode, pedited->lensBlur.focusMode);
             assignFromKeyfile(keyFile, "Lens Blur", "PlaneAngle", lensBlur.planeAngle, pedited->lensBlur.planeAngle);
             assignFromKeyfile(keyFile, "Lens Blur", "Glow", lensBlur.glow, pedited->lensBlur.glow);
+        }
+
+        // The Tilt-Shift tool is gone: Lens Blur's tilted plane does its
+        // job. A file that used it comes in as that plane: the same line of
+        // focus (it ran through the middle of the frame's width at
+        // FocusPos, sloped by Angle), the sharp band from FocusWidth, and an
+        // Amount that gives about the old blur at the frame's edge. A plain
+        // round disc with no highlight boost is the nearest thing to the
+        // Gaussian it was. Not when the same file already uses Lens Blur
+        // (there is one blur now, and that one stays), and a switched-off
+        // Tilt-Shift section says nothing about Lens Blur.
+        if (keyFile.has_group("TiltShift") && keyFile.has_key("TiltShift", "Enabled")
+                && keyFile.get_boolean("TiltShift", "Enabled")) {
+            const auto number = [&keyFile](const char* key, int fallback) {
+                return keyFile.has_key("TiltShift", key) ? keyFile.get_integer("TiltShift", key) : fallback;
+            };
+            const int oldAmount = number("Amount", 0);
+            const bool lensBlurInUse = keyFile.has_group("Lens Blur") && lensBlur.enabled && lensBlur.amount > 0.0;
+
+            if (oldAmount > 0 && !lensBlurInUse) {
+                lensBlur = LensBlurParams();
+                lensBlur.enabled = true;
+                lensBlur.model = 2;
+                lensBlur.focusMode = 1;
+                lensBlur.amount = std::min(100.0, 0.75 * oldAmount);
+                lensBlur.range = std::min(100, std::max(0, 3 * number("FocusWidth", 20)));
+                lensBlur.planeAngle = std::min(90, std::max(-90, number("Angle", 0)));
+                lensBlur.focusX = 0.5;
+                lensBlur.focusY = std::min(100, std::max(0, number("FocusPos", 50))) / 100.0;
+                lensBlur.bokeh = 0.0;
+
+                if (pedited) {
+                    pedited->lensBlur.enabled = pedited->lensBlur.amount = pedited->lensBlur.shape = true;
+                    pedited->lensBlur.cateye = pedited->lensBlur.bokeh = pedited->lensBlur.depth = true;
+                    pedited->lensBlur.range = pedited->lensBlur.model = pedited->lensBlur.lens = true;
+                    pedited->lensBlur.aperture = pedited->lensBlur.focusX = pedited->lensBlur.focusY = true;
+                    pedited->lensBlur.focusMode = pedited->lensBlur.planeAngle = pedited->lensBlur.glow = true;
+                }
+            }
         }
 
         if (keyFile.has_group("Luminance Curve")) {
@@ -8514,7 +8511,6 @@ bool ProcParams::operator ==(const ProcParams& other) const
         && clarity == other.clarity
         && grain == other.grain
         && lightEffects == other.lightEffects
-        && tiltShift == other.tiltShift
         && lensBlur == other.lensBlur
         && labCurve == other.labCurve
         && sharpenEdge == other.sharpenEdge

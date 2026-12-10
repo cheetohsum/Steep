@@ -1670,10 +1670,6 @@ IImage8* Thumbnail::processImage (const procparams::ProcParams& params, eSensorT
     const int frameW = std::lround(fw * frameScale);
     const int frameH = std::lround(fh * frameScale);
 
-    if (params.tiltShift.enabled) {
-        ipf.tiltShiftEffect(labView, params.tiltShift, frameW, frameH, 0, 0, frameScale);
-    }
-
     if (params.lensBlur.enabled) {
         // The original look only, and with no scene depth: its focus range
         // falls back to luminance. (The depth model ran above.)

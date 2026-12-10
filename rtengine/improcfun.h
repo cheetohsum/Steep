@@ -696,9 +696,8 @@ enum class BlurType {
     // Lab is drawing its own.
     void lightEffects(LabImage *lab, const procparams::LightEffectsParams &params, int fw, int fh, double scale,
                       const procparams::FilmPresetsParams *film = nullptr);
-    void tiltShiftEffect(LabImage *lab, const procparams::TiltShiftParams &params, int fw, int fh,
-                         int originX = 0, int originY = 0, double scale = 1);
-    // Same frame convention as tiltShiftEffect. depth, when given, is the
+    // (fw, fh): the full frame; (originX, originY, scale): where this buffer
+    // sits in it. depth, when given, is the
     // scene depth of that full frame (PartnerDepthStore::peekSceneDepth);
     // without it the focus range falls back to luminance.
     void lensBlur(LabImage *lab, const procparams::LensBlurParams &params, int fw, int fh,
