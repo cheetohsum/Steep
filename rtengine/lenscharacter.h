@@ -35,6 +35,16 @@ namespace lenscharacter
 // lens from its published design (formula, blade count) and the way it is
 // known to render; a first pass, to be refined against photographs of
 // defocused point lights.
+// What the lens list is grouped by in the panel, in this order.
+enum class Family {
+    Modern,       // corrected, even rendering
+    Smooth,       // apodised or defocus-controlled: a soft background
+    FastClassic,  // fast classics: glow and outline wide open
+    Vintage,      // swirl and soap bubbles
+    CineSpecial,  // cine, anamorphic, mirror
+};
+constexpr int kFamilyCount = 5;
+
 struct Character {
     const char* id;          // stored in the pp3; never rename
     const char* label;       // shown as is, not translated
@@ -50,67 +60,69 @@ struct Character {
     float obstruction;       // central obstruction over the aperture radius
     float fringe;            // longitudinal colour: green behind, magenta in front
     float glow;              // spherical aberration wide open: a veil around what is in focus
+    Family family;           // where the panel lists it
 };
 
 inline const std::vector<Character>& all()
 {
     static const std::vector<Character> list = {
-        // The double Gauss look: discs with a light outline, a clear cat eye
-        // off axis and visible colour fringing wide open.
-        {"zeiss-planar-50-1.4", "Zeiss Planar T* 50mm f/1.4", 50.f, 1.4f, false, 9, 0.85f, 0.35f, -0.25f, 0.55f, 1.f, 0.f, 0.50f, 0.25f},
-        // Under-corrected spherical aberration by design: a feathered
-        // background, a harder foreground.
-        {"zeiss-c-sonnar-50-1.5", "Zeiss C Sonnar T* 50mm f/1.5", 50.f, 1.5f, false, 10, 0.90f, -0.30f, 0.30f, 0.50f, 1.f, 0.f, 0.35f, 0.45f},
+        // --- Corrected, even rendering ---
         // The apochromatic reference: even discs, almost no fringe.
-        {"zeiss-otus-55-1.4", "Zeiss Otus 55mm f/1.4", 55.f, 1.4f, false, 9, 0.95f, 0.05f, 0.f, 0.35f, 1.f, 0.f, 0.03f, 0.02f},
-        // Swirl: a Biotar copy whose discs close to slivers toward the corners.
-        {"helios-44-2-58-2", "Helios 44-2 58mm f/2", 58.f, 2.f, false, 8, 0.80f, 0.30f, -0.20f, 0.95f, 1.f, 0.f, 0.30f, 0.30f},
-        // The soap bubble triplet.
-        {"meyer-trioplan-100-2.8", "Meyer-Optik Trioplan 100mm f/2.8", 100.f, 2.8f, false, 15, 1.f, 1.f, -0.60f, 0.30f, 1.f, 0.f, 0.25f, 0.35f},
-        {"canon-ef-85-1.2l", "Canon EF 85mm f/1.2L", 85.f, 1.2f, false, 8, 0.90f, 0.10f, -0.05f, 0.80f, 1.f, 0.f, 0.70f, 0.30f},
-        {"leica-noctilux-50-1.0", "Leica Noctilux-M 50mm f/1", 50.f, 1.f, false, 10, 0.95f, 0.20f, -0.15f, 0.85f, 1.f, 0.f, 0.45f, 0.50f},
-        // Apodisation filter: discs that fade out toward their edge.
-        {"fujifilm-xf-56-1.2-apd", "Fujifilm XF 56mm f/1.2 R APD", 56.f, 1.2f, false, 7, 0.90f, -0.90f, -0.90f, 0.40f, 1.f, 0.f, 0.15f, 0.10f},
-        {"petzval-85-2.2", "Petzval 85mm f/2.2", 85.f, 2.2f, false, 0, 1.f, 0.25f, -0.20f, 1.f, 1.f, 0.f, 0.30f, 0.40f},
-        {"anamorphic-2x-50-2", "Anamorphic 2x cine 50mm T2", 50.f, 2.f, false, 0, 1.f, 0.10f, -0.05f, 0.50f, 2.f, 0.f, 0.20f, 0.15f},
-        // Catadioptric: every disc is a ring.
-        {"reflex-nikkor-500-8", "Reflex-Nikkor 500mm f/8", 500.f, 8.f, true, 0, 1.f, 0.30f, 0.30f, 0.10f, 1.f, 0.45f, 0.f, 0.10f},
+        {"zeiss-otus-55-1.4", "Zeiss Otus 55mm f/1.4", 55.f, 1.4f, false, 9, 0.95f, 0.05f, 0.f, 0.35f, 1.f, 0.f, 0.03f, 0.02f, Family::Modern},
+        // Very large, round, clean discs nearly out to the corners.
+        {"sigma-105-1.4-art", "Sigma 105mm f/1.4 DG HSM Art", 105.f, 1.4f, false, 9, 0.95f, 0.05f, 0.f, 0.20f, 1.f, 0.f, 0.08f, 0.03f, Family::Modern},
+        {"canon-ef-85-1.2l", "Canon EF 85mm f/1.2L", 85.f, 1.2f, false, 8, 0.90f, 0.10f, -0.05f, 0.80f, 1.f, 0.f, 0.70f, 0.30f, Family::Modern},
+        // The plain fast telephoto: even discs, a mild cat eye.
+        {"canon-ef-135-2l", "Canon EF 135mm f/2L", 135.f, 2.f, false, 8, 0.90f, 0.08f, -0.05f, 0.40f, 1.f, 0.f, 0.25f, 0.05f, Family::Modern},
 
-        // --- Smooth: lenses built for a quiet background ---
+        // --- Built for a soft background ---
+        // Apodisation filter: discs that fade out toward their edge.
+        {"fujifilm-xf-56-1.2-apd", "Fujifilm XF 56mm f/1.2 R APD", 56.f, 1.2f, false, 7, 0.90f, -0.90f, -0.90f, 0.40f, 1.f, 0.f, 0.15f, 0.10f, Family::Smooth},
         // The first apodisation lens: discs that fade to nothing either side
         // of focus, and no cat eye to speak of.
-        {"minolta-stf-135-2.8", "Minolta STF 135mm f/2.8 [T4.5]", 135.f, 2.8f, false, 9, 1.f, -0.90f, -0.90f, 0.05f, 1.f, 0.f, 0.05f, 0.03f},
+        {"minolta-stf-135-2.8", "Minolta STF 135mm f/2.8 [T4.5]", 135.f, 2.8f, false, 9, 1.f, -0.90f, -0.90f, 0.05f, 1.f, 0.f, 0.05f, 0.03f, Family::Smooth},
         // Defocus control set for the background: very soft behind, harder
         // in front.
-        {"nikon-dc-135-2", "Nikon AF DC-Nikkor 135mm f/2", 135.f, 2.f, false, 9, 0.90f, -0.45f, 0.40f, 0.45f, 1.f, 0.f, 0.45f, 0.30f},
-        // The plain fast telephoto: even discs, a mild cat eye.
-        {"canon-ef-135-2l", "Canon EF 135mm f/2L", 135.f, 2.f, false, 8, 0.90f, 0.08f, -0.05f, 0.40f, 1.f, 0.f, 0.25f, 0.05f},
-        // Very large, round, clean discs nearly out to the corners.
-        {"sigma-105-1.4-art", "Sigma 105mm f/1.4 DG HSM Art", 105.f, 1.4f, false, 9, 0.95f, 0.05f, 0.f, 0.20f, 1.f, 0.f, 0.08f, 0.03f},
+        {"nikon-dc-135-2", "Nikon AF DC-Nikkor 135mm f/2", 135.f, 2.f, false, 9, 0.90f, -0.45f, 0.40f, 0.45f, 1.f, 0.f, 0.45f, 0.30f, Family::Smooth},
 
         // --- Fast classics: glow and outline wide open ---
+        // The double Gauss look: discs with a light outline, a clear cat eye
+        // off axis and visible colour fringing wide open.
+        {"zeiss-planar-50-1.4", "Zeiss Planar T* 50mm f/1.4", 50.f, 1.4f, false, 9, 0.85f, 0.35f, -0.25f, 0.55f, 1.f, 0.f, 0.50f, 0.25f, Family::FastClassic},
+        // Under-corrected spherical aberration by design: a feathered
+        // background, a harder foreground.
+        {"zeiss-c-sonnar-50-1.5", "Zeiss C Sonnar T* 50mm f/1.5", 50.f, 1.5f, false, 10, 0.90f, -0.30f, 0.30f, 0.50f, 1.f, 0.f, 0.35f, 0.45f, Family::FastClassic},
+        {"leica-noctilux-50-1.0", "Leica Noctilux-M 50mm f/1", 50.f, 1.f, false, 10, 0.95f, 0.20f, -0.15f, 0.85f, 1.f, 0.f, 0.45f, 0.50f, Family::FastClassic},
         // Corrected for point lights at night: rounder toward the corners
         // than its speed suggests.
-        {"nikon-noct-58-1.2", "Nikon Noct-Nikkor 58mm f/1.2", 58.f, 1.2f, false, 9, 0.75f, 0.15f, -0.10f, 0.45f, 1.f, 0.f, 0.40f, 0.30f},
+        {"nikon-noct-58-1.2", "Nikon Noct-Nikkor 58mm f/1.2", 58.f, 1.2f, false, 9, 0.75f, 0.15f, -0.10f, 0.45f, 1.f, 0.f, 0.40f, 0.30f, Family::FastClassic},
         // The "dream lens": a heavy veil, hard-rimmed discs, slivers in the
         // corners.
-        {"canon-50-0.95", "Canon 50mm f/0.95", 50.f, 0.95f, false, 10, 0.90f, 0.45f, -0.30f, 0.90f, 1.f, 0.f, 0.55f, 0.85f},
+        {"canon-50-0.95", "Canon 50mm f/0.95", 50.f, 0.95f, false, 10, 0.90f, 0.45f, -0.30f, 0.90f, 1.f, 0.f, 0.55f, 0.85f, Family::FastClassic},
         // The wide-open glow this lens is known for, over small busy discs.
-        {"leica-summilux-35-1.4-pre-asph", "Leica Summilux-M 35mm f/1.4 (pre-ASPH)", 35.f, 1.4f, false, 10, 0.90f, 0.40f, -0.25f, 0.65f, 1.f, 0.f, 0.35f, 0.75f},
+        {"leica-summilux-35-1.4-pre-asph", "Leica Summilux-M 35mm f/1.4 (pre-ASPH)", 35.f, 1.4f, false, 10, 0.90f, 0.40f, -0.25f, 0.65f, 1.f, 0.f, 0.35f, 0.75f, Family::FastClassic},
         // Six straight blades: hexagons as soon as it is stopped down.
-        {"pentax-takumar-50-1.4", "Pentax Super-Takumar 50mm f/1.4", 50.f, 1.4f, false, 6, 0.55f, 0.30f, -0.20f, 0.55f, 1.f, 0.f, 0.45f, 0.30f},
+        {"pentax-takumar-50-1.4", "Pentax Super-Takumar 50mm f/1.4", 50.f, 1.4f, false, 6, 0.55f, 0.30f, -0.20f, 0.55f, 1.f, 0.f, 0.45f, 0.30f, Family::FastClassic},
         // Bright rings and strong colour fringing: the busy modern classic.
-        {"voigtlander-nokton-40-1.2", "Voigtlander Nokton 40mm f/1.2", 40.f, 1.2f, false, 10, 0.90f, 0.60f, -0.35f, 0.70f, 1.f, 0.f, 0.60f, 0.40f},
+        {"voigtlander-nokton-40-1.2", "Voigtlander Nokton 40mm f/1.2", 40.f, 1.2f, false, 10, 0.90f, 0.60f, -0.35f, 0.70f, 1.f, 0.f, 0.60f, 0.40f, Family::FastClassic},
 
-        // --- Swirl ---
+        // --- Swirl and soap bubbles ---
+        // Swirl: a Biotar copy whose discs close to slivers toward the corners.
+        {"helios-44-2-58-2", "Helios 44-2 58mm f/2", 58.f, 2.f, false, 8, 0.80f, 0.30f, -0.20f, 0.95f, 1.f, 0.f, 0.30f, 0.30f, Family::Vintage},
         // The Helios's parent, longer and faster: a bigger, stronger swirl.
-        {"zeiss-biotar-75-1.5", "Carl Zeiss Jena Biotar 75mm f/1.5", 75.f, 1.5f, false, 15, 1.f, 0.35f, -0.25f, 1.f, 1.f, 0.f, 0.40f, 0.40f},
+        {"zeiss-biotar-75-1.5", "Carl Zeiss Jena Biotar 75mm f/1.5", 75.f, 1.5f, false, 15, 1.f, 0.35f, -0.25f, 1.f, 1.f, 0.f, 0.40f, 0.40f, Family::Vintage},
         // Swirl with a soap bubble's rim: between the Helios and the Trioplan.
-        {"meyer-primoplan-58-1.9", "Meyer-Optik Primoplan 58mm f/1.9", 58.f, 1.9f, false, 14, 1.f, 0.65f, -0.40f, 0.80f, 1.f, 0.f, 0.30f, 0.35f},
+        {"meyer-primoplan-58-1.9", "Meyer-Optik Primoplan 58mm f/1.9", 58.f, 1.9f, false, 14, 1.f, 0.65f, -0.40f, 0.80f, 1.f, 0.f, 0.30f, 0.35f, Family::Vintage},
+        // The soap bubble triplet.
+        {"meyer-trioplan-100-2.8", "Meyer-Optik Trioplan 100mm f/2.8", 100.f, 2.8f, false, 15, 1.f, 1.f, -0.60f, 0.30f, 1.f, 0.f, 0.25f, 0.35f, Family::Vintage},
+        {"petzval-85-2.2", "Petzval 85mm f/2.2", 85.f, 2.2f, false, 0, 1.f, 0.25f, -0.20f, 1.f, 1.f, 0.f, 0.30f, 0.40f, Family::Vintage},
 
-        // --- Cine ---
+        // --- Cine and special ---
         // Vintage cinema glass: a gentle veil, soft-edged discs, a little swirl.
-        {"cooke-speed-panchro-50-2", "Cooke Speed Panchro 50mm T2.3", 50.f, 2.f, false, 12, 1.f, -0.20f, 0.15f, 0.60f, 1.f, 0.f, 0.30f, 0.45f},
+        {"cooke-speed-panchro-50-2", "Cooke Speed Panchro 50mm T2.3", 50.f, 2.f, false, 12, 1.f, -0.20f, 0.15f, 0.60f, 1.f, 0.f, 0.30f, 0.45f, Family::CineSpecial},
+        {"anamorphic-2x-50-2", "Anamorphic 2x cine 50mm T2", 50.f, 2.f, false, 0, 1.f, 0.10f, -0.05f, 0.50f, 2.f, 0.f, 0.20f, 0.15f, Family::CineSpecial},
+        // Catadioptric: every disc is a ring.
+        {"reflex-nikkor-500-8", "Reflex-Nikkor 500mm f/8", 500.f, 8.f, true, 0, 1.f, 0.30f, 0.30f, 0.10f, 1.f, 0.45f, 0.f, 0.10f, Family::CineSpecial},
     };
     return list;
 }

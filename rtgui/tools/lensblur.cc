@@ -31,6 +31,25 @@ using namespace rtengine::procparams;
 
 const Glib::ustring LensBlur::TOOL_NAME = "lensblur";
 
+namespace
+{
+constexpr const char *kLensGroupPrefix = "group:";
+
+bool isLensGroup(const Glib::ustring &id)
+{
+    return id.compare(0, 6, kLensGroupPrefix) == 0;
+}
+}
+
+Gdk::RGBA lensHeadingColour(Gtk::Widget &widget)
+{
+    Gdk::RGBA colour;
+    if (!widget.get_style_context()->lookup_color("steep_text_dim", colour)) {
+        colour.set_rgba(0.62, 0.64, 0.68, 1.0);
+    }
+    return colour;
+}
+
 LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"), false, true),
     EditSubscriber(ET_OBJECTS), focusX(-1.0), focusY(-1.0), model(2)
 {
@@ -58,12 +77,49 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
 
     // The lens the blur is drawn by. "Custom" leaves the disc to the shape
     // buttons and the cat eye slider below.
+    // The lenses are listed by family under a heading row each; a heading is
+    // greyed and cannot be chosen.
     lens = Gtk::manage(new MyComboBoxText());
     lens->append("", M("TP_LENSBLUR_LENS_CUSTOM"));
-    for (const auto &character : rtengine::lenscharacter::all()) {
-        lens->append(character.id, character.label);
+    static const char *const familyKeys[rtengine::lenscharacter::kFamilyCount] = {
+        "TP_LENSBLUR_LENSGROUP_MODERN", "TP_LENSBLUR_LENSGROUP_SMOOTH", "TP_LENSBLUR_LENSGROUP_FASTCLASSIC",
+        "TP_LENSBLUR_LENSGROUP_VINTAGE", "TP_LENSBLUR_LENSGROUP_CINESPECIAL"
+    };
+    for (int f = 0; f < rtengine::lenscharacter::kFamilyCount; ++f) {
+        lens->append(Glib::ustring::compose("%1%2", kLensGroupPrefix, f), M(familyKeys[f]));
+        for (const auto &character : rtengine::lenscharacter::all()) {
+            if (static_cast<int>(character.family) == f) {
+                lens->append(character.id, character.label);
+            }
+        }
+    }
+    {
+        const auto cells = lens->get_cells();
+        auto *text = cells.empty() ? nullptr : dynamic_cast<Gtk::CellRendererText *>(cells.front());
+        if (text) {
+            // A greyed row alone is too faint to read as a heading: it takes
+            // the theme's secondary text colour, bold and a little smaller,
+            // with some air above it.
+            const Gdk::RGBA headingColour = lensHeadingColour(*lens);
+            lens->set_cell_data_func(*text, [text, headingColour](const Gtk::TreeModel::const_iterator &it) {
+                Glib::ustring id;
+                it->get_value(1, id);
+                const bool heading = isLensGroup(id);
+                text->property_sensitive() = !heading;
+                text->property_weight() = heading ? Pango::WEIGHT_BOLD : Pango::WEIGHT_NORMAL;
+                text->property_scale() = heading ? 0.85 : 1.0;
+                text->property_xpad() = heading ? 2 : 10;
+                text->property_ypad() = heading ? 5 : 2;
+                if (heading) {
+                    text->property_foreground_rgba() = headingColour;
+                } else {
+                    text->property_foreground_set() = false;
+                }
+            });
+        }
     }
     lens->set_active_id("");
+    lastLens = "";
     lens->set_tooltip_text(M("TP_LENSBLUR_LENS_TOOLTIP"));
     lensConn = lens->signal_changed().connect(sigc::mem_fun(*this, &LensBlur::lensChanged));
     auto *lensRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
@@ -282,6 +338,14 @@ void LensBlur::focusModeChanged()
 
 void LensBlur::lensChanged()
 {
+    // A heading is not a lens: put the last real choice back.
+    if (isLensGroup(lens->get_active_id())) {
+        lensConn.block(true);
+        lens->set_active_id(lastLens);
+        lensConn.block(false);
+        return;
+    }
+    lastLens = lens->get_active_id();
     updateSensitivity();
     model = 2;
     autoEnable();
@@ -515,10 +579,11 @@ void LensBlur::read(const ProcParams *pp, const ParamsEdited *pedited)
     {
         const bool wasBlocked = lensConn.block(true);
         lens->set_active_id(pp->lensBlur.lens);
-        if (lens->get_active_row_number() < 0) {
+        if (lens->get_active_row_number() < 0 || isLensGroup(pp->lensBlur.lens)) {
             // A lens this build does not know: draw it as Custom.
             lens->set_active_id("");
         }
+        lastLens = lens->get_active_id();
         if (!wasBlocked) {
             lensConn.block(false);
         }

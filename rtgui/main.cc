@@ -47,6 +47,7 @@
 #include "filecatalog.h"
 #include "filepanel.h"
 #include "options.h"
+#include "panelshot.h"
 #include "pathutils.h"
 #include "rtimage.h"
 #include "soundman.h"
@@ -812,6 +813,13 @@ int main (int argc, char **argv)
         if (fatalError.empty() && init_rt()) {
             Gtk::Main m (&argc, &argv);
             gdk_threads_enter();
+            // Debug rig, inert unless STEEP_PANEL_SHOT is set: draws a tool
+            // panel offscreen to a PNG and exits before any window exists.
+            if (runSteepPanelShot()) {
+                gdk_threads_leave();
+                cleanup_rt();
+                return 0;
+            }
             const std::unique_ptr<RTWindow> rtWindow (create_rt_window());
             // Debug rig, inert unless STEEP_AUTOEDIT_SELFTEST is set. This is
             // the ordinary startup path — RTApplication::on_activate only runs

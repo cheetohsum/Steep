@@ -4053,13 +4053,18 @@ TP_LENSBLUR_SHAPE_8BLADE;8-Blade
 TP_LENSBLUR_CATEYE;Cat eye
 TP_LENSBLUR_BOKEH;Boost
 TP_LENSBLUR_FOCUSRANGE_SECTION;Focus range
-TP_LENSBLUR_DEPTH;Focus Depth
+TP_LENSBLUR_DEPTH;Focus depth
 TP_LENSBLUR_DEPTH_TOOLTIP;Distance kept sharp, from near to far, on the photo's depth map (estimated the first time the tool is used on a photo). Ignored while a focus point is placed.
 TP_LENSBLUR_NEAR;Near
 TP_LENSBLUR_FAR;Far
 TP_LENSBLUR_RANGE;Depth of field
 TP_LENSBLUR_LENS;Lens
 TP_LENSBLUR_LENS_CUSTOM;Custom
+TP_LENSBLUR_LENSGROUP_CINESPECIAL;Cine and special
+TP_LENSBLUR_LENSGROUP_FASTCLASSIC;Fast classics
+TP_LENSBLUR_LENSGROUP_MODERN;Modern
+TP_LENSBLUR_LENSGROUP_SMOOTH;Smooth background
+TP_LENSBLUR_LENSGROUP_VINTAGE;Swirl and vintage
 TP_LENSBLUR_LENS_TOOLTIP;The lens the blur is drawn by: the shape of its out-of-focus discs, how they change toward the corners, their colour fringes and how large they are for its focal length and aperture.
 Custom uses the shape and cat eye below.
 TP_LENSBLUR_AMOUNT_TOOLTIP;Overall size of the blur. Around 50 is what the chosen lens gives a head-and-shoulders portrait.

@@ -144,6 +144,7 @@ set(NONCLISOURCEFILES
     alignedmalloc.cc
     aspectratios.cc
     autoedit.cc
+    panelshot.cc
     backgroundtasks.cc
     batchqueue.cc
     batchqueuebuttonset.cc

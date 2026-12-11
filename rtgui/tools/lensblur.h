@@ -26,6 +26,9 @@
 
 class MyComboBoxText;
 
+// The colour of a heading row in the lens list (the dropdown and panelshot.cc).
+Gdk::RGBA lensHeadingColour(Gtk::Widget &widget);
+
 class LensBlur final : public ToolParamBlock, public AdjusterListener, public FoldableToolPanel,
     public EditSubscriber
 {
@@ -40,6 +43,10 @@ private:
     Adjuster *planeAngle;
     MyComboBoxText *lens;
     sigc::connection lensConn;
+    Glib::ustring lastLens;   // the last real lens chosen (a heading row puts it back)
+
+    // Debug rig (panelshot.cc): renders this panel offscreen.
+    friend bool runSteepPanelShot();
     // "0": blur from the scene depth map. "1": a tilted focus plane.
     MyComboBoxText *focusMode;
     sigc::connection focusModeConn;
