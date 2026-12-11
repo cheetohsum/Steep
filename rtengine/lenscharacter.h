@@ -75,6 +75,42 @@ inline const std::vector<Character>& all()
         {"anamorphic-2x-50-2", "Anamorphic 2x cine 50mm T2", 50.f, 2.f, false, 0, 1.f, 0.10f, -0.05f, 0.50f, 2.f, 0.f, 0.20f, 0.15f},
         // Catadioptric: every disc is a ring.
         {"reflex-nikkor-500-8", "Reflex-Nikkor 500mm f/8", 500.f, 8.f, true, 0, 1.f, 0.30f, 0.30f, 0.10f, 1.f, 0.45f, 0.f, 0.10f},
+
+        // --- Smooth: lenses built for a quiet background ---
+        // The first apodisation lens: discs that fade to nothing either side
+        // of focus, and no cat eye to speak of.
+        {"minolta-stf-135-2.8", "Minolta STF 135mm f/2.8 [T4.5]", 135.f, 2.8f, false, 9, 1.f, -0.90f, -0.90f, 0.05f, 1.f, 0.f, 0.05f, 0.03f},
+        // Defocus control set for the background: very soft behind, harder
+        // in front.
+        {"nikon-dc-135-2", "Nikon AF DC-Nikkor 135mm f/2", 135.f, 2.f, false, 9, 0.90f, -0.45f, 0.40f, 0.45f, 1.f, 0.f, 0.45f, 0.30f},
+        // The plain fast telephoto: even discs, a mild cat eye.
+        {"canon-ef-135-2l", "Canon EF 135mm f/2L", 135.f, 2.f, false, 8, 0.90f, 0.08f, -0.05f, 0.40f, 1.f, 0.f, 0.25f, 0.05f},
+        // Very large, round, clean discs nearly out to the corners.
+        {"sigma-105-1.4-art", "Sigma 105mm f/1.4 DG HSM Art", 105.f, 1.4f, false, 9, 0.95f, 0.05f, 0.f, 0.20f, 1.f, 0.f, 0.08f, 0.03f},
+
+        // --- Fast classics: glow and outline wide open ---
+        // Corrected for point lights at night: rounder toward the corners
+        // than its speed suggests.
+        {"nikon-noct-58-1.2", "Nikon Noct-Nikkor 58mm f/1.2", 58.f, 1.2f, false, 9, 0.75f, 0.15f, -0.10f, 0.45f, 1.f, 0.f, 0.40f, 0.30f},
+        // The "dream lens": a heavy veil, hard-rimmed discs, slivers in the
+        // corners.
+        {"canon-50-0.95", "Canon 50mm f/0.95", 50.f, 0.95f, false, 10, 0.90f, 0.45f, -0.30f, 0.90f, 1.f, 0.f, 0.55f, 0.85f},
+        // The wide-open glow this lens is known for, over small busy discs.
+        {"leica-summilux-35-1.4-pre-asph", "Leica Summilux-M 35mm f/1.4 (pre-ASPH)", 35.f, 1.4f, false, 10, 0.90f, 0.40f, -0.25f, 0.65f, 1.f, 0.f, 0.35f, 0.75f},
+        // Six straight blades: hexagons as soon as it is stopped down.
+        {"pentax-takumar-50-1.4", "Pentax Super-Takumar 50mm f/1.4", 50.f, 1.4f, false, 6, 0.55f, 0.30f, -0.20f, 0.55f, 1.f, 0.f, 0.45f, 0.30f},
+        // Bright rings and strong colour fringing: the busy modern classic.
+        {"voigtlander-nokton-40-1.2", "Voigtlander Nokton 40mm f/1.2", 40.f, 1.2f, false, 10, 0.90f, 0.60f, -0.35f, 0.70f, 1.f, 0.f, 0.60f, 0.40f},
+
+        // --- Swirl ---
+        // The Helios's parent, longer and faster: a bigger, stronger swirl.
+        {"zeiss-biotar-75-1.5", "Carl Zeiss Jena Biotar 75mm f/1.5", 75.f, 1.5f, false, 15, 1.f, 0.35f, -0.25f, 1.f, 1.f, 0.f, 0.40f, 0.40f},
+        // Swirl with a soap bubble's rim: between the Helios and the Trioplan.
+        {"meyer-primoplan-58-1.9", "Meyer-Optik Primoplan 58mm f/1.9", 58.f, 1.9f, false, 14, 1.f, 0.65f, -0.40f, 0.80f, 1.f, 0.f, 0.30f, 0.35f},
+
+        // --- Cine ---
+        // Vintage cinema glass: a gentle veil, soft-edged discs, a little swirl.
+        {"cooke-speed-panchro-50-2", "Cooke Speed Panchro 50mm T2.3", 50.f, 2.f, false, 12, 1.f, -0.20f, 0.15f, 0.60f, 1.f, 0.f, 0.30f, 0.45f},
     };
     return list;
 }
