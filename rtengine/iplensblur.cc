@@ -659,18 +659,46 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
         }
     }
 
-    std::vector<int> zoneOfColumn(sw, 0);
-    std::vector<int> zoneOfRow(sh, 0);
+    // Each cell blends the kernels of the two nearest zones along each axis.
+    // A cell takes one zone's disc and its neighbour the next zone's: the
+    // two differ by a fraction of a cell in where the cat eye clips them,
+    // which on a large bright disc reads as a hard line across it at every
+    // zone boundary. Blending across the middle half of each zone makes the
+    // change continuous; the middle of a zone keeps a single kernel.
+    struct ZoneBlend {
+        int z0 = 0;
+        int z1 = 0;
+        float t = 0.f;   // weight of z1
+    };
+    const auto zoneBlend = [](double pos, double full, int zones) -> ZoneBlend {
+        constexpr double kBlendWidth = 0.5; // of a zone, centred on the boundary
+        ZoneBlend b;
+        const double zc = pos / full * zones - 0.5;   // 0 at the first zone's centre
+
+        if (zc <= 0.0) {
+            return b;
+        }
+
+        if (zc >= zones - 1) {
+            b.z0 = b.z1 = zones - 1;
+            return b;
+        }
+
+        b.z0 = static_cast<int>(zc);
+        b.z1 = b.z0 + 1;
+        b.t = static_cast<float>(std::max(0.0, std::min(1.0, (zc - b.z0 - 0.5) / kBlendWidth + 0.5)));
+        return b;
+    };
+    std::vector<ZoneBlend> zoneOfColumn(sw);
+    std::vector<ZoneBlend> zoneOfRow(sh);
 
     if (zoned) {
         for (int gx = 0; gx < sw; ++gx) {
-            const double fx = f.originX + (gx + 0.5) * factor * f.scale;
-            zoneOfColumn[gx] = std::max(0, std::min(zonesX - 1, static_cast<int>(fx / f.fullW * zonesX)));
+            zoneOfColumn[gx] = zoneBlend(f.originX + (gx + 0.5) * factor * f.scale, f.fullW, zonesX);
         }
 
         for (int gy = 0; gy < sh; ++gy) {
-            const double fy = f.originY + (gy + 0.5) * factor * f.scale;
-            zoneOfRow[gy] = std::max(0, std::min(zonesY - 1, static_cast<int>(fy / f.fullH * zonesY)));
+            zoneOfRow[gy] = zoneBlend(f.originY + (gy + 0.5) * factor * f.scale, f.fullH, zonesY);
         }
     }
 
@@ -788,48 +816,70 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
 
             for (int gy = b0; gy < gatherEnd; ++gy) {
                 const bool rowInside = gy - extent >= 0 && gy + extent < sh;
-                const int zoneRow = zoneOfRow[gy] * zonesX;
+                const ZoneBlend &zr = zoneOfRow[gy];
 
                 for (int gx = 0; gx < sw; ++gx) {
-                    const size_t zone = static_cast<size_t>(zoneRow + zoneOfColumn[gx]);
-                    const auto &taps = kernels[zone];
+                    const ZoneBlend &zc = zoneOfColumn[gx];
                     const float *centre = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 5];
+                    const bool inside = rowInside && gx >= extent && gx < sw - extent;
                     float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f, am = 0.f, tw = 0.f;
 
-                    if (rowInside && gx >= extent && gx < sw - extent) {
-                        const auto &offs = offsets[zone];
-
-                        for (size_t i = 0; i < taps.size(); ++i) {
-                            const float *p = centre + offs[i];
-                            const float w = taps[i].w;
-                            const float wc = taps[i].wc;
-                            ax += wc * p[0];
-                            ay += w * p[1];
-                            az += wc * p[2];
-                            aw += w * p[3];
-                            am += w * p[4];
-                            tw += w;
+                    const auto gatherZone = [&](int zoneY, int zoneX, float weight) {
+                        if (weight <= 0.f) {
+                            return;
                         }
-                    } else {
-                        // Outside the buffer contributes nothing; the means
-                        // renormalise over what is there.
-                        for (const auto &t : taps) {
-                            const int xx = gx + t.dx;
-                            const int yy = gy + t.dy;
 
-                            if (xx < 0 || yy < 0 || xx >= sw || yy >= sh) {
-                                continue;
+                        const size_t zone = static_cast<size_t>(zoneY) * zonesX + zoneX;
+                        const auto &taps = kernels[zone];
+                        float bx = 0.f, by = 0.f, bz = 0.f, bw = 0.f, bm = 0.f, bt = 0.f;
+
+                        if (inside) {
+                            const auto &offs = offsets[zone];
+
+                            for (size_t i = 0; i < taps.size(); ++i) {
+                                const float *p = centre + offs[i];
+                                const float w = taps[i].w;
+                                const float wc = taps[i].wc;
+                                bx += wc * p[0];
+                                by += w * p[1];
+                                bz += wc * p[2];
+                                bw += w * p[3];
+                                bm += w * p[4];
+                                bt += w;
                             }
+                        } else {
+                            // Outside the buffer contributes nothing; the means
+                            // renormalise over what is there.
+                            for (const auto &t : taps) {
+                                const int xx = gx + t.dx;
+                                const int yy = gy + t.dy;
 
-                            const float *p = &grid[(static_cast<size_t>(yy - g0) * sw + xx) * 5];
-                            ax += t.wc * p[0];
-                            ay += t.w * p[1];
-                            az += t.wc * p[2];
-                            aw += t.w * p[3];
-                            am += t.w * p[4];
-                            tw += t.w;
+                                if (xx < 0 || yy < 0 || xx >= sw || yy >= sh) {
+                                    continue;
+                                }
+
+                                const float *p = &grid[(static_cast<size_t>(yy - g0) * sw + xx) * 5];
+                                bx += t.wc * p[0];
+                                by += t.w * p[1];
+                                bz += t.wc * p[2];
+                                bw += t.w * p[3];
+                                bm += t.w * p[4];
+                                bt += t.w;
+                            }
                         }
-                    }
+
+                        ax += weight * bx;
+                        ay += weight * by;
+                        az += weight * bz;
+                        aw += weight * bw;
+                        am += weight * bm;
+                        tw += weight * bt;
+                    };
+
+                    gatherZone(zr.z0, zc.z0, (1.f - zr.t) * (1.f - zc.t));
+                    gatherZone(zr.z0, zc.z1, (1.f - zr.t) * zc.t);
+                    gatherZone(zr.z1, zc.z0, zr.t * (1.f - zc.t));
+                    gatherZone(zr.z1, zc.z1, zr.t * zc.t);
 
                     // No pixel of the layer within reach: nothing to show
                     // here, whatever the layer would cover.
