@@ -1,5 +1,6 @@
 // Runtime side of the traced halation kernels (see filmhalation.h).
 
+#include "previewquality.h"
 #include "filmhalation.h"
 
 #include <algorithm>
@@ -224,7 +225,7 @@ void convolve(Construction construction, float** const src[kChannels], float** c
 #ifdef RT_FFTW3F_OMP
     if (multiThread) {
         fftwf_init_threads();
-        fftwf_plan_with_nthreads(std::min(omp_get_max_threads(), 8)); // past 8 threads the 2D DCTs gain little and collapse under background load
+        fftwf_plan_with_nthreads(rtengine::fftwThreadCount(omp_get_max_threads()));
     }
 #endif
 

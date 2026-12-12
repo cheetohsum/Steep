@@ -323,6 +323,16 @@ bool isPreviewShowingMask(const StagedImageProcessor* processor)
     return coordinator && coordinator->isShowingMaskView();
 }
 
+int fftwThreadCount(int available)
+{
+    static const int forced = []() {
+        const char* const env = std::getenv("STEEP_FFTW_THREADS");
+        return env ? std::atoi(env) : 0;
+    }();
+    const int cap = forced > 0 ? forced : 4;
+    return std::max(1, std::min(available, cap));
+}
+
 int rawStageThreadCount(int available)
 {
     static const int forced = []() {

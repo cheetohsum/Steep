@@ -14,13 +14,15 @@ constexpr int previewThreadCount(int available)
 
 // Team width for one preview pass. Measured on a 26 MP frame at fit zoom
 // (16 logical processors), 4 -> 8 threads: exposure 25 -> 20 ms per slider
-// tick, vibrance 41 -> 33, channel mixer 27 -> 22 -- but a pass that runs
-// local adjustments goes from 84 to 150 ms, so those keep the narrow team.
+// tick, vibrance 41 -> 33, channel mixer 27 -> 22. Local adjustments used to
+// keep a team of 4 (84 -> 150 ms at 8): that was FFTW planning its DCTs with
+// the whole team, fixed in fftwThreadCount; with it, 4 -> 8 threads takes a
+// locallab exposure tick 66 -> 46 ms and three spots 94 -> 76.
 // Half the machine at most: the GUI thread scales and paints every frame
 // while the next one renders.
-constexpr int interactiveThreadCount(int available, bool localAdjustments)
+constexpr int interactiveThreadCount(int available, bool /* localAdjustments */)
 {
-    return localAdjustments || available <= 4
+    return available <= 4
         ? previewThreadCount(available)
         : (available / 2 < 4 ? 4 : (available / 2 > 8 ? 8 : available / 2));
 }
@@ -31,6 +33,13 @@ constexpr int interactiveThreadCount(int available, bool localAdjustments)
 // threads. It gets three quarters of the machine; the rest stays with the GUI
 // and whatever else is running. STEEP_RAW_THREADS=<n> overrides, for tuning.
 int rawStageThreadCount(int available);
+
+// Threads for one FFTW transform (halation's and local adjustments' 2D
+// DCTs) out of a team of `available`: at most 4. With FFTW's OpenMP
+// threads, a preview-sized DCT on 8 threads took a locallab tick from 46 to
+// 122 ms (160 on 16), and a halation export from about 5.5 to 16 s on 16;
+// halation is flat from 1 to 8. STEEP_FFTW_THREADS=<n> overrides, for tuning.
+int fftwThreadCount(int available);
 
 // Widens the calling thread's OpenMP team for a raw stage and puts the
 // previous width back on the way out.
