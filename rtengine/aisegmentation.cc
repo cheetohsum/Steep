@@ -255,13 +255,91 @@ struct AISegmentationEngine::Impl {
     std::mutex runMutex;
     std::atomic<long long> lastUse{0};
 
+    // The ONNX Runtime environment, session options and DirectML provider.
+    // Built on first use rather than in init(): creating them (DirectML
+    // enumerates the adapters) cost every launch about 0.3 s before the
+    // window existed, for a model most sessions never run. Caller holds
+    // runMutex.
+    bool runtimeFailed = false;
+
+    bool buildRuntimeLocked()
+    {
+        if (env && sessionOptions && memoryInfo) {
+            return true;
+        }
+        if (runtimeFailed) {
+            return false;
+        }
+        runtimeFailed = true;   // until everything below has worked
+
+        api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
+        if (!api) {
+            return false;
+        }
+
+        OrtStatus* status = api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "RawTherapee_AI", &env);
+        if (status) {
+            api->ReleaseStatus(status);
+            return false;
+        }
+
+        status = api->CreateSessionOptions(&sessionOptions);
+        if (status) {
+            api->ReleaseStatus(status);
+            return false;
+        }
+
+        api->SetSessionGraphOptimizationLevel(sessionOptions, ORT_ENABLE_ALL);
+
+#ifdef RT_AI_MASKING_DIRECTML
+        api->DisableMemPattern(sessionOptions);
+        api->DisableCpuMemArena(sessionOptions);
+        api->SetSessionExecutionMode(sessionOptions, ORT_SEQUENTIAL);
+        status = OrtSessionOptionsAppendExecutionProvider_DML(sessionOptions, 0);
+        if (status) {
+            fprintf(stderr, "AI Masking: DirectML unavailable (%s), using CPU\n",
+                    api->GetErrorMessage(status));
+            api->ReleaseStatus(status);
+        } else {
+            usingDirectML = true;
+            fprintf(stderr, "AI Masking: using DirectML execution provider\n");
+        }
+#endif
+
+        if (!usingDirectML) {
+            const unsigned int hardwareThreads = std::thread::hardware_concurrency();
+            const int inferenceThreads = static_cast<int>(
+                std::max(1u, std::min(4u, hardwareThreads > 1 ? hardwareThreads / 2 : 1u)));
+            api->SetIntraOpNumThreads(sessionOptions, inferenceThreads);
+        }
+
+        // Worker threads otherwise spin after each Run, busy-waiting against
+        // the preview's OpenMP team for as long as the session lives.
+        {
+            OrtStatus* spinStatus = api->AddSessionConfigEntry(sessionOptions,
+                                                               "session.intra_op.allow_spinning", "0");
+            if (spinStatus) {
+                api->ReleaseStatus(spinStatus);
+            }
+        }
+
+        status = api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memoryInfo);
+        if (status) {
+            api->ReleaseStatus(status);
+            return false;
+        }
+
+        runtimeFailed = false;
+        return true;
+    }
+
     // Caller holds runMutex.
     bool loadSessionLocked()
     {
         if (session) {
             return true;
         }
-        if (!api || !env || !sessionOptions || modelPath.empty()) {
+        if (modelPath.empty() || !buildRuntimeLocked()) {
             return false;
         }
 #ifdef _WIN32
@@ -327,69 +405,14 @@ AISegmentationEngine::~AISegmentationEngine()
 bool AISegmentationEngine::init(const std::string& modelPath)
 {
     pImpl->modelPath = modelPath;
-    pImpl->api = OrtGetApiBase()->GetApi(ORT_API_VERSION);
-    if (!pImpl->api) {
-        return false;
-    }
 
-    OrtStatus* status = pImpl->api->CreateEnv(ORT_LOGGING_LEVEL_WARNING, "RawTherapee_AI", &pImpl->env);
-    if (status) {
-        pImpl->api->ReleaseStatus(status);
-        return false;
-    }
-
-    status = pImpl->api->CreateSessionOptions(&pImpl->sessionOptions);
-    if (status) {
-        pImpl->api->ReleaseStatus(status);
-        return false;
-    }
-
-    pImpl->api->SetSessionGraphOptimizationLevel(pImpl->sessionOptions, ORT_ENABLE_ALL);
-
-#ifdef RT_AI_MASKING_DIRECTML
-    pImpl->api->DisableMemPattern(pImpl->sessionOptions);
-    pImpl->api->DisableCpuMemArena(pImpl->sessionOptions);
-    pImpl->api->SetSessionExecutionMode(pImpl->sessionOptions, ORT_SEQUENTIAL);
-    status = OrtSessionOptionsAppendExecutionProvider_DML(pImpl->sessionOptions, 0);
-    if (status) {
-        fprintf(stderr, "AI Masking: DirectML unavailable (%s), using CPU\n",
-                pImpl->api->GetErrorMessage(status));
-        pImpl->api->ReleaseStatus(status);
-    } else {
-        pImpl->usingDirectML = true;
-        fprintf(stderr, "AI Masking: using DirectML execution provider\n");
-    }
-#endif
-
-    if (!pImpl->usingDirectML) {
-        const unsigned int hardwareThreads = std::thread::hardware_concurrency();
-        const int inferenceThreads = static_cast<int>(
-            std::max(1u, std::min(4u, hardwareThreads > 1 ? hardwareThreads / 2 : 1u)));
-        pImpl->api->SetIntraOpNumThreads(pImpl->sessionOptions, inferenceThreads);
-    }
-
-    // Worker threads otherwise spin after each Run, busy-waiting against
-    // the preview's OpenMP team for as long as the session lives.
-    {
-        OrtStatus* spinStatus = pImpl->api->AddSessionConfigEntry(pImpl->sessionOptions,
-                                                                  "session.intra_op.allow_spinning", "0");
-        if (spinStatus) {
-            pImpl->api->ReleaseStatus(spinStatus);
-        }
-    }
-
-    // The session itself is built on first use (loadSessionLocked, the same
-    // path that rebuilds it after the idle reaper frees it). Building it here
-    // ran before the window existed and cost every launch 1-3 s, often for
-    // nothing: unused for a minute, the reaper freed it again.
+    // The runtime and the session are both built on first use
+    // (loadSessionLocked, the same path that rebuilds the session after the
+    // idle reaper frees it). Building them here ran before the window
+    // existed and cost every launch 1-3 s (session) and 0.3 s (runtime),
+    // often for nothing: unused for a minute, the reaper freed it again.
     if (!g_file_test(modelPath.c_str(), G_FILE_TEST_IS_REGULAR)) {
         fprintf(stderr, "AI Masking: model not found: %s\n", modelPath.c_str());
-        return false;
-    }
-
-    status = pImpl->api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &pImpl->memoryInfo);
-    if (status) {
-        pImpl->api->ReleaseStatus(status);
         return false;
     }
 
