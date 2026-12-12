@@ -920,6 +920,12 @@ private:
             ipf.removeSpots(baseImg, imgsrc, params.spot.entries, pp, currWB, nullptr, tr);
         }
 
+        // The AI inputs (depth map, class masks) are built from the source by
+        // getImage(), which reads the demosaiced planes flush() frees. A
+        // batch export flushes, so build them here, while the planes are
+        // still there; the stages that use them later find them prepared.
+        prepareAIInputs(params);
+
         // at this stage, we can flush the raw data to free up quite an important amount of memory
         // commented out because it makes the application crash when batch processing...
         // TODO: find a better place to flush rawData and rawRGB
@@ -928,6 +934,34 @@ private:
         }
 
         return true;
+    }
+
+    void prepareAIInputs(const procparams::ProcParams& params)
+    {
+#ifdef RT_AI_MASKING
+        // An export estimates the depth map when the session has not
+        // already. (Not when a probe supplies the map: see iplensblur.cc.)
+        if (ImProcFunctions::lensBlurSceneActive(params.lensBlur)
+            && ImProcFunctions::lensBlurSceneNeedsDepth(params.lensBlur) && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
+            ensureSceneDepth(imgsrc, params, currWB, true);
+        }
+
+        if (params.locallab.enabled && !params.locallab.spots.empty() && getAISegmentationEngine().isInitialized()) {
+            const bool needsAIMask = std::any_of(
+                params.locallab.spots.begin(), params.locallab.spots.end(),
+                [](const procparams::LocallabParams::LocallabSpot& spot) {
+                    return spot.useAIMask;
+                });
+            if (needsAIMask) {
+                // Same input as the editor's, so the export masks exactly
+                // what the preview showed.
+                ensureAIMasks(imgsrc, params, currWB, true, aiMasksNeedDepth(params));
+            }
+        }
+#else
+        (void)params;
+#endif
+        aiInputsPrepared = true;
     }
 
     void stage_denoise()
@@ -1072,9 +1106,10 @@ private:
         int fullH = 0;
         imgsrc->getFullSize(fullW, fullH, tr);
 #ifdef RT_AI_MASKING
-        // An export estimates the depth map here when the session has not
-        // already. (Not when a probe supplies the map: see iplensblur.cc.)
-        if (ImProcFunctions::lensBlurSceneNeedsDepth(params.lensBlur) && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
+        // Normally estimated by prepareAIInputs() before the source was
+        // flushed; only a pipeline that skipped stage_init's end gets here.
+        if (!aiInputsPrepared && ImProcFunctions::lensBlurSceneNeedsDepth(params.lensBlur)
+            && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
             ensureSceneDepth(imgsrc, params, currWB, true);
         }
 #endif
@@ -1129,7 +1164,7 @@ private:
 
         if (params.locallab.enabled && params.locallab.spots.size() > 0) {
 #ifdef RT_AI_MASKING
-            if (getAISegmentationEngine().isInitialized()) {
+            if (!aiInputsPrepared && getAISegmentationEngine().isInitialized()) {
                 const bool needsAIMask = std::any_of(
                     params.locallab.spots.begin(), params.locallab.spots.end(),
                     [](const procparams::LocallabParams::LocallabSpot& spot) {
@@ -2568,6 +2603,9 @@ private:
 
     double expcomp;
     bool sceneLensBlurDone = false;
+    // prepareAIInputs() ran: the depth map and class masks were built before
+    // the source was flushed, so later stages must not rebuild them from it.
+    bool aiInputsPrepared = false;
     int bright;
     int contr;
     int black;
