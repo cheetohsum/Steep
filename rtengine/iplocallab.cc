@@ -7061,7 +7061,7 @@ void ImProcFunctions::retinex_pde(const float * datain, float * dataout, int bfw
 #ifdef RT_FFTW3F_OMP
     if (multiThread) {
         fftwf_init_threads();
-        fftwf_plan_with_nthreads(omp_get_max_threads());
+        fftwf_plan_with_nthreads(std::min(omp_get_max_threads(), 8)); // past 8 threads the 2D DCTs gain little and collapse under background load
     }
 
 #endif
@@ -10370,7 +10370,7 @@ void ImProcFunctions::exposure_pde(float * dataor, float * datain, float * datao
 #ifdef RT_FFTW3F_OMP
     if (multiThread) {
         fftwf_init_threads();
-        fftwf_plan_with_nthreads(omp_get_max_threads());
+        fftwf_plan_with_nthreads(std::min(omp_get_max_threads(), 8)); // past 8 threads the 2D DCTs gain little and collapse under background load
     }
 
 #endif
@@ -10459,7 +10459,7 @@ void ImProcFunctions::fftw_convol_blur(float * input, float * output, int bfw, i
 #ifdef RT_FFTW3F_OMP
     if (multiThread) {
         fftwf_init_threads();
-        fftwf_plan_with_nthreads(omp_get_max_threads());
+        fftwf_plan_with_nthreads(std::min(omp_get_max_threads(), 8)); // past 8 threads the 2D DCTs gain little and collapse under background load
     }
 
 #endif

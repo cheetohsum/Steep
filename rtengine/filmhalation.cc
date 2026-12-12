@@ -224,7 +224,7 @@ void convolve(Construction construction, float** const src[kChannels], float** c
 #ifdef RT_FFTW3F_OMP
     if (multiThread) {
         fftwf_init_threads();
-        fftwf_plan_with_nthreads(omp_get_max_threads());
+        fftwf_plan_with_nthreads(std::min(omp_get_max_threads(), 8)); // past 8 threads the 2D DCTs gain little and collapse under background load
     }
 #endif
 
@@ -253,7 +253,7 @@ void convolve(Construction construction, float** const src[kChannels], float** c
         leanX.resize(n);
         leanY.resize(n);
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
@@ -279,7 +279,7 @@ void convolve(Construction construction, float** const src[kChannels], float** c
         }
         const auto fill = [&](const std::vector<float>* modulation) {
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) if (multiThread)
+            #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
             for (int y = 0; y < height; ++y) {
                 for (int x = 0; x < width; ++x) {
@@ -307,7 +307,7 @@ void convolve(Construction construction, float** const src[kChannels], float** c
     // Fills acc with sum_b factor[b] * transfer(nu) * coefficients[b].
     const auto multiply = [&](int k, bool useG, float* const* coefficients, bool subtract) {
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
         for (int v = 0; v < height; ++v) {
             const double fv = v / (2.0 * height);
@@ -341,7 +341,7 @@ void convolve(Construction construction, float** const src[kChannels], float** c
         multiply(k, false, coef, subtractUniform);
         fftwf_execute_r2r(backward, acc, work);
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
         for (int y = 0; y < height; ++y) {
             for (int x = 0; x < width; ++x) {
@@ -359,7 +359,7 @@ void convolve(Construction construction, float** const src[kChannels], float** c
             multiply(k, true, axis == 0 ? coefX : coefY, false);
             fftwf_execute_r2r(backward, acc, work);
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) if (multiThread)
+            #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
             for (int y = 0; y < height; ++y) {
                 const float* row = work + static_cast<size_t>(y) * width;

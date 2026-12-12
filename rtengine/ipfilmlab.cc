@@ -155,7 +155,7 @@ inline void convolveRows(float** src, float** dst, int width, int height, const 
 {
     const int radius = static_cast<int>(taps.size()) - 1;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (multiThread)
+    #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
     for (int row = 0; row < height; ++row) {
         const float* const in = src[row];
@@ -1995,7 +1995,7 @@ void makeV4PrintLUT(
     std::vector<float> signal(static_cast<size_t>(N) * N * N * 3);
 
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (multiThread)
+    #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
     for (int i = 0; i < N; ++i) {
         for (int j = 0; j < N; ++j) {
@@ -2099,7 +2099,7 @@ void makeV4PrintLUT(
     }
 
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (multiThread)
+    #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
     for (int i = 0; i < N; ++i) {
         for (int j = 0; j < N; ++j) {
@@ -2615,7 +2615,7 @@ void filmPresetsV3(
         array2D<float> halationScratch(halationWidth, halationHeight, ARRAY2D_CLEAR_DATA);
 
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
         for (int row = 0; row < halationHeight; ++row) {
             for (int col = 0; col < halationWidth; ++col) {
@@ -2696,7 +2696,7 @@ void filmPresetsV3(
         halationScratch.free();
 
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
         for (int row = 0; row < halationHeight; ++row) {
             for (int col = 0; col < halationWidth; ++col) {
@@ -2820,7 +2820,7 @@ void filmPresetsV3(
         }
         float tapPeakMax = 0.f; // diagnostics only
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) reduction(max:tapPeakMax) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) reduction(max:tapPeakMax) if (multiThread)
 #endif
         for (int y = 0; y < halationHeight; ++y) {
             for (int x = 0; x < halationWidth; ++x) {
@@ -3096,7 +3096,7 @@ void filmPresetsV3(
                 sceneLuma(lab->W, lab->H);
             }
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) if (multiThread)
+            #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
             for (int row = 0; row < lab->H; ++row) {
                 for (int col = 0; col < lab->W; ++col) {
@@ -3140,7 +3140,7 @@ void filmPresetsV3(
                 const int skirtRadius = static_cast<int>(skirt.size()) - 1;
                 const int lastRow = lab->H - 1;
 #ifdef _OPENMP
-                #pragma omp parallel for schedule(static) if (multiThread)
+                #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
                 for (int row = 0; row < lab->H; ++row) {
                     float* const out = layer[row];
@@ -3203,7 +3203,7 @@ void filmPresetsV3(
             adjacencyBlur(lab->W, lab->H, ARRAY2D_CLEAR_DATA);
 
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(static) if (multiThread)
+            #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
             for (int row = 0; row < lab->H; ++row) {
                 for (int col = 0; col < lab->W; ++col) {
@@ -3297,7 +3297,7 @@ void filmPresetsV3(
     const bool monochromeOutput = stockRecord.stockClass == StockClass::Monochrome || processName == "bw";
     const float couplerStrength = coupling * v4CouplerClassGain(stockRecord.stockClass);
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (multiThread)
+    #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
     for (int row = 0; row < lab->H; ++row) {
         for (int col = 0; col < lab->W; ++col) {
@@ -3528,7 +3528,7 @@ void filmPresetsV3(
         const int radius = LIM(static_cast<int>((1.25f + std::max(detailGain * -2.f, 0.f)) / scale + 0.5f), 1, 3);
         boxblur(lab->L, static_cast<float**>(blurredL), radius, lab->W, lab->H, multiThread);
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
         for (int row = 0; row < lab->H; ++row) {
             for (int col = 0; col < lab->W; ++col) {
@@ -3741,7 +3741,7 @@ void ImProcFunctions::filmPresets(
         halationOuter(halationWidth, halationHeight, ARRAY2D_CLEAR_DATA);
 
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
         for (int row = 0; row < halationHeight; ++row) {
             for (int col = 0; col < halationWidth; ++col) {
@@ -3773,7 +3773,7 @@ void ImProcFunctions::filmPresets(
         boxblur(static_cast<float**>(halationSource), static_cast<float**>(halationOuter), outerRadius, halationWidth, halationHeight, multiThread);
 
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(static) if (multiThread)
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
         for (int row = 0; row < halationHeight; ++row) {
             for (int col = 0; col < halationWidth; ++col) {
