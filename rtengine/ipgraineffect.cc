@@ -37,35 +37,8 @@ void ImProcFunctions::grainEffect(LabImage *lab, const GrainParams &params, int 
     GrainCharacter character = film ? filmGrainCharacter(*film) : GrainCharacter();
     character.style = grainStyleFromName(params.style.c_str());
 
-    const int w = lab->W;
-    const int h = lab->H;
-
-    Imagefloat *tmp = new Imagefloat(w, h);
-
-    // Copy L channel to g (grain operates on g channel as luminance)
-    // Copy a→r, b→b to preserve the pattern used by filmGrain
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            tmp->g(y, x) = lab->L[y][x];
-            tmp->r(y, x) = lab->a[y][x];
-            tmp->b(y, x) = lab->b[y][x];
-        }
-    }
-
-    filmGrainV2(tmp, params.iso, params.strength, params.scale, params.color, originX, originY, oscale, fw, fh,
-                character);
-
-    // Copy luminance - and, when chroma grain ran, a/b - back
-    for (int y = 0; y < h; y++) {
-        for (int x = 0; x < w; x++) {
-            lab->L[y][x] = tmp->g(y, x);
-
-            if (params.color > 0) {
-                lab->a[y][x] = tmp->r(y, x);
-                lab->b[y][x] = tmp->b(y, x);
-            }
-        }
-    }
-
-    delete tmp;
+    // In place: a and b change only when chroma grain is asked for (the
+    // copy this replaced wrote them back only then).
+    filmGrainPlanes(lab->L, lab->a, lab->b, lab->W, lab->H, params.color > 0, params.iso, params.strength,
+                    params.scale, params.color, originX, originY, oscale, fw, fh, character);
 }

@@ -441,6 +441,12 @@ enum class BlurType {
     void filmGrainV2(Imagefloat *lab, int isogr, int strengr, int scalegr, int colorgr,
                      int originX, int originY, double oscale, int fullW, int fullH,
                      const GrainCharacter &character);
+    // The same on L, a and b planes (Lab scale) without a copy. chroma=false
+    // leaves a and b untouched, as a caller that copies back only L wants.
+    void filmGrainPlanes(float **L, float **a, float **b, int W, int H, bool chroma,
+                         int isogr, int strengr, int scalegr, int colorgr,
+                         int originX, int originY, double oscale, int fullW, int fullH,
+                         const GrainCharacter &character);
     void log_encode(Imagefloat *rgb, struct local_params & lp, bool multiThread, int bfw, int bfh);
     void getAutoLogloc(int sp, ImageSource *imgsrc, float *sourceg, float *blackev, float *whiteev, bool *blackredu, bool *Autogr, float *sourceab, int *whits, int *blacks, int *whitslog, int *blackslog, int fw, int fh, float xsta, float xend, float ysta, float yend, int SCALE);
 

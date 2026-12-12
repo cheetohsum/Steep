@@ -46,6 +46,9 @@
 #include "graincharacter.h"
 #include "rt_math.h"
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 
@@ -533,6 +536,92 @@ float unitSigma()
     return sigma;
 }
 
+// The grain field (the splatted lattices) depends only on where the buffer
+// sits in the frame, its scale and the lattices -- not on the picture or the
+// strength. A slider tick on any other tool, or on Grain's strength, would
+// otherwise redraw an identical field: ~300 ms of every preview pass at fit
+// zoom. Kept for the preview and the detail crop; thumbnails (tiny) and
+// exports (one pass, too big to hold) draw it band by band as before.
+constexpr int FIELD_BAND = 32;
+constexpr int FIELD_MAX = 7;
+
+struct FieldKey {
+    int width = 0;
+    int height = 0;
+    int originX = 0;
+    int originY = 0;
+    double scale = 0.;
+    int fields = 0;
+    Lattice lattice[FIELD_MAX] = {};
+
+    bool operator==(const FieldKey& o) const
+    {
+        if (width != o.width || height != o.height || originX != o.originX || originY != o.originY
+            || scale != o.scale || fields != o.fields) {
+            return false;
+        }
+        for (int f = 0; f < fields; ++f) {
+            if (lattice[f].cell != o.lattice[f].cell || lattice[f].amp != o.lattice[f].amp
+                || lattice[f].seed != o.lattice[f].seed) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct GrainField {
+    FieldKey key;
+    std::vector<float> data;   // `fields` planes of width x height
+};
+
+std::mutex fieldCacheMutex;
+std::deque<std::shared_ptr<const GrainField>> fieldCache;
+
+bool fieldCacheable(int width, int height, int fields)
+{
+    const double pixels = double(width) * height;
+    return pixels >= 256. * 256. && pixels * fields * sizeof(float) <= 64. * 1024 * 1024;
+}
+
+// The planes exactly as the banded loop draws them (same bands, so every
+// pixel sums its blobs in the same order: bit-identical).
+std::shared_ptr<const GrainField> grainField(const FieldKey& key, bool multiThread)
+{
+    {
+        std::lock_guard<std::mutex> lock(fieldCacheMutex);
+        for (const auto& entry : fieldCache) {
+            if (entry->key == key) {
+                return entry;
+            }
+        }
+    }
+
+    auto field = std::make_shared<GrainField>();
+    field->key = key;
+    const int W = key.width, H = key.height;
+    const size_t plane = size_t(W) * H;
+    field->data.assign(plane * key.fields, 0.f);
+    const int bands = (H + FIELD_BAND - 1) / FIELD_BAND;
+#ifdef _OPENMP
+#   pragma omp parallel for schedule(dynamic) if (multiThread)
+#endif
+    for (int band = 0; band < bands; ++band) {
+        const int y0 = band * FIELD_BAND, rows = std::min(FIELD_BAND, H - y0);
+        for (int f = 0; f < key.fields; ++f) {
+            splat(field->data.data() + f * plane + size_t(y0) * W, W, y0, rows, key.lattice[f], key.scale,
+                  key.originX, key.originY);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(fieldCacheMutex);
+    fieldCache.push_front(field);
+    while (fieldCache.size() > 2) {   // the preview and one detail crop
+        fieldCache.pop_back();
+    }
+    return field;
+}
+
 // Where in the tone scale the granularity lives: a hump centred on the
 // stock's density peak, reaching well down into the shadows (a thin negative
 // printed up is where grain is seen most), short toward white, with a floor
@@ -654,8 +743,16 @@ void ImProcFunctions::filmGrainV2(Imagefloat *lab, int isogr, int strengr, int s
                                   int originX, int originY, double oscale, int fullW, int fullH,
                                   const GrainCharacter &character)
 {
+    filmGrainPlanes(lab->g.ptrs, lab->r.ptrs, lab->b.ptrs, lab->getWidth(), lab->getHeight(), true,
+                    isogr, strengr, scalegr, colorgr, originX, originY, oscale, fullW, fullH, character);
+}
+
+void ImProcFunctions::filmGrainPlanes(float **planeL, float **planeA, float **planeB, int W, int H, bool chroma,
+                                      int isogr, int strengr, int scalegr, int colorgr,
+                                      int originX, int originY, double oscale, int fullW, int fullH,
+                                      const GrainCharacter &character)
+{
     using namespace grainv3;
-    const int W = lab->getWidth(), H = lab->getHeight();
     if (W <= 0 || H <= 0 || strengr <= 0) return;
     const double s = std::max(oscale, 1.);
     const double wd = std::max(1, std::min(fullW, fullH));
@@ -681,7 +778,7 @@ void ImProcFunctions::filmGrainV2(Imagefloat *lab, int isogr, int strengr, int s
         const bool lines = character.style == GRAIN_LINESCREEN;
         const double k = 2. * RT_PI / pitch * std::sqrt(.5);
         constexpr float PAPER = .96f * 32768.f, INK = .06f * 32768.f;
-        float **pL = lab->g.ptrs, **pa = lab->r.ptrs, **pb = lab->b.ptrs;
+        float **pL = planeL, **pa = planeA, **pb = planeB;
 #ifdef _OPENMP
 #       pragma omp parallel for schedule(static) if (multiThread)
 #endif
@@ -694,9 +791,11 @@ void ImProcFunctions::filmGrainV2(Imagefloat *lab, int isogr, int strengr, int s
                 const float dark = 1.f - LIM(pL[j][i] / 32768.f, 0.f, 1.f);
                 const float ink = LIM((dark - screen) / (2.f * edge) + .5f, 0.f, 1.f);
                 pL[j][i] += (PAPER + (INK - PAPER) * ink - pL[j][i]) * fade;
-                const float keep = 1.f - drain * fade;
-                pa[j][i] *= keep;
-                pb[j][i] *= keep;
+                if (chroma) {
+                    const float keep = 1.f - drain * fade;
+                    pa[j][i] *= keep;
+                    pb[j][i] *= keep;
+                }
             }
         }
         return;
@@ -735,40 +834,85 @@ void ImProcFunctions::filmGrainV2(Imagefloat *lab, int isogr, int strengr, int s
     const float shared = std::sqrt(1.f - independence * independence);
     const float peak = LIM(character.densityPeak, .1f, .9f);
 
-    float **lab_L = lab->g.ptrs;
-    float **lab_a = lab->r.ptrs;
-    float **lab_b = lab->b.ptrs;
-    constexpr int BAND = 32;
+    float **lab_L = planeL;
+    float **lab_a = planeA;
+    float **lab_b = planeB;
+    constexpr int BAND = FIELD_BAND;
     const int bands = (H + BAND - 1) / BAND;
     const int fields = colour ? 7 : 4;
+
+    std::shared_ptr<const GrainField> cached;
+    if (fieldCacheable(W, H, fields)) {
+        FieldKey key;
+        key.width = W;
+        key.height = H;
+        key.originX = originX;
+        key.originY = originY;
+        key.scale = s;
+        key.fields = fields;
+        const Lattice all[FIELD_MAX] = {crystal, fine, clump, mottle, dyeR, dyeG, dyeB};
+        for (int f = 0; f < fields; ++f) {
+            key.lattice[f] = all[f];
+        }
+        cached = grainField(key, multiThread);
+    }
+    const size_t fieldPlane = size_t(W) * H;
 
 #ifdef _OPENMP
 #   pragma omp parallel if (multiThread)
 #endif
     {
-        std::vector<float> buffer(size_t(fields) * BAND * W);
+        std::vector<float> buffer(cached ? 0 : size_t(fields) * BAND * W);
 #ifdef _OPENMP
 #       pragma omp for schedule(dynamic)
 #endif
         for (int band = 0; band < bands; ++band) {
             const int y0 = band * BAND, rows = std::min(BAND, H - y0);
-            std::fill(buffer.begin(), buffer.end(), 0.f);
-            const size_t plane = size_t(BAND) * W;
-            float* fieldCrystal = buffer.data();
-            float* fieldFine = fieldCrystal + plane;
-            float* fieldClump = fieldFine + plane;
-            float* fieldMottle = fieldClump + plane;
-            float* fieldR = colour ? fieldMottle + plane : nullptr;
-            float* fieldG = colour ? fieldR + plane : nullptr;
-            float* fieldB = colour ? fieldG + plane : nullptr;
-            splat(fieldCrystal, W, y0, rows, crystal, s, originX, originY);
-            splat(fieldFine, W, y0, rows, fine, s, originX, originY);
-            splat(fieldClump, W, y0, rows, clump, s, originX, originY);
-            splat(fieldMottle, W, y0, rows, mottle, s, originX, originY);
-            if (colour) {
-                splat(fieldR, W, y0, rows, dyeR, s, originX, originY);
-                splat(fieldG, W, y0, rows, dyeG, s, originX, originY);
-                splat(fieldB, W, y0, rows, dyeB, s, originX, originY);
+            const float* fieldCrystal;
+            const float* fieldFine;
+            const float* fieldClump;
+            const float* fieldMottle;
+            const float* fieldR = nullptr;
+            const float* fieldG = nullptr;
+            const float* fieldB = nullptr;
+            if (cached) {
+                // Each plane from this band's first row on.
+                const float* base = cached->data.data() + size_t(y0) * W;
+                fieldCrystal = base;
+                fieldFine = base + fieldPlane;
+                fieldClump = base + 2 * fieldPlane;
+                fieldMottle = base + 3 * fieldPlane;
+                if (colour) {
+                    fieldR = base + 4 * fieldPlane;
+                    fieldG = base + 5 * fieldPlane;
+                    fieldB = base + 6 * fieldPlane;
+                }
+            } else {
+                std::fill(buffer.begin(), buffer.end(), 0.f);
+                const size_t plane = size_t(BAND) * W;
+                float* const bufCrystal = buffer.data();
+                float* const bufFine = bufCrystal + plane;
+                float* const bufClump = bufFine + plane;
+                float* const bufMottle = bufClump + plane;
+                splat(bufCrystal, W, y0, rows, crystal, s, originX, originY);
+                splat(bufFine, W, y0, rows, fine, s, originX, originY);
+                splat(bufClump, W, y0, rows, clump, s, originX, originY);
+                splat(bufMottle, W, y0, rows, mottle, s, originX, originY);
+                fieldCrystal = bufCrystal;
+                fieldFine = bufFine;
+                fieldClump = bufClump;
+                fieldMottle = bufMottle;
+                if (colour) {
+                    float* const bufR = bufMottle + plane;
+                    float* const bufG = bufR + plane;
+                    float* const bufB = bufG + plane;
+                    splat(bufR, W, y0, rows, dyeR, s, originX, originY);
+                    splat(bufG, W, y0, rows, dyeG, s, originX, originY);
+                    splat(bufB, W, y0, rows, dyeB, s, originX, originY);
+                    fieldR = bufR;
+                    fieldG = bufG;
+                    fieldB = bufB;
+                }
             }
             for (int j = y0; j < y0 + rows; ++j) {
                 const size_t row = size_t(j - y0) * W;
