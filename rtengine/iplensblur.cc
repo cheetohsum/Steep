@@ -37,6 +37,10 @@
 #include <string>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 using namespace rtengine;
 using namespace rtengine::procparams;
 
@@ -704,7 +708,17 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
 
     const float rampBelow = layer.first ? 0.f : 1.f / std::max(1e-6f, layer.centre - layer.below);
     const float rampAbove = layer.last ? 0.f : 1.f / std::max(1e-6f, layer.above - layer.centre);
-    const int bands = (sh + kBandRows - 1) / kBandRows;
+    // Two bands or more per thread. A wide layer's reduced grid is short
+    // (a 1558-row preview at factor 8 is 195 rows): at 64 rows a band it
+    // made 4 bands for 16 threads. Each band rebuilds its gather margin, so
+    // they stay at least 16 rows. Rows are independent: same output.
+#ifdef _OPENMP
+    const int threads = std::max(1, omp_get_max_threads());
+#else
+    const int threads = 1;
+#endif
+    const int bandRows = rtengine::LIM((sh + 2 * threads - 1) / (2 * threads), 16, kBandRows);
+    const int bands = (sh + bandRows - 1) / bandRows;
 
     // First full-resolution row whose upper source row on the reduced grid
     // is `row` or later.
@@ -727,8 +741,8 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
         #pragma omp for schedule(dynamic, 1)
 #endif
         for (int band = 0; band < bands; ++band) {
-            const int b0 = band * kBandRows;
-            const int b1 = std::min(sh, b0 + kBandRows);
+            const int b0 = band * bandRows;
+            const int b1 = std::min(sh, b0 + bandRows);
             const int gatherEnd = std::min(sh, b1 + 1);   // one more row for the upsampling
             const int g0 = std::max(0, b0 - extent);
             const int g1 = std::min(sh, gatherEnd + extent);
