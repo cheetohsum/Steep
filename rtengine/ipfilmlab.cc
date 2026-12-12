@@ -3058,6 +3058,21 @@ void filmPresetsV3(
     // main loop can add it to an exposure that already carries halation.
     // It is a few microns wide: below ~0.3 of a pixel there is nothing to
     // do, so it shows at 100% and in exports, less on larger formats.
+    // The adjacency pre-pass below reads the same scene pixels as the
+    // softening pass; when both run, the softening pass records their
+    // luminance on the way and saves the adjacency pass its own fetch.
+    const float adjacencyStrength = LIM(
+        stock.acutance - output.softness - fp.outputSoftness / 150.f,
+        -0.72f,
+        0.85f) * (materialModel ? 1.f : strength) * characterScale;
+    bool adjacencyWanted = false;
+    if (stopsIndexed && adjacencyStrength > 0.002f && lab->W > 4 && lab->H > 4) {
+        const float frameShortMM = fp.format == "120" ? 56.f
+            : fp.format == "large" ? 95.f : 24.f;
+        adjacencyWanted = V4_ADJACENCY_MM * (fullShort / frameShortMM) / scale >= 0.5f;
+    }
+    array2D<float> sceneLuma;
+
     array2D<float> layerSoften[3];
     bool softenLayers = false;
     if (tracedEnergy && stockRecord.stockClass != StockClass::Custom && fp.filmSharpness < 100
@@ -3077,6 +3092,9 @@ void filmPresetsV3(
             for (int k = 0; k < 3; ++k) {
                 layerSoften[k](lab->W, lab->H);
             }
+            if (adjacencyWanted) {
+                sceneLuma(lab->W, lab->H);
+            }
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) if (multiThread)
 #endif
@@ -3092,6 +3110,9 @@ void filmPresetsV3(
                         sceneFetch.fetch(row, col, r, g, b, labR, labG, labB);
                     } else {
                         toCanonicalV3(lab, row, col, inverse, r, g, b);
+                    }
+                    if (adjacencyWanted) {
+                        sceneLuma[row][col] = luminance(r, g, b);
                     }
                     float exposure[3];
                     applyV3Spectral(stock, r, g, b, exposure);
@@ -3166,10 +3187,6 @@ void filmPresetsV3(
     // main loop reads, so local-minus-blurred is an unbiased edge signal.
     array2D<float> adjacencyBlur;
     float adjacencyGain = 0.f;
-    const float adjacencyStrength = LIM(
-        stock.acutance - output.softness - fp.outputSoftness / 150.f,
-        -0.72f,
-        0.85f) * (materialModel ? 1.f : strength) * characterScale;
 
     if (stopsIndexed && adjacencyStrength > 0.002f && lab->W > 4 && lab->H > 4) {
         const float frameShortMM = fp.format == "120" ? 56.f
@@ -3190,22 +3207,29 @@ void filmPresetsV3(
 #endif
             for (int row = 0; row < lab->H; ++row) {
                 for (int col = 0; col < lab->W; ++col) {
-                    float r;
-                    float g;
-                    float b;
-
-                    if (sceneMode) {
-                        float labR;
-                        float labG;
-                        float labB;
-                        sceneFetch.fetch(row, col, r, g, b, labR, labG, labB);
+                    float sourceLuma;
+                    if (sceneLuma) {
+                        sourceLuma = sceneLuma[row][col];
                     } else {
-                        toCanonicalV3(lab, row, col, inverse, r, g, b);
+                        float r;
+                        float g;
+                        float b;
+
+                        if (sceneMode) {
+                            float labR;
+                            float labG;
+                            float labB;
+                            sceneFetch.fetch(row, col, r, g, b, labR, labG, labB);
+                        } else {
+                            toCanonicalV3(lab, row, col, inverse, r, g, b);
+                        }
+                        sourceLuma = luminance(r, g, b);
                     }
 
-                    adjacencySource[row][col] = v4AdjacencySignal(curves, std::max(luminance(r, g, b) + softenedLuma(row, col), 0.f));
+                    adjacencySource[row][col] = v4AdjacencySignal(curves, std::max(sourceLuma + softenedLuma(row, col), 0.f));
                 }
             }
+            sceneLuma.free();
 
             const int radius = LIM(static_cast<int>(sigmaPixels * 1.7f + 0.5f), 1, 6);
             boxblur(static_cast<float**>(adjacencySource), static_cast<float**>(adjacencyBlur), radius, lab->W, lab->H, multiThread);
