@@ -29,6 +29,7 @@
 #include <iostream>
 #include <tiffio.h>
 #include <cstring>
+#include <algorithm>
 #include <cstdlib>
 #include <locale.h>
 #include "rtengine/procparams.h"
@@ -221,6 +222,19 @@ int main (int argc, char **argv)
         ret = processLineParams (argc, argv);
     } else {
         std::cout << "Terminating without anything to do." << std::endl;
+    }
+
+    // Every output is written and closed by now. Tearing the engine down
+    // (ONNX/DirectML sessions, caches, worker pools) took 2-29 s more on a
+    // busy machine, and the process did nothing useful in it; scripts that
+    // wait on the exit paid for it per file. STEEP_CLI_FULL_TEARDOWN=1 keeps
+    // the old exit, for leak checks.
+    if (!std::getenv("STEEP_CLI_FULL_TEARDOWN")) {
+        std::cout.flush();
+        std::cerr.flush();
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(ret);
     }
 
     return ret;
@@ -682,11 +696,11 @@ int processLineParams ( int argc, char **argv )
     }
 
 #ifdef RT_AI_MASKING
-    // The subject model loads in the background. Anything segmented before
-    // it is ready gets the composed-from-classes subject instead, so without
-    // this the same profile renders a different picture (AI masks)
-    // depending on how quickly the session built.
-    rtengine::getAISubjectEngine().waitForDeferredInit();
+    // The subject model's load is held back until something asks for it.
+    // Asked for up front it cost every export 25-30 s (BiRefNet's session on
+    // a busy GPU) though most profiles never segment; now it is waited for
+    // only before a file whose profile can use a subject mask -- see below.
+    bool subjectModelReady = false;
 #endif
 
     for ( size_t iFile = 0; iFile < inputFiles.size(); iFile++) {
@@ -816,6 +830,25 @@ int processLineParams ( int argc, char **argv )
             std::cerr << "Error: no sidecar procparams found for: " << inputFile << std::endl;
             continue;
         }
+
+#ifdef RT_AI_MASKING
+        // Anything segmented before the subject model is ready gets the
+        // composed-from-classes subject (and the mask caches key on whether
+        // the model was there), so the same profile would render a different
+        // picture depending on how quickly the session built. Wait before
+        // the first file that can segment: AI-masked local spots, Double
+        // Exposure partners and Lens Blur's subject and depth.
+        if (!subjectModelReady) {
+            const bool aiLocal = currentParams.locallab.enabled
+                && std::any_of(currentParams.locallab.spots.begin(), currentParams.locallab.spots.end(),
+                               [](const rtengine::procparams::LocallabParams::LocallabSpot& spot) { return spot.useAIMask; });
+            const bool partners = currentParams.doubleExposure.enabled && !currentParams.doubleExposure.layers.empty();
+            if (aiLocal || partners || currentParams.lensBlur.enabled) {
+                rtengine::getAISubjectEngine().waitForDeferredInit();
+                subjectModelReady = true;
+            }
+        }
+#endif
 
         job = rtengine::ProcessingJob::create (ii, currentParams, fast_export);
 
