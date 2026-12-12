@@ -1179,6 +1179,15 @@ private:
 #endif
             ipf.rgb2lab(*baseImg, *labView, params.icm.workingProfile);
 
+            // Local adjustments never read baseImg, and lab2rgb below writes
+            // every pixel of it again: freed for their duration, it no longer
+            // sits under their own copies of the frame (one full-size float
+            // RGB image, 300 MB at 26 MP).
+            const int baseW = baseImg->getWidth();
+            const int baseH = baseImg->getHeight();
+            delete baseImg;
+            baseImg = nullptr;
+
             MyTime t1, t2;
             t1.set();
 
@@ -1523,6 +1532,7 @@ private:
             }
 
             t2.set();
+            baseImg = new Imagefloat(baseW, baseH);
             ipf.lab2rgb(*labView, *baseImg, params.icm.workingProfile);
 
             if (settings->verbose) {
@@ -1936,6 +1946,7 @@ private:
                 filmLabContext.clipLuminance = filmoptics::clipLuminance(static_cast<float>(imgsrc->getMetaData()->getFNumber()), static_cast<float>(imgsrc->getMetaData()->getShutterSpeed()), static_cast<float>(imgsrc->getMetaData()->getISOSpeed()));
             }
             filmLabContext.rgbSnapshot = filmLabSnapshot.get();
+            filmLabContext.oneShot = true;
             ipf.filmPresets(labView, params.filmPresets, filmLabContext);
             filmLabTap.reset();
             filmLabSnapshot.reset();

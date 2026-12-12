@@ -144,6 +144,10 @@ struct FilmLabContext {
     bool interactive = false;
     mutable bool reducedOptics = false;
 
+    // One full-size render with no next pass (an export): nothing is kept
+    // for later (the optics cache), and no plane is spent to save time.
+    bool oneShot = false;
+
     FilmLabContext(
         int originX_ = 0,
         int originY_ = 0,

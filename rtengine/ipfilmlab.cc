@@ -3023,6 +3023,9 @@ void filmPresetsV3(
                                    multiThread, false, fp.lensDesign == "telecentric" ? nullptr : &obliquity);
         }
 
+        // An export's planes are full size and never asked for again: kept,
+        // they held up to three of them (hundreds of MB) after the export.
+        if (!context.oneShot) {
         auto entry = std::make_shared<HaloCacheEntry>();
         entry->sourceHash = sourceHash;
         entry->width = halationWidth;
@@ -3046,6 +3049,7 @@ void filmPresetsV3(
         while (haloCache.size() > 3) {   // preview, detail crop, and one spare
             haloCache.pop_back();
         }
+        } // !oneShot
         } // !haloHit
     }
 
@@ -3065,8 +3069,10 @@ void filmPresetsV3(
         stock.acutance - output.softness - fp.outputSoftness / 150.f,
         -0.72f,
         0.85f) * (materialModel ? 1.f : strength) * characterScale;
+    // Not in an export, where the extra plane would add to the softening's
+    // peak.
     bool adjacencyWanted = false;
-    if (stopsIndexed && adjacencyStrength > 0.002f && lab->W > 4 && lab->H > 4) {
+    if (!context.oneShot && stopsIndexed && adjacencyStrength > 0.002f && lab->W > 4 && lab->H > 4) {
         const float frameShortMM = fp.format == "120" ? 56.f
             : fp.format == "large" ? 95.f : 24.f;
         adjacencyWanted = V4_ADJACENCY_MM * (fullShort / frameShortMM) / scale >= 0.5f;
