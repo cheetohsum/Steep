@@ -41,15 +41,10 @@ jobs:
 
       - name: Install ONNX Runtime
         run: |
-          ONNX_VERSION="1.17.1"
-          echo "Downloading ONNX Runtime ${ONNX_VERSION} for x64."
-          curl -L -o onnxruntime.tgz \
-            "https://github.com/microsoft/onnxruntime/releases/download/v${ONNX_VERSION}/onnxruntime-linux-x64-${ONNX_VERSION}.tgz"
-          echo "Extracting ONNX Runtime."
-          tar xzf onnxruntime.tgz
+          bash .github/scripts/fetch-onnxruntime.sh 1.17.1 linux-x64 "$RUNNER_TEMP/onnxruntime"
           echo "Installing headers and library."
-          sudo cp -r onnxruntime-linux-x64-${ONNX_VERSION}/include/* /usr/local/include/
-          sudo cp onnxruntime-linux-x64-${ONNX_VERSION}/lib/* /usr/local/lib/
+          sudo cp -r "$RUNNER_TEMP/onnxruntime/include/." /usr/local/include/
+          sudo cp -P "$RUNNER_TEMP/onnxruntime/lib/"* /usr/local/lib/
           sudo ldconfig
 
       - name: Install makedeb
@@ -207,6 +202,12 @@ jobs:
           export OUTPUT="$ARTIFACT_NAME.AppImage"
           echo "AppImage file name will be '$OUTPUT'."
 
+          echo "Downloading static AppImage runtime (runs without libfuse2 on the host)."
+          curl --location --fail -o runtime.static \
+            'https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64'
+          head -c 4 runtime.static | cmp -s - <(printf '\177ELF') || { echo "Downloaded runtime is not an ELF binary."; exit 1; }
+          export LDAI_RUNTIME_FILE="$PWD/runtime.static"
+
           echo "Packaging AppImage."
           ./linuxdeploy-x86_64.AppImage \
             --appimage-extract-and-run \
@@ -302,15 +303,10 @@ jobs:
 
       - name: Install ONNX Runtime
         run: |
-          ONNX_VERSION="1.17.1"
-          echo "Downloading ONNX Runtime ${ONNX_VERSION} for aarch64."
-          curl -L -o onnxruntime.tgz \
-            "https://github.com/microsoft/onnxruntime/releases/download/v${ONNX_VERSION}/onnxruntime-linux-aarch64-${ONNX_VERSION}.tgz"
-          echo "Extracting ONNX Runtime."
-          tar xzf onnxruntime.tgz
+          bash .github/scripts/fetch-onnxruntime.sh 1.17.1 linux-arm64 "$RUNNER_TEMP/onnxruntime"
           echo "Installing headers and library."
-          sudo cp -r onnxruntime-linux-aarch64-${ONNX_VERSION}/include/* /usr/local/include/
-          sudo cp onnxruntime-linux-aarch64-${ONNX_VERSION}/lib/* /usr/local/lib/
+          sudo cp -r "$RUNNER_TEMP/onnxruntime/include/." /usr/local/include/
+          sudo cp -P "$RUNNER_TEMP/onnxruntime/lib/"* /usr/local/lib/
           sudo ldconfig
 
       - name: Install Exiv2
@@ -484,6 +480,12 @@ jobs:
           echo "Generating AppImage file name."
           export OUTPUT="$ARTIFACT_NAME.AppImage"
           echo "AppImage file name will be '$OUTPUT'."
+
+          echo "Downloading static AppImage runtime (runs without libfuse2 on the host)."
+          curl --location --fail -o runtime.static \
+            'https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-aarch64'
+          head -c 4 runtime.static | cmp -s - <(printf '\177ELF') || { echo "Downloaded runtime is not an ELF binary."; exit 1; }
+          export LDAI_RUNTIME_FILE="$PWD/runtime.static"
 
           echo "Packaging AppImage."
           ./linuxdeploy-arm64.AppImage \
