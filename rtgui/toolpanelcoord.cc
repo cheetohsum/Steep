@@ -19,11 +19,13 @@
 #include <iostream>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <memory>
 #include <string>
 
 #include "rtengine/rt_math.h"
 
+#include "autoedit.h"
 #include "imagearea.h"
 #include "multilangmgr.h"
 #include "rawloadactivity.h"
@@ -31,6 +33,7 @@
 #include "metadatapanel.h"
 #include "options.h"
 #include "rtimage.h"
+#include "thumbnail.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -52,6 +55,8 @@ using ToolTree = ToolPanelCoordinator::ToolTree;
 
 namespace
 {
+
+constexpr unsigned int kQuickPreviewHighDetailDelayMs = 650;
 
 bool toolPanelEditLogEnabled()
 {
@@ -479,6 +484,8 @@ std::unordered_map<std::string, Tool> ToolPanelCoordinator::toolNamesReverseMap;
 
 ToolPanelCoordinator::ToolPanelCoordinator (bool batch) : ipc (nullptr), favoritePanelSW(nullptr), hasChanged (false), batch(batch), editDataProvider (nullptr), imageArea_(nullptr), photoLoadedOnce(false), ornamentSurface(new RTSurface("ornament1.svg")), prevMode(EditorMode::EDIT)
 {
+    quickAutoEditPool_.reset(new Glib::ThreadPool(1, true));
+    quickAutoEditGeneration_ = std::make_shared<std::atomic<unsigned>>(0);
     colorPickerRow_ = nullptr;
 
     whitebalance = nullptr;
@@ -1686,6 +1693,9 @@ void ToolPanelCoordinator::modeChanged(EditorMode mode)
         editPanel->pack_start(*detailGroup, Gtk::PACK_SHRINK);
         editPanel->pack_start(*effectsGroup, Gtk::PACK_SHRINK);
         editPanel->pack_start(*calibrationGroup, Gtk::PACK_SHRINK);
+        if (quickEditBar_) {
+            editPanel->reorder_child(*quickEditBar_, 0);
+        }
     }
 
     // Handle Locallab subscription/unsubscription
@@ -1822,6 +1832,8 @@ void ToolPanelCoordinator::modeChanged(EditorMode mode)
 
 void ToolPanelCoordinator::populateEditPanel()
 {
+    buildQuickEditBar();
+
     // --- Exposure preview strip ---
     exposureStrip_ = Gtk::manage(new PreviewStrip());
     exposureStrip_->setParamModifier([](rtengine::procparams::ProcParams& pp, double t) {
@@ -2577,6 +2589,9 @@ void ToolPanelCoordinator::addPanel(Gtk::Box* where, FoldableToolPanel* panel, i
 
 ToolPanelCoordinator::~ToolPanelCoordinator ()
 {
+    quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
+    quickAutoEditPool_.reset();
+    quickPreviewFinalizeConn_.disconnect();
     deferredPanelChangePending_ = false;
     deferredPanelChangeTimerActive_ = false;
     deferredPanelChangeConn_.disconnect();
@@ -2951,6 +2966,365 @@ bool ToolPanelCoordinator::retryDeferredPanelChanged()
     }
 
     return true;
+}
+
+void ToolPanelCoordinator::buildQuickEditBar()
+{
+    quickEditBar_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
+    quickEditBar_->set_name("QuickEditBar");
+    quickEditBar_->set_margin_start(4);
+    quickEditBar_->set_margin_end(4);
+    quickEditBar_->set_margin_top(2);
+    quickEditBar_->set_margin_bottom(4);
+
+    quickEditBar_->set_homogeneous(true);
+
+    // Each column owns its disclosure independently. Keep the arrow outside
+    // the preview button so opening a list never applies or previews an edit.
+    auto addColumn = [this](bool bw, const std::vector<Glib::ustring>& names) {
+        auto* column = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2));
+        auto* header = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL));
+        header->set_name("QuickEditSplit");
+        column->pack_start(*header, Gtk::PACK_SHRINK);
+        auto* choices = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1));
+        column->pack_start(*choices, Gtk::PACK_SHRINK);
+
+        auto makeButton = [this, bw](const Glib::ustring& label, const Glib::ustring& descr, int mode) {
+            auto* button = Gtk::manage(new Gtk::Button(label));
+            button->set_name("QuickEditButton");
+            button->set_relief(Gtk::RELIEF_NONE);
+            button->set_tooltip_text(descr);
+            button->add_events(Gdk::ENTER_NOTIFY_MASK | Gdk::LEAVE_NOTIFY_MASK);
+            auto apply = [this, bw, descr, mode](bool commit) {
+                if (!bw) {
+                    requestQuickAutoParams(mode, descr, commit);
+                } else if (commit) {
+                    applyQuickEditParams(makeQuickBWParams(mode), descr, true);
+                } else {
+                    beginQuickPreview(makeQuickBWParams(mode), descr);
+                }
+            };
+            button->signal_enter_notify_event().connect([apply](GdkEventCrossing* event) {
+                if (event->detail != GDK_NOTIFY_INFERIOR) {
+                    apply(false);
+                }
+                return false;
+            });
+            button->signal_leave_notify_event().connect([this](GdkEventCrossing* event) {
+                if (event->detail != GDK_NOTIFY_INFERIOR) {
+                    endQuickPreview(true);
+                }
+                return false;
+            });
+            button->signal_clicked().connect([apply]() { apply(true); });
+            return button;
+        };
+
+        header->pack_start(*makeButton(bw ? "B&W" : "Auto", bw ? "Black & White" : "Auto Edit", 0),
+                           Gtk::PACK_EXPAND_WIDGET);
+        for (size_t i = 0; i < names.size(); ++i) {
+            choices->pack_start(*makeButton(names[i], names[i], i), Gtk::PACK_SHRINK);
+        }
+        if (!bw) {
+            auto* looks = Gtk::manage(new Gtk::Button(M("AUTOEDIT_OPTIONS")));
+            looks->set_name("QuickEditButton");
+            looks->set_relief(Gtk::RELIEF_NONE);
+            looks->signal_clicked().connect([this]() {
+                endQuickPreview(true);
+                ProcParams current;
+                if (ipc) {
+                    ipc->getParams(&current);
+                }
+                configureSteepAuto(*quickEditBar_, quickAutoEditThumbnail_, current);
+            });
+            choices->pack_start(*looks, Gtk::PACK_SHRINK);
+        }
+        choices->show_all_children();
+        choices->set_no_show_all(true);
+
+        auto* drop = Gtk::manage(new Gtk::ToggleButton());
+        drop->set_name("QuickEditDrop");
+        drop->set_relief(Gtk::RELIEF_NONE);
+        drop->set_tooltip_text(bw ? "Black & White options" : "Auto options");
+        auto* arrow = Gtk::manage(new RTImage("arrow-down-small", Gtk::ICON_SIZE_MENU));
+        drop->add(*arrow);
+        header->pack_start(*drop, Gtk::PACK_SHRINK);
+        auto& options = App::get().mut_options();
+        drop->signal_toggled().connect([drop, arrow, choices, bw]() {
+            const bool open = drop->get_active();
+            auto& options = App::get().mut_options();
+            (bw ? options.quickBWExpanded : options.quickAutoExpanded) = open;
+            arrow->set_from_icon_name(open ? "arrow-up-small" : "arrow-down-small");
+            choices->set_visible(open);
+        });
+        drop->set_active(bw ? options.quickBWExpanded : options.quickAutoExpanded);
+        quickEditBar_->pack_start(*column, Gtk::PACK_EXPAND_WIDGET);
+    };
+
+    addColumn(false, {"Auto Edit", "Auto Grade", "Film Lab", M("AUTOEDIT_MATCH")});
+    addColumn(true, {"Neutral B&W", "Portrait B&W", "High Contrast", "Red Filter", "Green Filter", "Infrared"});
+    editPanel->pack_start(*quickEditBar_, Gtk::PACK_SHRINK, 0);
+    editPanel->reorder_child(*quickEditBar_, 0);
+}
+
+void ToolPanelCoordinator::applyQuickEditParams(ProcParams params, const Glib::ustring& descr, bool commit)
+{
+    if (!ipc) {
+        return;
+    }
+
+    quickPreviewFinalizeConn_.disconnect();
+
+    if (!commit) {
+        // Hover previews must not masquerade as profile changes. Updating the
+        // processor directly keeps the tool widgets and history anchored to
+        // the committed state, so closing a menu cannot race a later click
+        // and restore over it.
+        ProcParams* target = ipc->beginUpdateParams();
+        *target = std::move(params);
+        ipc->endUpdateParams(rtengine::EvProfileChangeNotification);
+        return;
+    }
+
+    quickPreviewActive_ = false;
+    toolPanelEditLog("[quickEdit] commit descr=%s film=%d expcomp=%.4f\n",
+        descr.c_str(), params.filmPresets.enabled, params.toneCurve.expcomp);
+
+    PartialProfile profile(true);
+    profile.set(true);
+    *(profile.pparams) = params;
+    profile.pedited->locallab.spots.resize(params.locallab.spots.size(), LocallabParamsEdited::LocallabSpotEdited(true));
+    profileChange(
+        &profile,
+        commit ? rtengine::EvProfileChanged : rtengine::EvProfileChangeNotification,
+        descr);
+    profile.deleteInstance();
+
+}
+
+void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring& descr, bool commit)
+{
+    toolPanelEditLog(
+        "[quickEdit] request descr=%s mode=%d commit=%d ipc=%d thumbnail=%s\n",
+        descr.c_str(),
+        mode,
+        commit ? 1 : 0,
+        ipc ? 1 : 0,
+        quickAutoEditThumbnail_ ? quickAutoEditThumbnail_->getFileName().c_str() : "none");
+    if (!ipc || !quickAutoEditThumbnail_ || !quickAutoEditPool_ || !quickAutoEditGeneration_) {
+        return;
+    }
+    const auto settings = steepAutoSettings();
+    if (mode == 3 && !settings.reference) {
+        if (commit) {
+            ProcParams current;
+            ipc->getParams(&current);
+            configureSteepAuto(*quickEditBar_, quickAutoEditThumbnail_, current);
+        }
+        return;
+    }
+    if (!commit && quickAutoEditCommitPending_) {
+        return;
+    }
+
+    quickPreviewFinalizeConn_.disconnect();
+
+    ProcParams source;
+    if (quickPreviewActive_) {
+        source = quickPreviewRestore_;
+    } else {
+        ipc->getParams(&source);
+    }
+    if (!commit && !quickPreviewActive_) {
+        quickPreviewRestore_ = source;
+        quickPreviewActive_ = true;
+    }
+
+    quickAutoEditCommitPending_ = commit;
+    const unsigned generation = quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel) + 1;
+    const auto generationState = quickAutoEditGeneration_;
+    Thumbnail* const thumbnail = quickAutoEditThumbnail_;
+    rtengine::StagedImageProcessor* const targetIpc = ipc;
+    thumbnail->increaseRef();
+
+    quickAutoEditPool_->push([
+        this,
+        generationState,
+        generation,
+        thumbnail,
+        targetIpc,
+        settings,
+        source = std::move(source),
+        mode,
+        descr,
+        commit
+    ]() mutable {
+        if (generationState->load(std::memory_order_acquire) != generation) {
+            thumbnail->decreaseRef();
+            return;
+        }
+
+        ProcParams params;
+        bool failed = false;
+        try {
+            const auto recipe = mode == 3 ? SteepAutoEditMode::Match
+                : mode == 2 ? SteepAutoEditMode::GradeFilm
+                : mode == 1 ? SteepAutoEditMode::Grade : SteepAutoEditMode::Neutral;
+            failed = !buildSteepAutoEditParams(*thumbnail, recipe, source, params, settings).valid;
+        } catch (...) {
+            failed = true;
+        }
+        if (failed) {
+            thumbnail->decreaseRef();
+            idle_register.add([this, generationState, generation]() -> bool {
+                if (generationState->load(std::memory_order_acquire) == generation) {
+                    quickAutoEditCommitPending_ = false;
+                    endQuickPreview(true);
+                }
+                return false;
+            });
+            return;
+        }
+        toolPanelEditLog(
+            "[quickEdit] analyzed descr=%s commit=%d exposure=%.4f brightness=%d contrast=%d film=%s file=%s\n",
+            descr.c_str(),
+            commit ? 1 : 0,
+            params.toneCurve.expcomp,
+            params.toneCurve.brightness,
+            params.toneCurve.contrast,
+            params.filmPresets.enabled ? params.filmPresets.preset.c_str() : "off",
+            thumbnail->getFileName().c_str());
+        thumbnail->decreaseRef();
+
+        if (generationState->load(std::memory_order_acquire) != generation) {
+            return;
+        }
+
+        idle_register.add([
+            this,
+            generationState,
+            generation,
+            thumbnail,
+            targetIpc,
+            params = std::move(params),
+            descr,
+            commit
+        ]() mutable -> bool {
+            if (generationState->load(std::memory_order_acquire) != generation
+                    || !ipc
+                    || ipc != targetIpc
+                    || quickAutoEditThumbnail_ != thumbnail) {
+                return false;
+            }
+            if (commit) {
+                quickAutoEditCommitPending_ = false;
+            } else if (!quickPreviewActive_) {
+                return false;
+            }
+            applyQuickEditParams(std::move(params), descr, commit);
+            return false;
+        });
+    });
+}
+
+ProcParams ToolPanelCoordinator::makeQuickBWParams(int mode) const
+{
+    ProcParams pp;
+    if (quickPreviewActive_) {
+        pp = quickPreviewRestore_;
+    } else if (ipc) {
+        ipc->getParams(&pp);
+    }
+
+    pp.blackwhite.enabled = true;
+    pp.blackwhite.enabledcc = true;
+    pp.blackwhite.method = mode == 0 ? "Desaturation" : "ChannelMixer";
+    pp.blackwhite.filter = "None";
+    pp.blackwhite.setting = "RGB-Rel";
+    pp.blackwhite.neutrals = 0;
+    pp.blackwhite.tone = 0;
+    pp.blackwhite.strength = 100;
+
+    switch (mode) {
+        case 1:
+            pp.blackwhite.method = "Perceptual";
+            pp.blackwhite.setting = "Portrait";
+            pp.blackwhite.neutrals = 8;
+            pp.blackwhite.tone = 4;
+            break;
+        case 2:
+            pp.blackwhite.method = "ChannelMixer";
+            pp.blackwhite.setting = "HighContrast";
+            pp.blackwhite.neutrals = -10;
+            pp.blackwhite.tone = 10;
+            pp.toneCurve.contrast = std::min(100, pp.toneCurve.contrast + 8);
+            break;
+        case 3:
+            pp.blackwhite.method = "ChannelMixer";
+            pp.blackwhite.filter = "Red";
+            pp.blackwhite.setting = "Panchromatic";
+            pp.blackwhite.neutrals = -4;
+            break;
+        case 4:
+            pp.blackwhite.method = "ChannelMixer";
+            pp.blackwhite.filter = "Green";
+            pp.blackwhite.setting = "Orthochromatic";
+            pp.blackwhite.neutrals = 4;
+            break;
+        case 5:
+            pp.blackwhite.method = "ChannelMixer";
+            pp.blackwhite.filter = "Red";
+            pp.blackwhite.setting = "InfraRed";
+            pp.blackwhite.tone = 18;
+            pp.toneCurve.contrast = std::min(100, pp.toneCurve.contrast + 5);
+            break;
+        default:
+            break;
+    }
+
+    return pp;
+}
+
+void ToolPanelCoordinator::beginQuickPreview(const ProcParams& params, const Glib::ustring& descr)
+{
+    if (!ipc) {
+        return;
+    }
+    if (!quickPreviewActive_) {
+        ipc->getParams(&quickPreviewRestore_);
+        quickPreviewActive_ = true;
+    }
+    applyQuickEditParams(params, descr, false);
+}
+
+void ToolPanelCoordinator::endQuickPreview(bool restore)
+{
+    const bool commitPending = quickAutoEditCommitPending_;
+    if (!commitPending && quickAutoEditGeneration_) {
+        quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    if (!quickPreviewActive_) {
+        return;
+    }
+
+    const ProcParams restoreParams = quickPreviewRestore_;
+    quickPreviewActive_ = false;
+    if (restore) {
+        applyQuickEditParams(restoreParams, "Preview", false);
+    }
+    if (restore && !commitPending) {
+        rtengine::StagedImageProcessor* const targetIpc = ipc;
+        quickPreviewFinalizeConn_ = Glib::signal_timeout().connect(
+            [this, targetIpc]() -> bool {
+                if (!ipc || ipc != targetIpc) {
+                    return false;
+                }
+                ipc->startProcessing(M_HIGHQUAL | M_MONITOR);
+                return false;
+            },
+            kQuickPreviewHighDetailDelayMs,
+            G_PRIORITY_LOW);
+    }
 }
 
 void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const Glib::ustring& descr)
@@ -3439,6 +3813,13 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
 
 void ToolPanelCoordinator::closeImage()
 {
+    if (quickAutoEditGeneration_) {
+        quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    quickAutoEditThumbnail_ = nullptr;
+    quickAutoEditCommitPending_ = false;
+    quickPreviewActive_ = false;
+    quickPreviewFinalizeConn_.disconnect();
     deferredPanelChangePending_ = false;
     deferredPanelChangeTimerActive_ = false;
     deferredPanelChangeConn_.disconnect();
@@ -4312,6 +4693,14 @@ FoldableToolPanel *ToolPanelCoordinator::getFoldableToolPanel(const ToolTree &to
 
 void ToolPanelCoordinator::setThumbnail(Thumbnail* thm)
 {
+    if (quickAutoEditGeneration_) {
+        quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
+    }
+    quickAutoEditThumbnail_ = thm;
+    quickAutoEditCommitPending_ = false;
+    toolPanelEditLog(
+        "[quickEdit] thumbnail=%s\n",
+        thm ? thm->getFileName().c_str() : "none");
     PreviewStrip* strips[] = {exposureStrip_, colorStrip_, detailStrip_, effectsStrip_, bwStrip_};
     for (auto* strip : strips) {
         if (strip) {

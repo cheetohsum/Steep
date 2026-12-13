@@ -4577,6 +4577,19 @@ void FilePanel::openSelectedInEditor ()
     fileCatalog->openRequested({thm});
 }
 
+bool FilePanel::transientEditPreviewRequested(
+    const Glib::ustring& filename,
+    const rtengine::procparams::ProcParams* params,
+    bool restore)
+{
+    if (!parent) {
+        return false;
+    }
+
+    auto* editor = parent->getEditorPanelForFile(filename);
+    return editor && editor->setTransientEditPreview(filename, params, restore);
+}
+
 void FilePanel::loadingThumbs(Glib::ustring str, double rate)
 {
     GThreadLock lock; // All GUI access from idle_add callbacks or separate thread HAVE to be protected

@@ -394,6 +394,8 @@ public:
     bool histogramLuma, histogramChroma;
     bool histogramBar;
     int histogramHeight;
+    bool quickAutoExpanded;
+    bool quickBWExpanded;
     int histogramDrawMode;
     ScopeType histogramScopeType;
     bool histogramShowOptionButtons;

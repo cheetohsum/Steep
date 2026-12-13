@@ -501,6 +501,8 @@ void Options::setDefaults()
     histogramChroma = false;
     histogramBar = true;
     histogramHeight = 200;
+    quickAutoExpanded = false;
+    quickBWExpanded = false;
     histogramDrawMode = 0;
     histogramScopeType = ScopeType::HISTOGRAM;
     histogramShowOptionButtons = false;
@@ -1863,6 +1865,13 @@ void Options::readFromFile(Glib::ustring fname)
                     histogramBar = keyFile.get_boolean("GUI", "HistogramBar");
                 }
 
+                if (keyFile.has_key("GUI", "QuickAutoExpanded")) {
+                    quickAutoExpanded = keyFile.get_boolean("GUI", "QuickAutoExpanded");
+                }
+                if (keyFile.has_key("GUI", "QuickBWExpanded")) {
+                    quickBWExpanded = keyFile.get_boolean("GUI", "QuickBWExpanded");
+                }
+
                 if (keyFile.has_key("GUI", "HistogramHeight")) {
                     histogramHeight = keyFile.get_integer("GUI", "HistogramHeight");
                 }
@@ -2859,6 +2868,8 @@ void Options::saveToFile(Glib::ustring fname)
         keyFile.set_boolean("GUI", "HistogramChroma", histogramChroma);
         keyFile.set_boolean("GUI", "HistogramBar", histogramBar);
         keyFile.set_integer("GUI", "HistogramHeight", histogramHeight);
+        keyFile.set_boolean("GUI", "QuickAutoExpanded", quickAutoExpanded);
+        keyFile.set_boolean("GUI", "QuickBWExpanded", quickBWExpanded);
         keyFile.set_integer("GUI", "HistogramDrawMode", histogramDrawMode);
         keyFile.set_integer("GUI", "HistogramScopeType", rtengine::toUnderlying(histogramScopeType));
         keyFile.set_boolean("GUI", "HistogramShowOptionButtons", histogramShowOptionButtons);

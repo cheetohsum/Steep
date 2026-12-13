@@ -19,14 +19,19 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -38,6 +43,7 @@
 
 #include "filebrowser.h"
 
+#include "autoedit.h"
 #include "batchqueue.h"
 #include "clipboard.h"
 #include "filepanel.h"
@@ -54,8 +60,14 @@
 
 #include "rtengine/dfmanager.h"
 #include "rtengine/ffmanager.h"
+#include "rtengine/iimage.h"
+#include "rtengine/imagesource.h"
 #include "rtengine/perspectivecorrection.h"
 #include "rtengine/procparams.h"
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #ifdef _WIN32
 #include "rtengine/leanwindows.h"
@@ -69,63 +81,53 @@ using QuickWarmClock = std::chrono::steady_clock;
 std::atomic<unsigned> quickPreviewCacheWarmGeneration{0};
 std::mutex fileBrowserPerfLogMutex;
 
-// Tone-only reference captured from DSCF8621.RAF. Camera and geometry state
-// intentionally stay with each destination image.
-void applySteepAutoEditTone(rtengine::procparams::ProcParams& params)
+using AutoEditMode = SteepAutoEditMode;
+
+const char* autoGradeSceneName(AutoGradeScene scene)
 {
-    auto& tone = params.toneCurve;
-    tone.autoexp = false;
-    tone.clip = 0.02;
-    tone.hrenabled = false;
-    tone.method = "Coloropp";
-    tone.expcomp = 0.58;
-    tone.curve = {DCT_Linear};
-    tone.curve2 = {DCT_Linear};
-    tone.curveR = {DCT_Linear};
-    tone.curveG = {DCT_Linear};
-    tone.curveB = {DCT_Linear};
-    tone.curveMode = rtengine::procparams::ToneCurveMode::STD;
-    tone.curveMode2 = rtengine::procparams::ToneCurveMode::STD;
-    tone.brightness = 7;
-    tone.black = 0;
-    tone.contrast = 5;
-    tone.shcompr = 50;
-    tone.hlcompr = 75;
-    tone.hlbl = 0;
-    tone.hlth = 1.0;
-    tone.hlcomprthresh = 0;
-    tone.histmatching = false;
-    tone.fromHistMatching = false;
-    tone.clampOOG = true;
+    switch (scene) {
+        case AutoGradeScene::Portrait: return "portrait";
+        case AutoGradeScene::GoldenHour: return "golden-hour";
+        case AutoGradeScene::Landscape: return "landscape";
+        case AutoGradeScene::Night: return "night";
+        case AutoGradeScene::Urban: return "urban";
+        case AutoGradeScene::Neutral: return "neutral";
+    }
+    return "neutral";
+}
 
-    auto& shadowsHighlights = params.sh;
-    shadowsHighlights.enabled = true;
-    shadowsHighlights.highlights = 25;
-    shadowsHighlights.htonalwidth = 70;
-    shadowsHighlights.shadows = 10;
-    shadowsHighlights.stonalwidth = 30;
-    shadowsHighlights.radius = 40;
-    shadowsHighlights.lab = false;
+const char* autoEditModeLabel(AutoEditMode mode)
+{
+    switch (mode) {
+        case AutoEditMode::Match: return "AUTOEDIT_MATCH";
+        case AutoEditMode::Grade: return "FILEBROWSER_POPUPAUTOGRADE";
+        case AutoEditMode::GradeFilm: return "FILEBROWSER_POPUPAUTOGRADEFILM";
+        case AutoEditMode::Neutral: return "FILEBROWSER_POPUPAUTOEDITNEUTRAL";
+    }
+    return "FILEBROWSER_POPUPAUTOEDITNEUTRAL";
+}
 
-    auto& curves = params.rgbCurves;
-    curves.enabled = true;
-    curves.lumamode = false;
-    curves.mastercurve = {
-        DCT_Spline,
-        0.0, 0.0,
-        0.098654708520179366, 0.058295964125560533,
-        0.20673525015387323, 0.21570386001934416,
-        0.51569506726457359, 0.73094170403587488,
-        1.0, 0.99103139013452912
-    };
-    curves.rcurve = {DCT_Spline, 0.0, 0.0, 1.0, 1.0};
-    curves.gcurve = {DCT_Spline, 0.0, 0.0, 1.0, 1.0};
-    curves.bcurve = {DCT_Spline, 0.0, 0.0, 1.0, 1.0};
+const char* autoEditModeName(AutoEditMode mode)
+{
+    switch (mode) {
+        case AutoEditMode::Match: return "match";
+        case AutoEditMode::Grade: return "grade";
+        case AutoEditMode::GradeFilm: return "grade-film-v2";
+        case AutoEditMode::Neutral: return "neutral";
+    }
+    return "neutral";
 }
 
 struct AutoEditBatchState {
+    const QuickWarmClock::time_point started = QuickWarmClock::now();
+    long long firstAppliedMs = -1;
+    size_t failed = 0;
     std::vector<Thumbnail*> thumbnails;
-    size_t next = 0;
+    AutoEditMode mode = AutoEditMode::Neutral;
+    SteepAutoSettings settings;
+    std::atomic<bool> analysisFinished{false};
+    size_t applied = 0;
+    bool finalized = false;
 
     ~AutoEditBatchState()
     {
@@ -445,7 +447,7 @@ const std::string& originalFamilyKeyForEntry(FileBrowserEntry* entry)
     return entry->getBrowserOriginalFamilyKey();
 }
 
-}
+} // namespace
 
 FileBrowser::FileBrowser () :
     menuLabel(nullptr),
@@ -463,7 +465,9 @@ FileBrowser::FileBrowser () :
     tbl(nullptr),
     filterPassThrough_(true),
     numFiltered(0),
-    exportPanel(nullptr)
+    exportPanel(nullptr),
+    autoEditHoverPool_(new Glib::ThreadPool(1, true)),
+    autoEditHoverGeneration_(std::make_shared<std::atomic<unsigned>>(0))
 {
     session_id_ = 0;
     selectionNotifyIdlePending_ = false;
@@ -494,7 +498,93 @@ FileBrowser::FileBrowser () :
      ***********************/
     pmenu->attach (*Gtk::manage(aiDenoise = new MyImageMenuItem (M("FILEBROWSER_POPUPAIDENOISE"), "ai-denoise")), 0, 1, p, p + 1);
     p++;
-    pmenu->attach (*Gtk::manage(autoEdit = new MyImageMenuItem (M("FILEBROWSER_POPUPAUTOEDIT"), "palette-brush")), 0, 1, p, p + 1);
+    {
+        int position = 0;
+        Gtk::Menu* submenu = Gtk::manage(new Gtk::Menu());
+        submenu->attach(
+            *Gtk::manage(autoGrade = new MyImageMenuItem(M("FILEBROWSER_POPUPAUTOGRADE"), "color-circles")),
+            0, 1, position, position + 1);
+        ++position;
+        submenu->attach(
+            *Gtk::manage(autoGradeFilm = new MyImageMenuItem(M("FILEBROWSER_POPUPAUTOGRADEFILM"), "auto-grade-film")),
+            0, 1, position, position + 1);
+        ++position;
+        auto* match = Gtk::manage(new Gtk::MenuItem(M("AUTOEDIT_MATCH")));
+        submenu->attach(*match, 0, 1, position, position + 1);
+        ++position;
+        auto* looks = Gtk::manage(new Gtk::MenuItem(M("AUTOEDIT_OPTIONS")));
+        submenu->attach(*looks, 0, 1, position, position + 1);
+        submenu->signal_show().connect([match]() {
+            const bool ready = bool(steepAutoSettings().reference);
+            match->set_sensitive(ready);
+            match->set_tooltip_text(M(ready ? "AUTOEDIT_MATCHTIP" : "AUTOEDIT_MATCHFIRST"));
+        });
+        match->signal_activate().connect([this]() {
+            applyAutoSelection(AutoEditMode::Match);
+        });
+        looks->signal_activate().connect([this]() {
+            cancelAutoEditHoverPreview(nullptr, true);
+            Thumbnail* photo = nullptr;
+            {
+                MYREADERLOCK(l, entryRW);
+                if (selected.size() == 1) {
+                    photo = static_cast<FileBrowserEntry*>(selected.front())->thumbnail;
+                }
+            }
+            const rtengine::procparams::ProcParams source = photo ? photo->copyProcParams() : rtengine::procparams::ProcParams();
+            configureSteepAuto(*this, photo, source);
+        });
+        for (auto* choice : {looks, match}) {
+            choice->signal_select().connect([this]() { cancelAutoEditHoverPreview(nullptr, true); });
+        }
+        submenu->show_all();
+
+        autoEditMenu = Gtk::manage(new MyImageMenuItem(M("FILEBROWSER_POPUPAUTOEDIT"), "palette-brush"));
+        autoEditMenu->set_submenu(*submenu);
+        auto autoEditHitTest = [this](double rootX, double rootY, int rightInset) {
+            auto window = autoEditMenu->get_window();
+            if (!window) {
+                return false;
+            }
+
+            int windowX = 0;
+            int windowY = 0;
+            window->get_origin(windowX, windowY);
+            const auto allocation = autoEditMenu->get_allocation();
+            const double itemX = rootX - windowX - allocation.get_x();
+            const double itemY = rootY - windowY - allocation.get_y();
+            return itemX >= 0.0
+                && itemY >= 0.0
+                && itemX < allocation.get_width() - rightInset
+                && itemY < allocation.get_height();
+        };
+        pmenu->signal_button_press_event().connect(
+            [this, autoEditHitTest](GdkEventButton* event) {
+                constexpr int SUBMENU_HIT_WIDTH = 34;
+                if (event->button != 1) {
+                    return false;
+                }
+
+                if (autoEditHitTest(event->x_root, event->y_root, SUBMENU_HIT_WIDTH)) {
+                    menuItemActivated(autoEditMenu);
+                    pmenu->popdown();
+                    return true;
+                }
+                return false;
+            },
+            false);
+        pmenu->add_events(Gdk::POINTER_MOTION_MASK);
+        pmenu->signal_motion_notify_event().connect(
+            [this, autoEditHitTest](GdkEventMotion* event) {
+                constexpr int SUBMENU_HIT_WIDTH = 34;
+                if (autoEditHitTest(event->x_root, event->y_root, SUBMENU_HIT_WIDTH)) {
+                    startAutoEditHoverPreview(autoEditMenu);
+                }
+                return false;
+            },
+            false);
+        pmenu->attach(*autoEditMenu, 0, 1, p, p + 1);
+    }
     p++;
     pmenu->attach (*Gtk::manage(autoLevel = new MyImageMenuItem (M("TP_ROTATE_AUTO_LEVEL"), "rotate-straighten-small")), 0, 1, p, p + 1);
     p++;
@@ -1045,7 +1135,88 @@ FileBrowser::FileBrowser () :
     clearprof->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), clearprof));
     cachemenu->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), cachemenu));
     aiDenoise->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), aiDenoise));
-    autoEdit->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), autoEdit));
+    autoGrade->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), autoGrade));
+    autoGradeFilm->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), autoGradeFilm));
+    auto* autoEditSubmenu = dynamic_cast<Gtk::Menu*>(autoEditMenu->get_submenu());
+    autoEditMenu->signal_select().connect([this, autoEditSubmenu]() {
+        if (!autoEditSubmenu) {
+            return;
+        }
+        // Gtk occasionally misses submenu crossing/prelight events on native
+        // Windows popups. Track the actual GDK pointer while this submenu is
+        // open so Film Lab highlights and previews on the first hover.
+        autoEditHoverTrackingConnection_.disconnect();
+        autoEditHoverTrackingConnection_ = Glib::signal_timeout().connect(
+            [this, autoEditSubmenu]() -> bool {
+                if (!pmenu->get_visible()) {
+                    return false;
+                }
+                if (!autoEditSubmenu->get_visible()) {
+                    return true;
+                }
+
+                auto display = autoEditSubmenu->get_display();
+                if (!display) {
+                    return true;
+                }
+                auto seat = display->get_default_seat();
+                auto device = seat ? seat->get_pointer() : Glib::RefPtr<Gdk::Device>();
+                if (!device) {
+                    return true;
+                }
+
+                const auto pointerIsOver = [&device](Gtk::MenuItem* menuItem) {
+                    auto window = menuItem->get_window();
+                    if (!window) {
+                        return false;
+                    }
+
+                    int pointerX = 0;
+                    int pointerY = 0;
+                    Gdk::ModifierType modifiers;
+                    window->get_device_position(device, pointerX, pointerY, modifiers);
+                    const auto allocation = menuItem->get_allocation();
+                    return pointerX >= allocation.get_x()
+                        && pointerY >= allocation.get_y()
+                        && pointerX < allocation.get_x() + allocation.get_width()
+                        && pointerY < allocation.get_y() + allocation.get_height();
+                };
+
+                Gtk::MenuItem* hoveredItem = pointerIsOver(autoGradeFilm)
+                    ? static_cast<Gtk::MenuItem*>(autoGradeFilm)
+                    : pointerIsOver(autoGrade)
+                      ? static_cast<Gtk::MenuItem*>(autoGrade)
+                      : nullptr;
+                if (hoveredItem) {
+                    gtk_menu_shell_select_item(
+                        GTK_MENU_SHELL(autoEditSubmenu->gobj()),
+                        GTK_WIDGET(hoveredItem->gobj()));
+                    startAutoEditHoverPreview(hoveredItem);
+                }
+                return true;
+            },
+            35,
+            G_PRIORITY_DEFAULT_IDLE);
+    });
+    autoGrade->signal_select().connect(sigc::bind(sigc::mem_fun(*this, &FileBrowser::startAutoEditHoverPreview), autoGrade));
+    autoGradeFilm->signal_select().connect(sigc::bind(sigc::mem_fun(*this, &FileBrowser::startAutoEditHoverPreview), autoGradeFilm));
+    const auto connectAutoEditHoverEvents = [this](Gtk::MenuItem* item) {
+        item->add_events(Gdk::ENTER_NOTIFY_MASK | Gdk::POINTER_MOTION_MASK);
+        item->signal_enter_notify_event().connect([this, item](GdkEventCrossing*) -> bool {
+            startAutoEditHoverPreview(item);
+            return false;
+        });
+        item->signal_motion_notify_event().connect([this, item](GdkEventMotion*) -> bool {
+            startAutoEditHoverPreview(item);
+            return false;
+        });
+    };
+    connectAutoEditHoverEvents(autoGrade);
+    connectAutoEditHoverEvents(autoGradeFilm);
+    pmenu->signal_deactivate().connect([this]() {
+        autoEditHoverTrackingConnection_.disconnect();
+        cancelAutoEditHoverPreview(nullptr, true);
+    });
     autoLevel->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), autoLevel));
     duplicate->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), duplicate));
 
@@ -1096,6 +1267,9 @@ FileBrowser::FileBrowser () :
 
 FileBrowser::~FileBrowser ()
 {
+    autoEditHoverTrackingConnection_.disconnect();
+    cancelAutoEditHoverPreview(nullptr, false);
+    autoEditHoverPool_.reset();
     if (autoLevelCancel_) {
         autoLevelCancel_->store(true, std::memory_order_release);
     }
@@ -1145,7 +1319,7 @@ void FileBrowser::rightClicked ()
         clearprof->set_sensitive (!selected.empty());
         copyTo->set_sensitive (!selected.empty());
         moveTo->set_sensitive (!selected.empty());
-        autoEdit->set_sensitive(!quickActionRunning_ && !selected.empty());
+        autoEditMenu->set_sensitive(!quickActionRunning_ && !selected.empty());
         autoLevel->set_sensitive(!quickActionRunning_ && !selected.empty());
     }
 
@@ -1292,6 +1466,168 @@ void FileBrowser::clearOriginalMarks_()
 void FileBrowser::markEntryIndexDirty_()
 {
     entryIndex_.clear();
+}
+
+void FileBrowser::startAutoEditHoverPreview(Gtk::MenuItem* item)
+{
+    if (!item || quickActionRunning_) {
+        return;
+    }
+    // Native popup themes may clear GTK's implicit prelight between motion
+    // events. Reassert it before the same-item early return as well.
+    item->set_state_flags(Gtk::STATE_FLAG_PRELIGHT, false);
+    if (autoEditHoverItem_ == item
+            && (autoEditHoverDelayConnection_.connected()
+                || autoEditHoverInFlight_
+                || !autoEditHoverPreviewFile_.empty())) {
+        return;
+    }
+
+    cancelAutoEditHoverPreview(nullptr, true);
+    autoEditHoverItem_ = item;
+
+    autoEditHoverDelayConnection_ = Glib::signal_timeout().connect(
+        [this, item]() -> bool {
+            if (autoEditHoverItem_ != item || quickActionRunning_) {
+                return false;
+            }
+
+            FileBrowserEntry* entry = nullptr;
+            {
+                MYREADERLOCK(l, entryRW);
+                if (!selected.empty()) {
+                    entry = static_cast<FileBrowserEntry*>(selected.back());
+                }
+            }
+            if (!entry || !entry->thumbnail || !autoEditHoverPool_) {
+                autoEditHoverItem_ = nullptr;
+                autoEditHoverInFlight_ = false;
+                return false;
+            }
+
+            const AutoEditMode mode = item == autoGradeFilm
+                ? AutoEditMode::GradeFilm
+                : item == autoGrade
+                 ? AutoEditMode::Grade
+                 : AutoEditMode::Neutral;
+            fileBrowserPerfLog(
+                "[autoEditHover] start mode=%s file=%s\n",
+                autoEditModeName(mode),
+                entry->filename.c_str());
+            const auto desired = entry->getDesiredPreviewSize();
+            const Glib::ustring filename = entry->filename;
+            Thumbnail* const thumbnail = entry->thumbnail;
+            thumbnail->increaseRef();
+            const unsigned generation = autoEditHoverGeneration_->fetch_add(1, std::memory_order_acq_rel) + 1;
+            const auto generationState = autoEditHoverGeneration_;
+            autoEditHoverInFlight_ = true;
+
+            const auto settings = steepAutoSettings();
+            autoEditHoverPool_->push([this, generationState, generation, mode, desired, filename, thumbnail, settings]() {
+                if (generationState->load(std::memory_order_acquire) != generation) {
+                    thumbnail->decreaseRef();
+                    return;
+                }
+
+                const rtengine::procparams::ProcParams sourceParams = thumbnail->copyProcParams();
+                rtengine::procparams::ProcParams params;
+                if (!buildSteepAutoEditParams(*thumbnail, mode, sourceParams, params, settings).valid) {
+                    thumbnail->decreaseRef();
+                    return;
+                }
+                if (generationState->load(std::memory_order_acquire) != generation) {
+                    thumbnail->decreaseRef();
+                    return;
+                }
+
+                // Start the full editor preview as soon as the parameters are
+                // ready. Thumbnail rendering continues independently below.
+                auto editorParams = params;
+                idle_register.add(
+                    [this, generationState, generation, filename, editorParams = std::move(editorParams)]() -> bool {
+                        if (generationState->load(std::memory_order_acquire) != generation) {
+                            return false;
+                        }
+
+                        const bool editorApplied = tbl
+                            && tbl->transientEditPreviewRequested(filename, &editorParams, false);
+                        fileBrowserPerfLog(
+                            "[autoEditHover] editor-preview %s file=%s\n",
+                            editorApplied ? "applied" : "no-matching-editor",
+                            filename.c_str());
+                        autoEditHoverInFlight_ = false;
+                        autoEditHoverPreviewFile_ = filename;
+                        return false;
+                    });
+
+                double scale = 1.0;
+                const int previewHeight = desired.first.scaleToDevice(desired.second).height;
+                rtengine::IImage8* image = thumbnail->processFullThumbImage(params, previewHeight, scale);
+                thumbnail->decreaseRef();
+
+                if (!image || generationState->load(std::memory_order_acquire) != generation) {
+                    delete image;
+                    return;
+                }
+
+                const auto crop = params.crop;
+                idle_register.add([this, generationState, generation, mode, desired, filename, image, scale, crop]() -> bool {
+                    if (generationState->load(std::memory_order_acquire) != generation) {
+                        delete image;
+                        return false;
+                    }
+
+                    auto* current = findEntry(filename);
+                    if (!current) {
+                        delete image;
+                        return false;
+                    }
+
+                    ThumbImageUpdateListener::ImageUpdate update(
+                        image,
+                        desired.first,
+                        desired.second,
+                        scale,
+                        crop);
+                    current->updateImage(update);
+                    autoEditHoverPreviewFile_ = filename;
+                    fileBrowserPerfLog(
+                        "[autoEditHover] applied mode=%s file=%s\n",
+                        autoEditModeName(mode),
+                        filename.c_str());
+                    return false;
+                });
+            });
+
+            return false;
+        },
+        110);
+}
+
+void FileBrowser::cancelAutoEditHoverPreview(Gtk::MenuItem* item, bool restore)
+{
+    if (item && autoEditHoverItem_ != item) {
+        return;
+    }
+
+    autoEditHoverDelayConnection_.disconnect();
+    if (autoEditHoverItem_) {
+        autoEditHoverItem_->unset_state_flags(Gtk::STATE_FLAG_PRELIGHT);
+    }
+    autoEditHoverItem_ = nullptr;
+    autoEditHoverInFlight_ = false;
+    autoEditHoverGeneration_->fetch_add(1, std::memory_order_acq_rel);
+
+    if (!autoEditHoverPreviewFile_.empty()) {
+        const Glib::ustring previewFile = autoEditHoverPreviewFile_;
+        if (tbl) {
+            tbl->transientEditPreviewRequested(previewFile, nullptr, restore);
+        }
+        if (auto* entry = findEntry(previewFile)) {
+            entry->invalidateTransientPreview(restore);
+        }
+        autoEditHoverPreviewFile_.clear();
+    }
 }
 
 ThumbBrowserEntryBase* FileBrowser::findEntryLocked_(const Glib::ustring& fname)
@@ -1805,6 +2141,208 @@ void FileBrowser::menuColorlabelActivated (Gtk::MenuItem* m)
         }
 }
 
+void FileBrowser::applyAutoSelection(AutoEditMode mode)
+{
+    cancelAutoEditHoverPreview(nullptr, false);
+    if (quickActionRunning_) {
+        return;
+    }
+
+    auto state = std::make_shared<AutoEditBatchState>();
+    state->mode = mode;
+    state->settings = steepAutoSettings();
+    if (mode == AutoEditMode::Match && !state->settings.reference) {
+        return;
+    }
+    {
+        MYREADERLOCK(l, entryRW);
+        state->thumbnails.reserve(selected.size());
+        for (auto* entry : selected) {
+            auto* photo = static_cast<FileBrowserEntry*>(entry)->thumbnail;
+            if (mode == AutoEditMode::Match && photo->getFileName() == state->settings.reference->filename) {
+                continue;
+            }
+            photo->increaseRef();
+            state->thumbnails.push_back(photo);
+        }
+    }
+
+    if (!tbl || state->thumbnails.empty()) {
+        return;
+    }
+
+    fileBrowserPerfLog(
+        "[autoEditBatch] start count=%zu mode=%s\n",
+        state->thumbnails.size(),
+        autoEditModeName(state->mode));
+
+    quickActionRunning_ = true;
+    autoEditMenu->set_sensitive(false);
+    autoLevel->set_sensitive(false);
+    tbl->quickActionProgress(M(autoEditModeLabel(state->mode)), 0.01);
+    if (bppcl) {
+        bppcl->beginBatchPParamsChange(state->thumbnails.size());
+    }
+
+    auto finishBatch = std::make_shared<std::function<void()>>();
+    *finishBatch = [this, state]() {
+        if (state->finalized
+                || !state->analysisFinished.load(std::memory_order_acquire)
+                || state->applied < state->thumbnails.size()) {
+            return;
+        }
+
+        state->finalized = true;
+        if (bppcl) {
+            bppcl->endBatchPParamsChange();
+        }
+        fileBrowserPerfLog(
+            "[autoEditBatch] finish mode=%s count=%zu failed=%zu firstAppliedMs=%lld totalMs=%lld\n",
+            autoEditModeName(state->mode), state->thumbnails.size(), state->failed,
+            state->firstAppliedMs, quickWarmDurationMs(state->started, QuickWarmClock::now()));
+        quickActionRunning_ = false;
+        autoEditMenu->set_sensitive(true);
+        autoLevel->set_sensitive(true);
+        tbl->quickActionProgress(
+            Glib::ustring::compose(
+                state->failed ? M("AUTOEDIT_FAILEDCOUNT") : Glib::ustring("%1: %2/%3"),
+                M(autoEditModeLabel(state->mode)),
+                state->failed ? state->failed : state->thumbnails.size(),
+                state->thumbnails.size()),
+            0.0);
+        queue_draw();
+    };
+
+    // RAW analysis can require upgrading an embedded preview. Keep that
+    // work off GTK's thread, then apply each completed recipe on GTK's
+    // thread so listeners and thumbnail drawing remain correctly owned.
+    autoEditHoverPool_->push([this, state, finishBatch]() {
+        const auto post = [this, state, finishBatch](Thumbnail* thm, const AutoGradeFeatures& features,
+                rtengine::procparams::ProcParams&& pp, bool succeeded, std::string&& error) {
+            idle_register.add([this, state, finishBatch, thm, features, pp = std::move(pp), succeeded, error = std::move(error)]() mutable -> bool {
+                if (!succeeded) {
+                    ++state->failed;
+                    fileBrowserPerfLog(
+                        "[autoEditBatch] failed mode=%s error=%s file=%s\n",
+                        autoEditModeName(state->mode),
+                        error.c_str(),
+                        thm->getFileName().c_str());
+                } else {
+                    fileBrowserPerfLog(
+                        "[autoEditBatch] mode=%s scene=%s median=%.3f range=%.3f sat=%.3f skin=%.3f skinSat=%.3f sky=%.3f foliage=%.3f edge=%.3f iso=%u exposure=%.3f brightness=%d contrast=%d highlight=%d film=%s strength=%d file=%s\n",
+                        autoEditModeName(state->mode),
+                        autoGradeSceneName(features.scene),
+                        features.medianLuma,
+                        features.dynamicRange,
+                        features.saturation,
+                        features.skinFraction,
+                        features.skinSaturation,
+                        features.skyFraction,
+                        features.foliageFraction,
+                        features.edgeDensity,
+                        features.iso,
+                        pp.toneCurve.expcomp,
+                        pp.toneCurve.brightness,
+                        pp.toneCurve.contrast,
+                        pp.toneCurve.hlcompr,
+                        pp.filmPresets.enabled ? pp.filmPresets.preset.c_str() : "off",
+                        pp.filmPresets.strength,
+                        thm->getFileName().c_str());
+                    thm->setProcParams(pp, nullptr, FILEBROWSER, true);
+                    if (state->firstAppliedMs < 0) {
+                        state->firstAppliedMs = quickWarmDurationMs(state->started, QuickWarmClock::now());
+                    }
+                }
+
+                ++state->applied;
+                tbl->quickActionProgress(
+                    Glib::ustring::compose(
+                        "%1 %2/%3",
+                        M(autoEditModeLabel(state->mode)),
+                        state->applied,
+                        state->thumbnails.size()),
+                    std::max(0.01, static_cast<double>(state->applied) / state->thumbnails.size()));
+                (*finishBatch)();
+                return false;
+            });
+        };
+
+        // Ordinary edits stream immediately. Reference matching needs the
+        // group's measurements, but never retains a decoded image.
+        const bool matching = state->mode == AutoEditMode::Match;
+        const size_t count = matching ? state->thumbnails.size() : 0;
+        std::vector<SteepBurstFrame> frames(count);
+        std::vector<rtengine::procparams::ProcParams> matched(count);
+        std::vector<std::string> errors(count);
+        // Limit concurrent RAW upgrades and leave capacity for GTK and
+        // preview renders. Small selections keep per-image parallelism.
+#ifdef _OPENMP
+        const bool parallel = state->thumbnails.size() >= 4 && omp_get_max_threads() >= 2;
+        #pragma omp parallel for schedule(dynamic, 1) num_threads(2) if(parallel)
+#endif
+        for (size_t index = 0; index < state->thumbnails.size(); ++index) {
+            auto* thm = state->thumbnails[index];
+            AutoGradeFeatures features;
+            rtengine::procparams::ProcParams pp;
+            bool succeeded = true;
+            std::string error;
+
+            try {
+                const rtengine::procparams::ProcParams sourceParams = thm->copyProcParams();
+                features = buildSteepAutoEditParams(*thm, state->mode, sourceParams, pp, state->settings);
+                if (!features.valid) {
+                    succeeded = false;
+                    error = "unavailable full thumbnail";
+                }
+            } catch (const std::exception& exception) {
+                succeeded = false;
+                error = exception.what();
+            } catch (...) {
+                succeeded = false;
+                error = "unknown error";
+            }
+
+            if (!matching) {
+                post(thm, features, std::move(pp), succeeded, std::move(error));
+                continue;
+            }
+
+            auto& frame = frames[index];
+            frame.features = features;
+            frame.exposure = pp.toneCurve.expcomp;
+            frame.file = thm->getFileName().raw();
+            if (const auto* c = thm->getCacheImageData()) {
+                frame.camera = c->getCameraName();
+                if (c->timeValid) {
+                    // Naive UTC preserves the camera's local clock intervals.
+                    auto* t = g_date_time_new_utc(c->year, c->month, c->day, c->hour, c->min, c->sec);
+                    if (t) {
+                        frame.second = g_date_time_to_unix(t);
+                        g_date_time_unref(t);
+                    }
+                }
+            }
+            matched[index] = std::move(pp);
+            errors[index] = std::move(error);
+        }
+
+        if (matching) {
+            stabilizeSteepBurst(frames);
+            for (size_t i = 0; i < frames.size(); ++i) {
+                matched[i].toneCurve.expcomp = frames[i].exposure;
+                post(state->thumbnails[i], frames[i].features, std::move(matched[i]),
+                     frames[i].features.valid, std::move(errors[i]));
+            }
+        }
+
+        state->analysisFinished.store(true, std::memory_order_release);
+        idle_register.add([finishBatch]() -> bool {
+            (*finishBatch)();
+            return false;
+        });
+    });
+}
+
 void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
 {
     std::vector<FileBrowserEntry*> mselected;
@@ -2149,73 +2687,9 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
         if (!mselected.empty() && bppcl) {
             bppcl->endBatchPParamsChange();
         }
-    } else if (m == autoEdit) {
-        if (quickActionRunning_) {
-            return;
-        }
-
-        auto state = std::make_shared<AutoEditBatchState>();
-        state->thumbnails.reserve(mselected.size());
-        for (auto* entry : mselected) {
-            entry->thumbnail->increaseRef();
-            state->thumbnails.push_back(entry->thumbnail);
-        }
-
-        if (state->thumbnails.empty()) {
-            return;
-        }
-
-        quickActionRunning_ = true;
-        autoEdit->set_sensitive(false);
-        autoLevel->set_sensitive(false);
-        tbl->quickActionProgress(M("FILEBROWSER_POPUPAUTOEDIT"), 0.01);
-        if (bppcl) {
-            bppcl->beginBatchPParamsChange(state->thumbnails.size());
-        }
-
-        // Thumbnail listeners and GTK drawing are UI-thread-owned. Process a
-        // bounded slice per idle turn so large selections remain interactive.
-        idle_register.add([this, state]() -> bool {
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
-            size_t processed = 0;
-            while (state->next < state->thumbnails.size()
-                    && (processed == 0 || std::chrono::steady_clock::now() < deadline)
-                    && processed < 8) {
-                auto* thm = state->thumbnails[state->next++];
-                rtengine::procparams::ProcParams pp = thm->getProcParams();
-                applySteepAutoEditTone(pp);
-                thm->setProcParams(pp, nullptr, FILEBROWSER, false);
-                ++processed;
-            }
-
-            tbl->quickActionProgress(
-                Glib::ustring::compose(
-                    "%1 %2/%3",
-                    M("FILEBROWSER_POPUPAUTOEDIT"),
-                    state->next,
-                    state->thumbnails.size()),
-                std::max(0.01, static_cast<double>(state->next) / state->thumbnails.size()));
-
-            if (state->next < state->thumbnails.size()) {
-                return true;
-            }
-
-            if (bppcl) {
-                bppcl->endBatchPParamsChange();
-            }
-            quickActionRunning_ = false;
-            autoEdit->set_sensitive(true);
-            autoLevel->set_sensitive(true);
-            tbl->quickActionProgress(
-                Glib::ustring::compose(
-                    "%1: %2/%3",
-                    M("FILEBROWSER_POPUPAUTOEDIT"),
-                    state->thumbnails.size(),
-                    state->thumbnails.size()),
-                0.0);
-            queue_draw();
-            return false;
-        });
+    } else if (m == autoEditMenu || m == autoGrade || m == autoGradeFilm) {
+        applyAutoSelection(m == autoGradeFilm ? AutoEditMode::GradeFilm
+            : m == autoGrade ? AutoEditMode::Grade : AutoEditMode::Neutral);
     } else if (m == autoLevel) {
         if (quickActionRunning_) {
             return;
@@ -2240,7 +2714,7 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
         }
 
         quickActionRunning_ = true;
-        autoEdit->set_sensitive(false);
+        autoEditMenu->set_sensitive(false);
         autoLevel->set_sensitive(false);
         autoLevelCancel_ = state->cancel;
         if (autoLevelThread_.joinable()) {
@@ -2374,7 +2848,7 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
                                 : "TP_ROTATE_AUTO_LEVEL_FAILED"));
                     tbl->quickActionProgress(resultText, 0.0);
                     quickActionRunning_ = false;
-                    autoEdit->set_sensitive(true);
+                    autoEditMenu->set_sensitive(true);
                     autoLevel->set_sensitive(true);
                     autoLevelCancel_.reset();
                     return false;
@@ -2548,23 +3022,25 @@ void FileBrowser::pasteProfile ()
             return;
         }
 
+        const auto started = QuickWarmClock::now();
         if (!mselected.empty() && bppcl) {
             bppcl->beginBatchPParamsChange(mselected.size());
         }
 
-        for (unsigned int i = 0; i < mselected.size(); i++) {
-            // copying read only clipboard PartialProfile to a temporary one
-            const rtengine::procparams::PartialProfile& cbPartProf = clipboard.getPartialProfile();
-            rtengine::procparams::PartialProfile pastedPartProf(cbPartProf.pparams, cbPartProf.pedited, true);
-
-            // applying the PartialProfile to the thumb's ProcParams
-            mselected[i]->thumbnail->setProcParams (*pastedPartProf.pparams, pastedPartProf.pedited, FILEBROWSER);
-            pastedPartProf.deleteInstance();
+        // A full paste has the same source and edit mask for every target.
+        // Keep one snapshot in case a listener changes the clipboard.
+        const auto& profile = clipboard.getPartialProfile();
+        rtengine::procparams::PartialProfile snapshot(profile.pparams, profile.pedited, true);
+        for (auto* entry : mselected) {
+            entry->thumbnail->setProcParams(*snapshot.pparams, snapshot.pedited, FILEBROWSER);
         }
+        snapshot.deleteInstance();
 
         if (!mselected.empty() && bppcl) {
             bppcl->endBatchPParamsChange();
         }
+        fileBrowserPerfLog("[pasteProfile] count=%zu totalMs=%lld\n", mselected.size(),
+                           quickWarmDurationMs(started, QuickWarmClock::now()));
 
         queue_draw ();
     }

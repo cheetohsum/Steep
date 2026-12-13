@@ -222,6 +222,29 @@ FILEBROWSER_POPUPPROCESSFAST;Put to queue (Fast export)
 FILEBROWSER_POPUPSAVEIMAGE;Save image
 FILEBROWSER_POPUPAIDENOISE;AI Denoise
 FILEBROWSER_POPUPAUTOEDIT;Auto Edit
+FILEBROWSER_POPUPAUTOEDITNEUTRAL;Neutral Auto Edit
+FILEBROWSER_POPUPAUTOGRADE;Auto Grade
+FILEBROWSER_POPUPAUTOGRADEFILM;Auto Grade + Film Lab V2
+AUTOEDIT_OPTIONS;Light & look…
+AUTOEDIT_AUTO;Auto · Follow the light
+AUTOEDIT_LIGHT;Light · Open shadows
+AUTOEDIT_DARK;Dark · Deep shadows
+AUTOEDIT_STRENGTH;Creative strength (%)
+AUTOEDIT_LOCAL;Add editable subject and sky masks
+AUTOEDIT_PERSONAL;Use my preferred looks (%1 examples)
+AUTOEDIT_RESET;Forget all saved examples on OK
+AUTOEDIT_CURRENT;Reference · %1
+AUTOEDIT_NONE;Choose one finished photo to set a reference.
+AUTOEDIT_PICK;Click the subject to guide the next edit. Right-click to clear.
+AUTOEDIT_LOADING;Reading the selected photo…
+AUTOEDIT_SINGLE;Select one photo to set a reference or teach a look.
+AUTOEDIT_FAILED;Preview unavailable. Check the source photo.
+AUTOEDIT_SETREF;Use this edit as the reference for this session
+AUTOEDIT_LEARN;Learn from this edit on this device
+AUTOEDIT_MATCH;Match reference
+AUTOEDIT_MATCHTIP;Use the reference palette and film with per-photo exposure
+AUTOEDIT_MATCHFIRST;Set a reference in Light & look first
+AUTOEDIT_FAILEDCOUNT;%1 · %2 of %3 failed
 FILEBROWSER_POPUPDUPLICATE;Duplicate
 FILEBROWSER_POPUPSETALBUMCOVER;Set as album cover
 FILEBROWSER_POPUPPROFILEOPERATIONS;Processing profile operations

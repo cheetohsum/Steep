@@ -1597,6 +1597,15 @@ IImage8* Thumbnail::processImage (const procparams::ProcParams& params, eSensorT
         ipf.EPDToneMap (labView, 5, 6);
     }
 
+    // Apply the same print stage used by the editor and export.
+    if (!forHistogramMatching && params.filmPresets.enabled) {
+        const int opticalScale = std::max(1, int(std::round(scale *
+            (params.coarse.rotate == 90 || params.coarse.rotate == 270
+                ? thumbImg->getWidth() : thumbImg->getHeight()) / fh)));
+        ipf.filmPresets(labView, params.filmPresets,
+            FilmLabContext(0, 0, fw * opticalScale, fh * opticalScale, opticalScale,
+                           ImProcFunctions::filmLabSeed(metadata->getFileName())));
+    }
     ipf.softLight(labView, params.softlight);
 
     if (params.icm.workingTRC != ColorManagementParams::WorkingTrc::NONE && params.icm.trcExp) {
@@ -1944,8 +1953,20 @@ void Thumbnail::getAutoWBMultipliers (double& rm, double& gm, double& bm)
 
 void Thumbnail::applyAutoExp (procparams::ProcParams& params)
 {
+    if (!params.toneCurve.autoexp) {
+        return;
+    }
 
-    if (params.toneCurve.autoexp && aeHistogram) {
+    // Cached thumbnails retain the auto-exposure result even when the full
+    // histogram is not resident. Reuse it for the standard 2% clipping pass.
+    if (aeValid && params.toneCurve.clip == 0.02) {
+        params.toneCurve.expcomp = aeExposureCompensation;
+        params.toneCurve.brightness = aeLightness;
+        params.toneCurve.contrast = aeContrast;
+        params.toneCurve.black = aeBlack;
+        params.toneCurve.hlcompr = aeHighlightCompression;
+        params.toneCurve.hlcomprthresh = aeHighlightCompressionThreshold;
+    } else if (aeHistogram) {
         ImProcFunctions ipf (&params, false);
         ipf.getAutoExp (aeHistogram, aeHistCompression, params.toneCurve.clip, params.toneCurve.expcomp,
                         params.toneCurve.brightness, params.toneCurve.contrast, params.toneCurve.black, params.toneCurve.hlcompr, params.toneCurve.hlcomprthresh);

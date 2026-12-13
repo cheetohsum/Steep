@@ -2445,6 +2445,14 @@ void FileCatalog::quickActionProgress(const Glib::ustring& text, double progress
     }
 }
 
+bool FileCatalog::transientEditPreviewRequested(
+    const Glib::ustring& filename,
+    const rtengine::procparams::ProcParams* params,
+    bool restore)
+{
+    return filepanel && filepanel->transientEditPreviewRequested(filename, params, restore);
+}
+
 void FileCatalog::openRequested(const std::vector<Thumbnail*>& tmb, eRTNav preloadDirectionHint)
 {
     for (const auto thumb : tmb) {

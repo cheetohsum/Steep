@@ -19,6 +19,7 @@
 #include "cachemanager.h"
 #include "multilangmgr.h"
 #include "thumbnail.h"
+#include <cmath>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -706,6 +707,12 @@ bool Thumbnail::isSupported () const
     return cfs.supported;
 }
 
+ProcParams Thumbnail::copyProcParams()
+{
+    MyMutex::MyLock lock(mutex);
+    return getProcParamsU();
+}
+
 const ProcParams& Thumbnail::getProcParams ()
 {
     MyMutex::MyLock lock(mutex);
@@ -1289,6 +1296,44 @@ rtengine::IImage8* Thumbnail::processThumbImage (int h, double& scale, rtengine:
     if (crop) {
         *crop = pparams.crop;
     }
+    return processThumbImageLocked(pparams, h, scale, cachePixbuf);
+}
+
+rtengine::IImage8* Thumbnail::processFullThumbImage(
+    const rtengine::procparams::ProcParams& pparams,
+    int h,
+    double& scale,
+    bool cachePixbuf,
+    rtengine::procparams::ProcParams* autoExposure)
+{
+    MyMutex::MyLock lock(mutex);
+
+    // Auto analysis must not depend on whether the browser happened to finish
+    // upgrading an embedded RAW preview before the command was invoked.
+    if (cfs.thumbImgType == CacheImageData::QUICK_THUMBNAIL) {
+        _generateThumbnailImage();
+    } else if (!tpp) {
+        _loadThumbnail();
+    }
+    if (!tpp) {
+        return nullptr;
+    }
+
+    // The full thumbnail already owns its exposure statistics. Read them
+    // before processThumbImageLocked releases it, keeping the render neutral.
+    if (autoExposure) {
+        tpp->applyAutoExp(*autoExposure);
+        if (tpp->isRaw) {
+            auto& wb = autoExposure->wb;
+            double temperature, green;
+            tpp->getCamWB(temperature, green, wb.observer);
+            if (temperature >= 1500 && temperature <= 60000 && green >= .02 && green <= 10) {
+                wb.temperature = int(std::round(temperature));
+                wb.green = green;
+            }
+        }
+    }
+
     return processThumbImageLocked(pparams, h, scale, cachePixbuf);
 }
 
@@ -1990,8 +2035,25 @@ void Thumbnail::getSpotWB(int x, int y, int rect, double& temp, double& green)
 
 void Thumbnail::applyAutoExp (rtengine::procparams::ProcParams& pparams)
 {
+    // Batch session initialization visits every selected photo, even when
+    // its exposure has already been fixed by Auto Edit or a pasted profile.
+    if (!pparams.toneCurve.autoexp) {
+        return;
+    }
+
+    MyMutex::MyLock lock(mutex);
+    const bool loadedForAutoExposure = !tpp;
+    if (loadedForAutoExposure) {
+        _loadThumbnail();
+    }
+
     if (tpp) {
         tpp->applyAutoExp (pparams);
+    }
+
+    if (loadedForAutoExposure) {
+        delete tpp;
+        tpp = nullptr;
     }
 }
 

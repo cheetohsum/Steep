@@ -138,6 +138,7 @@ public:
     static Glib::ustring xmpSidecarPath(const Glib::ustring &imagePath);
 
     bool              hasProcParams () const;
+    rtengine::procparams::ProcParams copyProcParams();
     const rtengine::procparams::ProcParams& getProcParams ();
     const rtengine::procparams::ProcParams& getProcParamsU ();  // Unprotected version
 
@@ -163,6 +164,8 @@ public:
 //        unsigned char*  getThumbnailImage (int &w, int &h, int fixwh=1); // fixwh = 0: fix w and calculate h, =1: fix h and calculate w
     rtengine::IImage8* processThumbImage    (const rtengine::procparams::ProcParams& pparams, int h, double& scale, bool cachePixbuf = false);
     rtengine::IImage8* processThumbImage    (int h, double& scale, rtengine::procparams::CropParams* crop = nullptr, bool cachePixbuf = false);
+    rtengine::IImage8* processFullThumbImage(const rtengine::procparams::ProcParams& pparams, int h, double& scale,
+                                             bool cachePixbuf = false, rtengine::procparams::ProcParams* autoExposure = nullptr);
     Glib::RefPtr<Gdk::Pixbuf> getCachedPixbuf(double& scale) {
         MyMutex::MyLock lock(mutex);
         scale = cachedPixbufScale_;

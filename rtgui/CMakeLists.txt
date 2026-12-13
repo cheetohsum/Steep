@@ -166,6 +166,8 @@ set(NONCLISOURCEFILES
     exportpanel.cc
     externaleditorpreferences.cc
     extprog.cc
+    autoedit.cc
+    autoeditdialog.cc
     filebrowser.cc
     filebrowserentry.cc
     filecatalog.cc
@@ -236,6 +238,13 @@ if(WIN32)
     set(EXTRA_LIB_RTGUI winmm)
 endif()
 
+# Use an isolated build directory for the opt-in Auto Edit regression driver.
+option(STEEP_TEST_AUTO_EDIT "Build the Auto Edit regression driver instead of the interactive GUI" OFF)
+if(STEEP_TEST_AUTO_EDIT)
+    list(REMOVE_ITEM NONCLISOURCEFILES main.cc)
+    list(APPEND NONCLISOURCEFILES "../tools/test_auto_edit.cc")
+endif()
+
 # Create new executables targets
 add_executable(rth "${EXTRA_SRC_NONCLI}" "${NONCLISOURCEFILES}")
 add_executable(rth-cli "${EXTRA_SRC_CLI}" "${CLISOURCEFILES}")
@@ -267,7 +276,11 @@ target_compile_definitions(rth-cli PUBLIC CLIVERSION)
 if((WIN32) AND NOT (CMAKE_BUILD_TYPE STREQUAL "Debug"))
     set_target_properties(rth PROPERTIES LINK_FLAGS "-mwindows")
 endif()
-set_target_properties(rth PROPERTIES OUTPUT_NAME steep)
+if(STEEP_TEST_AUTO_EDIT)
+    set_target_properties(rth PROPERTIES OUTPUT_NAME steep-grade-tests)
+else()
+    set_target_properties(rth PROPERTIES OUTPUT_NAME steep)
+endif()
 set_target_properties(rth-cli PROPERTIES OUTPUT_NAME steep-cli)
 
 if(WIN32 AND WITH_AI_MASKING)

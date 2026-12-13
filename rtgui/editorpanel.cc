@@ -137,7 +137,7 @@ constexpr int kEditorDirSyncForegroundQuietMs = 2000;
 constexpr unsigned int kEditorDirSyncQuietRetryMs = 250;
 constexpr unsigned int kEditorPhaseBDelayMs = 50;
 constexpr int kEditorPhaseBRawForegroundQuietMs = 40;
-constexpr unsigned int kEditorHighDetailDelayMs = 450;
+constexpr unsigned int kEditorHighDetailDelayMs = 650;
 
 static void editorOpenLog(const char* fmt, ...)
 {
@@ -4022,6 +4022,77 @@ void EditorPanel::setQuickPreview (Glib::RefPtr<Gdk::Pixbuf> pixbuf, double scal
     }
 }
 
+bool EditorPanel::setTransientEditPreview(
+    const Glib::ustring& sourceFile,
+    const rtengine::procparams::ProcParams* params,
+    bool restore)
+{
+    const bool matchesOpenFile = !sourceFile.empty()
+        && editorAlbumPathKey(sourceFile.raw()) == editorAlbumPathKey(fname.raw());
+    if (!ipc || !matchesOpenFile) {
+        return false;
+    }
+
+    // A new transient state supersedes any final-quality pass queued for the
+    // previous state. A fresh one is scheduled after this state is installed.
+    deferredHighDetailConn_.disconnect();
+
+    if (!params) {
+        if (!transientEditPreviewActive_
+                || editorAlbumPathKey(transientEditPreviewFile_.raw()) != editorAlbumPathKey(sourceFile.raw())) {
+            return false;
+        }
+
+        transientEditPreviewActive_ = false;
+        transientEditPreviewFile_.clear();
+        if (!restore) {
+            return true;
+        }
+
+        auto* target = ipc->beginUpdateParams();
+        *target = transientEditPreviewRestore_;
+        ipc->endUpdateParams(rtengine::EvProfileChangeNotification);
+        scheduleFinalPreviewRefinement();
+        return true;
+    }
+
+    if (!transientEditPreviewActive_) {
+        ipc->getParams(&transientEditPreviewRestore_);
+        transientEditPreviewActive_ = true;
+        transientEditPreviewFile_ = sourceFile;
+    } else if (editorAlbumPathKey(transientEditPreviewFile_.raw()) != editorAlbumPathKey(sourceFile.raw())) {
+        return false;
+    }
+
+    auto* target = ipc->beginUpdateParams();
+    *target = *params;
+    ipc->endUpdateParams(rtengine::EvProfileChangeNotification);
+    return true;
+}
+
+void EditorPanel::scheduleFinalPreviewRefinement()
+{
+    deferredHighDetailConn_.disconnect();
+    const unsigned int session = openSession_;
+    const Glib::ustring sourceFile = fname;
+
+    deferredHighDetailConn_ = Glib::signal_timeout().connect(
+        [this, session, sourceFile]() -> bool {
+            if (session != openSession_ || fname != sourceFile || !ipc) {
+                return false;
+            }
+            if (isProcessing) {
+                return true;
+            }
+
+            EDITOR_OPEN_LOG("[editorPreview] finalized settled refinement file=%s\n", sourceFile.c_str());
+            ipc->startProcessing(M_HIGHQUAL | M_MONITOR);
+            return false;
+        },
+        kEditorHighDetailDelayMs,
+        G_PRIORITY_LOW);
+}
+
 void EditorPanel::scheduleFilmstripLivePreview(
     const Glib::ustring& sourceFile,
     unsigned int sourceSession)
@@ -5388,6 +5459,7 @@ void EditorPanel::procParamsChanged (Thumbnail* thm, int whoChangedIt, bool upgr
         pp.pedited->locallab.spots.resize(pp.pparams->locallab.spots.size(), LocallabParamsEdited::LocallabSpotEdited(true));
         tpc->profileChange (&pp, rtengine::EvProfileChangeNotification, M ("PROGRESSDLG_PROFILECHANGEDINBROWSER"));
         pp.deleteInstance();
+        scheduleFinalPreviewRefinement();
     }
 }
 
