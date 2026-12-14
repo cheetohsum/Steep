@@ -18,6 +18,11 @@ jobs:
   build:
     # See GitHub's notice on [x86_64 support](https://github.blog/changelog/2025-09-19-github-actions-macos-13-runner-image-is-closing-down/)
     runs-on: macos-15-intel
+    env:
+      # New formulae dropped Intel bottles. A source build of Homebrew's
+      # dependency tree alone exceeded the six-hour runner limit.
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_FROM_API: "1"
     permissions:
       contents: write
     steps:
@@ -35,11 +40,27 @@ jobs:
            date -u
            mkdir build
            date +%s > build/stamp
-           brew uninstall --ignore-dependencies libtiff
-           brew install imagemagick create-dmg libtiff gtk+3 gtkmm3 gtk-mac-integration adwaita-icon-theme libsigc++@2 little-cms2 libiptcdata fftw lensfun expat pkgconfig llvm shared-mime-info exiv2 jpeg-xl libomp automake libtool | tee -a depslog
+           set -o pipefail
+           # Fetch a single verified revision of the official formulae. Its
+           # Sonoma x86_64 bottles run on this Sequoia Intel runner.
+           revision=252c29dbece147fa170e1755c0d68c18ffe3d651
+           core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
+           if [[ ! -d "$core/.git" ]]; then
+             git init -q "$core"
+             git -C "$core" remote add origin https://github.com/Homebrew/homebrew-core.git
+           fi
+           git -C "$core" fetch --depth=1 --no-tags https://github.com/Homebrew/homebrew-core.git "$revision"
+           git -C "$core" checkout -q --detach "$revision"
+           test "$(git -C "$core" rev-parse HEAD)" = "$revision"
+           if brew list --versions libtiff >/dev/null; then
+             brew uninstall --ignore-dependencies libtiff
+           fi
+           # CMake uses Apple Clang from /usr/bin. Only its OpenMP runtime
+           # is needed from Homebrew.
+           brew install --force-bottle imagemagick create-dmg libtiff gtk+3 gtkmm3 gtk-mac-integration adwaita-icon-theme libsigc++@2 little-cms2 libiptcdata fftw lensfun expat pkgconfig shared-mime-info exiv2 jpeg-xl libomp automake libtool | tee -a depslog
            date -u
            echo "----====Pourage====----"
-           cat depslog | grep Pouring
+           grep Pouring depslog || true
            zsh -c 'echo "Completed installation of dependencies in $(printf "%0.2f" $(($[$(date +%s)-$(cat build/stamp)]/$((60.))))) minutes"' >> $GITHUB_STEP_SUMMARY
       - name: Install ONNX Runtime
         run: |
@@ -200,10 +221,10 @@ jobs:
            mkdir build
            date +%s > build/stamp
            brew uninstall --ignore-dependencies libtiff
-           brew install imagemagick create-dmg libtiff gtk+3 gtkmm3 gtk-mac-integration adwaita-icon-theme libsigc++@2 little-cms2 libiptcdata fftw lensfun expat pkgconfig llvm shared-mime-info exiv2 jpeg-xl libomp automake libtool simde | tee -a depslog
+           brew install imagemagick create-dmg libtiff gtk+3 gtkmm3 gtk-mac-integration adwaita-icon-theme libsigc++@2 little-cms2 libiptcdata fftw lensfun expat pkgconfig shared-mime-info exiv2 jpeg-xl libomp automake libtool simde | tee -a depslog
            date -u
            echo "----====Pourage====----"
-           cat depslog | grep Pouring
+           grep Pouring depslog || true
            zsh -c 'echo "Completed installation of dependencies in $(printf "%0.2f" $(($[$(date +%s)-$(cat build/stamp)]/$((60.))))) minutes"' >> $GITHUB_STEP_SUMMARY
       - name: Install ONNX Runtime
         run: |
