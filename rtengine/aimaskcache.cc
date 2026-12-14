@@ -35,6 +35,9 @@
 #include <zlib.h>
 
 #include <glib/gstdio.h>
+#ifdef G_OS_UNIX
+#include <utime.h> // g_utime expands to the POSIX function.
+#endif
 #include <glibmm/checksum.h>
 #include <glibmm/fileutils.h>
 #include <glibmm/miscutils.h>

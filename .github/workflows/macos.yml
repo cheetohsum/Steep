@@ -42,8 +42,9 @@ jobs:
            date +%s > build/stamp
            set -o pipefail
            # Fetch a single verified revision of the official formulae. Its
-           # Sonoma x86_64 bottles run on this Sequoia Intel runner.
-           revision=252c29dbece147fa170e1755c0d68c18ffe3d651
+           # This snapshot still has Sonoma x86_64 bottles for expat,
+           # exiv2 and openssl@3 as well as the GTK stack.
+           revision=ff1e8d5b95243af3671098bbe4011fb0e8c7d9b8
            core="$(brew --repository)/Library/Taps/homebrew/homebrew-core"
            if [[ ! -d "$core/.git" ]]; then
              git init -q "$core"
