@@ -134,6 +134,11 @@ Name: inpaintmodel; Description: "Download the Remove Object model now (about 20
 [Files]
 Source: "{#MyBuildBasePath}\steep*.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#MyBuildBasePath}\camconst.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyBuildBasePath}\cammatrices.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyBuildBasePath}\dcraw.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#MyBuildBasePath}\rt.json"; DestDir: "{app}"; Flags: ignoreversion
+; Keep the interface fonts and their licenses private to Steep.
+Source: "{#MyBuildBasePath}\fonts\*"; DestDir: "{app}\fonts\"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MyBuildBasePath}\dcpprofiles\*"; DestDir: "{app}\dcpprofiles\"; Flags: ignoreversion recursesubdirs createallsubdirs
 ;Source: "{#MyBuildBasePath}\etc\*"; DestDir: "{app}\etc\"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#MyBuildBasePath}\iccprofiles\*"; DestDir: "{app}\iccprofiles\"; Flags: ignoreversion recursesubdirs createallsubdirs
