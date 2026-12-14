@@ -129,9 +129,9 @@ private:
         auto& b = buckets[file];
         if (b.limit) return b;
         b.limit = height == 32 ? 4 * 1024 * 1024 : 128 * 1024;
-        GStatBuf stat;
-        if (dir.empty() || g_stat(file.c_str(), &stat) != 0 || stat.st_size <= 0 ||
-            static_cast<guint64>(stat.st_size) > b.limit) return b;
+        GStatBuf info{};
+        if (dir.empty() || g_stat(file.c_str(), &info) != 0 || info.st_size <= 0 ||
+            static_cast<guint64>(info.st_size) > b.limit) return b;
         gchar* raw = nullptr;
         gsize size = 0;
         if (!g_file_get_contents(file.c_str(), &raw, &size, nullptr)) return b;
