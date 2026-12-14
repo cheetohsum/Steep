@@ -16,7 +16,9 @@ inline FILE* openSelectionTrace()
         home = g_getenv("HOME");
     }
     char* path = g_build_filename(home && *home ? home : ".", "steep-fileSel.log", nullptr);
-    FILE* const file = g_fopen(path, "a");
+    // On Unix GLib aliases g_fopen to fopen. Unqualified lookup inside
+    // the engine can select rtengine::fopen(const char*, bool) for RAWs.
+    FILE* const file = ::g_fopen(path, "a");
     g_free(path);
     return file;
 }

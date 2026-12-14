@@ -2,6 +2,8 @@
 // No GTK initialization. Use only a disposable trace in a private directory.
 #include "rtgui/workerpriority.h"
 #include "rtengine/memguard.h"
+// Match rawimagesource.cc where the RAW fopen overload is already visible.
+#include "rtengine/myfile.h"
 #include "rtengine/opentrace.h"
 
 #include <iostream>
