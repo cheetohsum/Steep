@@ -1,5 +1,8 @@
 #include "samselector.h"
 #include "aiidlereaper.h"
+#include "edittrace.h"
+#include "memguard.h"
+#include <future>
 #include "imagefloat.h"
 #include "iccstore.h"
 #include "color.h"
@@ -31,6 +34,8 @@ namespace rtengine
 
 struct SamSelector::Impl {
     std::mutex mutex;
+    // Metadata queries from the UI must not queue behind model setup or inference.
+    std::mutex metadataMutex;
     Glib::ustring directory;
     bool haveModels = false;
 #ifdef RT_AI_MASKING
@@ -51,6 +56,8 @@ struct SamSelector::Impl {
     // Frees the sessions and the cached encodings when idle (AIIdleReaper);
     // prepare() brings them back on the next click or refinement.
     int reaperId = -1;
+    std::mutex warmMutex;
+    std::future<void> warming;
 
     // Out of memory (the lock held): drop the sessions and encodings, free
     // every other idle model, and leave prepare() to rebuild them.
@@ -132,8 +139,22 @@ struct SamSelector::Impl {
             return std::unique_ptr<Ort::Session>(new Ort::Session(*env, path.c_str(), *options));
 #endif
         };
-        encoder = session("sam2_encoder.onnx");
-        decoder = session("sam2_decoder.onnx");
+        const auto start = edittrace::nowUs();
+        // Construct the two independent sessions together on machines that
+        // have room for both optimizers. Publish only a complete pair.
+        std::future<std::unique_ptr<Ort::Session>> pending;
+        if (MemGuard::commitHeadroomBytes() >= (6ULL << 30) && !std::getenv("STEEP_SERIAL_SAM")) {
+            try {
+                pending = std::async(std::launch::async, session, "sam2_decoder.onnx");
+            } catch (const std::system_error&) {
+                // Thread creation failed. Load inline below.
+            }
+        }
+        auto enc = session("sam2_encoder.onnx");
+        auto dec = pending.valid() ? pending.get() : session("sam2_decoder.onnx");
+        encoder = std::move(enc);
+        decoder = std::move(dec);
+        if (edittrace::enabled()) edittrace::logf("[sam] sessions=%.1fms", (edittrace::nowUs()-start)/1000.);
     }
 
     // The picture's encoding, at the front of the cache. Caller holds mutex.
@@ -147,7 +168,37 @@ SamSelector::SamSelector() : impl(new Impl)
 {
 }
 
-SamSelector::~SamSelector() = default;
+SamSelector::~SamSelector()
+{
+#ifdef RT_AI_MASKING
+    if (impl->warming.valid()) impl->warming.wait();
+#endif
+}
+
+void SamSelector::warmUp()
+{
+#ifdef RT_AI_MASKING
+    if (!available() || std::getenv("STEEP_NO_SAM_WARMUP")
+            || MemGuard::commitHeadroomBytes() < (4ULL << 30)) return;
+    std::unique_lock<std::mutex> gate(impl->warmMutex, std::try_to_lock);
+    if (!gate || (impl->warming.valid() &&
+            impl->warming.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) return;
+    try {
+        impl->warming = std::async(std::launch::async, [state = impl.get()] {
+            std::unique_lock<std::mutex> lock(state->mutex, std::try_to_lock);
+            if (!lock || !state->haveModels || (state->encoder && state->decoder)) return;
+            try {
+                state->prepare();
+            } catch (const std::exception& e) {
+                // The normal click path handles retries and reports errors.
+                std::fprintf(stderr, "Click selection: setup deferred (%s)\n", e.what());
+            }
+        });
+    } catch (const std::system_error&) {
+        // Background setup is optional.
+    }
+#endif
+}
 
 SamSelector& SamSelector::getInstance()
 {
@@ -158,6 +209,7 @@ SamSelector& SamSelector::getInstance()
 void SamSelector::setModelDirectory(const Glib::ustring& directory)
 {
     std::lock_guard<std::mutex> lock(impl->mutex);
+    std::lock_guard<std::mutex> config(impl->metadataMutex);
     if (impl->directory != directory) {
 #ifdef RT_AI_MASKING
         // Another model: its sessions and the encodings made with the old
@@ -176,14 +228,14 @@ void SamSelector::setModelDirectory(const Glib::ustring& directory)
 
 std::string SamSelector::modelTag() const
 {
-    std::lock_guard<std::mutex> lock(impl->mutex);
+    std::lock_guard<std::mutex> lock(impl->metadataMutex);
     return impl->directory.raw();
 }
 
 bool SamSelector::available() const
 {
 #ifdef RT_AI_MASKING
-    std::lock_guard<std::mutex> lock(impl->mutex);
+    std::lock_guard<std::mutex> lock(impl->metadataMutex);
     return impl->haveModels;
 #else
     return false;
@@ -245,6 +297,9 @@ void SamSelector::Impl::ensure(const Imagefloat& src, const std::string& id)
         // Partners arrive in the base's working profile; the model wants sRGB.
         const auto mat = ICCStore::getInstance()->workingSpaceMatrix("ProPhoto");
         const float mean[] = {.485f, .456f, .406f}, stddev[] = {.229f, .224f, .225f};
+#ifdef _OPENMP
+        #pragma omp parallel for num_threads(4) schedule(static)
+#endif
         for (int y = 0; y < size; ++y)
             for (int x = 0; x < size; ++x) {
                 const float sx = (x + .5f) * src.getWidth() / size - .5f,
@@ -344,11 +399,16 @@ array2D<float> SamSelector::select(const Imagefloat& src, const std::string& id,
     if (!impl->haveModels) return array2D<float>();
     // Out of memory (another program on the GPU, often): free, then once more.
     for (int attempt = 0;; ++attempt) try {
+        const auto start = edittrace::nowUs();
         impl->prepare();
+        const auto ready = edittrace::nowUs();
         std::vector<float> masks;
         std::array<float, 3> scores {{0.f, 0.f, 0.f}};
         impl->ensure(src, id);
+        const auto encoded = edittrace::nowUs();
         impl->decode(prompts, masks, scores);
+        if (edittrace::enabled()) edittrace::logf("[sam] prepare=%.1fms encode=%.1fms decode=%.1fms",
+            (ready-start)/1000., (encoded-ready)/1000., (edittrace::nowUs()-encoded)/1000.);
         const float* data = masks.data();
         // The decoder offers three candidates (part, object, group); with
         // several prompts its first is the one they jointly describe, with a

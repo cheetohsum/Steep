@@ -68,6 +68,7 @@ private:
     bool on_motion_notify_event(GdkEventMotion* event) override;
     bool on_leave_notify_event(GdkEventCrossing* event) override;
     void on_map() override;
+    void on_unmap() override;
     Gtk::SizeRequestMode get_request_mode_vfunc() const override;
     void get_preferred_width_vfunc(int& min, int& natural) const override;
     void get_preferred_height_vfunc(int& min, int& natural) const override;

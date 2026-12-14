@@ -51,6 +51,7 @@
 #include "rawimage.h"
 #include "rawimagesource_i.h"
 #include "rawimagesource.h"
+#include "opentrace.h"
 #include "rescale.h"
 #include "rt_math.h"
 #include "rtengine.h"
@@ -104,12 +105,7 @@ void rawLoadTimingLog(const char* fmt, ...)
 
     static FILE* f = nullptr;
     if (!f) {
-        const char* home = std::getenv("USERPROFILE");
-        if (!home) {
-            home = std::getenv("HOME");
-        }
-        const std::string path = home ? std::string(home) + "\\steep-fileSel.log" : "steep-fileSel.log";
-        f = std::fopen(path.c_str(), "a");
+        f = rtengine::openSelectionTrace();
     }
     if (!f) {
         return;

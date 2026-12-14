@@ -27,6 +27,7 @@
 #include "options.h"
 #include "rtscalable.h"
 #include "thumbbrowserbase.h"
+#include "browserwork.h"
 #include "thumbnail.h"
 #include "thumbbrowserentrybase.h"
 
@@ -221,38 +222,6 @@ void ThumbBrowserBase::startHoverFade_()
             hoverAlpha_ = alpha;
             damageEntries_(false, true);
         });
-}
-
-void ThumbBrowserBase::maybeEvictOffscreenBuffers_(std::size_t firstVisible, std::size_t lastVisible)
-{
-    // Entries either side of the viewport that stay hydrated, so ordinary
-    // scrolling never hits a released buffer.
-    constexpr std::size_t KEEP_MARGIN = 150;
-    // Not worth sweeping a folder small enough to hold comfortably.
-    constexpr std::size_t MIN_ENTRIES = 400;
-    // The sweep is O(N); run it rarely, not on every frame.
-    constexpr unsigned SWEEP_INTERVAL_FRAMES = 90;
-
-    if (drawableEntries_.size() < MIN_ENTRIES) {
-        return;
-    }
-
-    if (++evictSweepCounter_ < SWEEP_INTERVAL_FRAMES) {
-        return;
-    }
-
-    evictSweepCounter_ = 0;
-
-    const std::size_t lo = firstVisible > KEEP_MARGIN ? firstVisible - KEEP_MARGIN : 0;
-    const std::size_t hi = std::min(drawableEntries_.size(), lastVisible + KEEP_MARGIN);
-
-    for (std::size_t i = 0; i < lo; ++i) {
-        drawableEntries_[i]->releaseOffscreenBuffers();
-    }
-
-    for (std::size_t i = hi; i < drawableEntries_.size(); ++i) {
-        drawableEntries_[i]->releaseOffscreenBuffers();
-    }
 }
 
 void ThumbBrowserBase::scroll (int direction, double deltaX, double deltaY)
@@ -1432,6 +1401,11 @@ void ThumbBrowserBase::on_style_updated ()
 ThumbBrowserBase::Internal::Internal () : ofsX(0), ofsY(0), parent(nullptr), dirty(true)
 {
     set_name("FileCatalog");
+    // GTK can discard damage while the grid is hidden or reparented.
+    signal_map().connect([this]() {
+        setDirty();
+        queue_draw();
+    });
 }
 
 void ThumbBrowserBase::Internal::setParent (ThumbBrowserBase* p)
@@ -1681,7 +1655,9 @@ bool ThumbBrowserBase::Internal::on_draw(const ::Cairo::RefPtr< Cairo::Context> 
             parent->entriesToDraw_.push_back(entry);
         }
 
-        parent->maybeEvictOffscreenBuffers_(first, lastVisibleIndex);
+        if (!dirty && !parent->visibleEntries_.empty()) {
+            steep::browser::evictSlice(parent->drawableEntries_, parent->evictCursor_, first, lastVisibleIndex);
+        }
 
         for (auto* entry : parent->previousVisibleEntries_) {
             if (entry->visibleGeneration != visibleGeneration && entry->updatepriority) {
@@ -1699,11 +1675,19 @@ bool ThumbBrowserBase::Internal::on_draw(const ::Cairo::RefPtr< Cairo::Context> 
         entry->appendQuickThumbnailJob(parent->visibleThumbnailRequests_);
     }
 
+    // Keep priorities and quick requests current for the entire viewport,
+    // but skip expensive thumbnail compositing outside GTK's damage clip.
+    double left, top, right, bottom;
+    cr->get_clip_extents(left, top, right, bottom);
     for (auto* entry : parent->entriesToDraw_) {
         if (dirty) {
             break;
         }
-        entry->draw(cr);
+        const int x = entry->getX(), y = entry->getY();
+        if (x + entry->getEffectiveWidth() + 2 >= left && x - 2 < right
+                && y + entry->getEffectiveHeight() + 2 >= top && y - 2 < bottom) {
+            entry->draw(cr);
+        }
     }
 
     parent->drawFolderHeadings_(cr, logical.width, logical.height);
@@ -2226,11 +2210,10 @@ void ThumbBrowserBase::refreshThumbImages ()
 void ThumbBrowserBase::refreshQuickThumbImages ()
 {
     std::vector<ThumbBrowserEntryBase*> entries;
-    std::vector<ThumbBrowserEntryBase*> fallbackEntries;
     std::vector<ThumbImageUpdater::Request> requests;
 
     {
-        MYWRITERLOCK(l, entryRW);
+        MYREADERLOCK(l, entryRW);
 
         const int viewportWidth = internal.get_width();
         const int viewportHeight = internal.get_height();
@@ -2262,27 +2245,14 @@ void ThumbBrowserBase::refreshQuickThumbImages ()
             }
         }
 
-        const std::size_t fallbackCount = std::min<std::size_t>(drawableEntries_.size(), 64);
-        fallbackEntries.reserve(fallbackCount);
-
-        for (size_t i = 0; i < fallbackCount; ++i) {
-            auto* entry = drawableEntries_[i];
-            if (entry->filtered) {
-                continue;
-            }
-            fallbackEntries.push_back(entry);
-        }
+        // An already loaded viewport needs no jobs. Only fall back to the
+        // first tiles when layout has not given us a viewport yet.
+        steep::browser::useInitialTilesIfEmpty(entries, drawableEntries_);
     }
 
-    requests.reserve(std::max(entries.size(), fallbackEntries.size()));
+    requests.reserve(entries.size());
     for (auto* entry : entries) {
         entry->appendQuickThumbnailJob(requests);
-    }
-
-    if (requests.empty()) {
-        for (auto* entry : fallbackEntries) {
-            entry->appendQuickThumbnailJob(requests);
-        }
     }
 
     if (!requests.empty()) {
@@ -2626,13 +2596,14 @@ int ThumbBrowserBase::getEffectiveHeight()
 void ThumbBrowserBase::redrawNeeded (ThumbBrowserEntryBase* entry)
 {
 
-    // HOMBRE:DELETE ME?
-    GThreadLock tLock; // Acquire the GUI
-
-    // Unconditional: the viewport + dirty-coalescing guards could strand a
-    // finished thumbnail (dirty set while its queue_draw was swallowed, e.g.
-    // unmapped browser) with no repaint until the user clicked. GTK
-    // coalesces queue_draw calls per frame, so this is cheap.
+    GThreadLock tLock;
+    // GTK merges these rectangles per frame. Keep dirty for full redraws
+    // only, or a scroll following local damage could miss its repaint.
+    if (entry && internal.get_mapped() && !internal.isDirty()
+            && entry->getEffectiveWidth() > 0 && entry->getEffectiveHeight() > 0) {
+        damageEntry_(entry);
+        return;
+    }
     internal.setDirty ();
     internal.queue_draw ();
 }

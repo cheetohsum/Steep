@@ -20,6 +20,8 @@
 #include "array2D.h"
 #include "boxblur.h"
 #include "filmhalation.h"
+#include "filmremap.h"
+#include "memguard.h"
 #include "filmlaboptics.h"
 #include "filmspectrum.h"
 #include "filmlikeclip.h"
@@ -33,6 +35,7 @@
 #include "iccstore.h"
 #include "imagefloat.h"
 #include "improcfun.h"
+#include "edittrace.h"
 #include "labimage.h"
 #include "procparams.h"
 #include "rt_math.h"
@@ -2279,7 +2282,7 @@ inline void applyV3OutputMatrix(const FilmLabV3Output& output, float& r, float& 
     b = bb;
 }
 
-inline float sampleV3Plane(array2D<float>& plane, int width, int height, float x, float y)
+inline float sampleV3Plane(const array2D<float>& plane, int width, int height, float x, float y)
 {
     x = LIM(x, 0.f, static_cast<float>(width - 1));
     y = LIM(y, 0.f, static_cast<float>(height - 1));
@@ -2434,7 +2437,7 @@ struct HaloCacheEntry {
 };
 
 std::mutex haloCacheMutex;
-std::deque<std::shared_ptr<HaloCacheEntry>> haloCache;
+std::deque<std::shared_ptr<const HaloCacheEntry>> haloCache;
 
 std::uint64_t hashPlane(std::uint64_t h, const array2D<float>& plane, int width, int height)
 {
@@ -2447,14 +2450,6 @@ std::uint64_t hashPlane(std::uint64_t h, const array2D<float>& plane, int width,
         }
     }
     return h;
-}
-
-void copyPlane(const array2D<float>& from, array2D<float>& to, int width, int height)
-{
-    to(width, height);
-    for (int y = 0; y < height; ++y) {
-        std::copy(from[y], from[y] + width, to[y]);
-    }
 }
 
 void filmPresetsV3(
@@ -2599,9 +2594,7 @@ void filmPresetsV3(
     array2D<float> halationSource;
     array2D<float> halationInner;
     array2D<float> halationOuter;
-    array2D<float> materialHalo[3];
-    float haloUniform[3][3] = {}; // the halo's uniform-field share, taken off per pixel at full resolution
-    array2D<float> materialBloom[3];
+    std::shared_ptr<const HaloCacheEntry> optics;
     int halationReduction = 1;
     int halationWidth = 0;
     int halationHeight = 0;
@@ -2779,8 +2772,6 @@ void filmPresetsV3(
         array2D<float> source[3];
         for (int c = 0; c < 3; ++c) {
             source[c](halationWidth, halationHeight);
-            materialHalo[c](halationWidth, halationHeight, ARRAY2D_CLEAR_DATA);
-            materialBloom[c](halationWidth, halationHeight);
         }
         // V6 light recovery. A lamp that clips the sensor reaches this stage
         // at the clip level, though it was tens to thousands of times
@@ -2868,189 +2859,234 @@ void filmPresetsV3(
             }
         }
 
+        if (context.superseded && context.superseded()) {
+            return;
+        }
+        // Only downstream print controls can be removed from the optics
+        // key. Changes to light recovery, source exposure and size still miss.
+        auto opticalKey = fp;
+        opticalKey.printExposure = opticalKey.saturation = opticalKey.outputSoftness = 0;
+        const bool cacheable = !context.oneShot && !std::getenv("STEEP_FILMLAB_NO_HALO_CACHE")
+            && !std::getenv("STEEP_FILMLAB_LIGHTS_STOPS");
+        const auto startHash = edittrace::enabled() ? edittrace::nowUs() : 0;
         // Everything below reads only these planes and the settings.
         std::uint64_t sourceHash = 1469598103934665603ULL;
-        for (int c = 0; c < 3; ++c) {
-            sourceHash = hashPlane(sourceHash, source[c], halationWidth, halationHeight);
-        }
-        if (recoverLights) {
-            for (int c = 0; c < 3; ++c) {
-                sourceHash = hashPlane(sourceHash, clipped[c], halationWidth, halationHeight);
+        if (cacheable) {
+            // Independent hashes let the larger settled planes run in
+            // parallel. Fold them in a fixed order for all thread counts.
+            std::uint64_t hashes[8] = {};
+            const int count = recoverLights ? 8 : 3;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if (multiThread && size_t(halationWidth)*halationHeight > 420000)
+#endif
+            for (int c = 0; c < count; ++c) {
+                const auto& plane = c < 3 ? source[c] : c < 6 ? clipped[c-3] : c == 6 ? clipMask : clipSurround;
+                hashes[c] = hashPlane(1469598103934665603ULL, plane, halationWidth, halationHeight);
             }
-            sourceHash = hashPlane(sourceHash, clipMask, halationWidth, halationHeight);
-            sourceHash = hashPlane(sourceHash, clipSurround, halationWidth, halationHeight);
+            for (int c = 0; c < count; ++c) sourceHash = (sourceHash ^ hashes[c]) * 0x100000001b3ULL;
         }
+        const auto hashDone = edittrace::enabled() ? edittrace::nowUs() : 0;
         const auto matches = [&](const HaloCacheEntry& e) {
             return e.sourceHash == sourceHash && e.width == halationWidth && e.height == halationHeight
                 && e.reduction == halationReduction && e.originX == context.originX && e.originY == context.originY
                 && e.fullWidth == fullWidth && e.fullHeight == fullHeight && e.opticalScale == opticalScale
                 && e.clipLuminance == context.clipLuminance && e.tapWhite == filmTapWhite
-                && !std::getenv("STEEP_FILMLAB_LIGHTS_STOPS") && e.fp == fp;
+                && e.fp == opticalKey;
         };
-        std::shared_ptr<HaloCacheEntry> haloHit;
-        {
+        if (cacheable) {
             std::lock_guard<std::mutex> lock(haloCacheMutex);
             for (const auto& entry : haloCache) {
                 if (matches(*entry)) {
-                    haloHit = entry;
+                    optics = entry;
                     break;
                 }
             }
         }
-        if (haloHit) {
+        const bool hit = bool(optics);
+        if (!hit) {
+            auto entry = std::make_shared<HaloCacheEntry>();
+            auto& materialHalo = entry->halo;
+            auto& materialBloom = entry->bloom;
+            auto& haloUniform = entry->haloUniform;
             for (int c = 0; c < 3; ++c) {
-                copyPlane(haloHit->halo[c], materialHalo[c], halationWidth, halationHeight);
-                copyPlane(haloHit->bloom[c], materialBloom[c], halationWidth, halationHeight);
+                materialHalo[c](halationWidth, halationHeight, ARRAY2D_CLEAR_DATA);
+                materialBloom[c](halationWidth, halationHeight);
             }
-            std::memcpy(haloUniform, haloHit->haloUniform, sizeof(haloUniform));
-        } else {
-        const float frameMM = fp.format == "120" ? 56.f : fp.format == "large" ? 95.f : 24.f;
-        const float pixelsPerMM = fullShort / frameMM / (opticalScale * halationReduction);
-        const float bloomSigma = 0.38f * pixelsPerMM * halationSize;
-        // Small thumbnail planes cannot support the recursive filter's
-        // boundary stencil. Below that size the spatial effect is unresolved.
-        const bool tiny = halationWidth < 8 || halationHeight < 8;
-        for (int c = 0; c < 3; ++c) {
-#ifdef _OPENMP
-            #pragma omp parallel if (multiThread)
-#endif
-            gaussianBlur(source[c], materialBloom[c], halationWidth, halationHeight, tiny ? 0.0 : bloomSigma);
-        }
+            const float frameMM = fp.format == "120" ? 56.f : fp.format == "large" ? 95.f : 24.f;
+            const float pixelsPerMM = fullShort / frameMM / (opticalScale * halationReduction);
+            const float bloomSigma = 0.38f * pixelsPerMM * halationSize;
+            // Small thumbnail planes cannot support the recursive filter's
+            // boundary stencil. Below that size the spatial effect is unresolved.
+            const bool tiny = halationWidth < 8 || halationHeight < 8;
+            for (int c = 0; c < 3; ++c) {
+    #ifdef _OPENMP
+                #pragma omp parallel if (multiThread)
+    #endif
+                gaussianBlur(source[c], materialBloom[c], halationWidth, halationHeight, tiny ? 0.0 : bloomSigma);
+            }
 
-        // The recovered light goes to halation only, which is why it comes
-        // after the bloom above: the wide soft glow of a lamp is the lens's
-        // doing and is already in the photograph at its true strength.
-        if (recoverLights) {
-            // What surrounds each clipped area, over 4% of the frame's short
-            // side: the mean of the unclipped light there. Deep inside a
-            // clipped area wider than that nothing unclipped is in reach, the
-            // evidence runs out and the light stays as recorded, which also
-            // keeps a large burnt-out area from flooding the frame.
-            const double surroundSigma = 0.04 * fullShort / (opticalScale * halationReduction);
-            array2D<float> maskBlur(halationWidth, halationHeight);
-            array2D<float> surroundBlur(halationWidth, halationHeight);
-#ifdef _OPENMP
-            #pragma omp parallel if (multiThread)
-#endif
-            {
-                gaussianBlur(clipMask, maskBlur, halationWidth, halationHeight, surroundSigma);
-                gaussianBlur(clipSurround, surroundBlur, halationWidth, halationHeight, surroundSigma);
+            if (context.superseded && context.superseded()) {
+                return;
             }
-            double raisedPixels = 0.0;
-            double addedLight = 0.0;
-            double recordedLight = 0.0;
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(static) reduction(+:raisedPixels, addedLight, recordedLight) if (multiThread)
-#endif
-            for (int y = 0; y < halationHeight; ++y) {
-                for (int x = 0; x < halationWidth; ++x) {
-                    recordedLight += source[1][y][x];
-                    if (clipMask[y][x] <= 0.f) {
-                        continue;
+            // The recovered light goes to halation only, which is why it comes
+            // after the bloom above: the wide soft glow of a lamp is the lens's
+            // doing and is already in the photograph at its true strength.
+            if (recoverLights) {
+                // What surrounds each clipped area, over 4% of the frame's short
+                // side: the mean of the unclipped light there. Deep inside a
+                // clipped area wider than that nothing unclipped is in reach, the
+                // evidence runs out and the light stays as recorded, which also
+                // keeps a large burnt-out area from flooding the frame.
+                const double surroundSigma = 0.04 * fullShort / (opticalScale * halationReduction);
+                array2D<float> maskBlur(halationWidth, halationHeight);
+                array2D<float> surroundBlur(halationWidth, halationHeight);
+    #ifdef _OPENMP
+                #pragma omp parallel if (multiThread)
+    #endif
+                {
+                    gaussianBlur(clipMask, maskBlur, halationWidth, halationHeight, surroundSigma);
+                    gaussianBlur(clipSurround, surroundBlur, halationWidth, halationHeight, surroundSigma);
+                }
+                double raisedPixels = 0.0;
+                double addedLight = 0.0;
+                double recordedLight = 0.0;
+    #ifdef _OPENMP
+                #pragma omp parallel for schedule(static) reduction(+:raisedPixels, addedLight, recordedLight) if (multiThread)
+    #endif
+                for (int y = 0; y < halationHeight; ++y) {
+                    for (int x = 0; x < halationWidth; ++x) {
+                        recordedLight += source[1][y][x];
+                        if (clipMask[y][x] <= 0.f) {
+                            continue;
+                        }
+                        const float open = 1.f - maskBlur[y][x];
+                        const float surround = surroundBlur[y][x] / std::max(open, 1e-3f) / clipLevel;
+                        const float confidence = filmoptics::emitterConfidence(surround) * smoothStep(0.02f, 0.15f, open);
+                        const float size = fixedStops ? 1.f : filmoptics::emitterSizeFactor(maskBlur[y][x]);
+                        const float extra = std::exp2(lightStops * confidence * size) - 1.f;
+                        for (int c = 0; c < 3; ++c) {
+                            source[c][y][x] += extra * clipped[c][y][x];
+                        }
+                        raisedPixels += clipMask[y][x] * confidence;
+                        addedLight += extra * clipped[1][y][x];
                     }
-                    const float open = 1.f - maskBlur[y][x];
-                    const float surround = surroundBlur[y][x] / std::max(open, 1e-3f) / clipLevel;
-                    const float confidence = filmoptics::emitterConfidence(surround) * smoothStep(0.02f, 0.15f, open);
-                    const float size = fixedStops ? 1.f : filmoptics::emitterSizeFactor(maskBlur[y][x]);
-                    const float extra = std::exp2(lightStops * confidence * size) - 1.f;
-                    for (int c = 0; c < 3; ++c) {
-                        source[c][y][x] += extra * clipped[c][y][x];
-                    }
-                    raisedPixels += clipMask[y][x] * confidence;
-                    addedLight += extra * clipped[1][y][x];
+                }
+                if (std::getenv("STEEP_FILMLAB_LIGHTS_TRACE")) {
+                    std::fprintf(stderr, "[filmlab-lights] %dx%d plane: clip %.3f, clip luminance %.1f cd/m2, lights +%.2f stops; "
+                                 "%.4f%% of the frame raised, source light x%.3f, brightest pixel %.3f\n",
+                                 halationWidth, halationHeight, clipLevel, context.clipLuminance, lightStops,
+                                 100.0 * raisedPixels / (double(halationWidth) * halationHeight),
+                                 recordedLight > 0.0 ? 1.0 + addedLight / recordedLight : 1.0, tapPeakMax);
                 }
             }
-            if (std::getenv("STEEP_FILMLAB_LIGHTS_TRACE")) {
-                std::fprintf(stderr, "[filmlab-lights] %dx%d plane: clip %.3f, clip luminance %.1f cd/m2, lights +%.2f stops; "
-                             "%.4f%% of the frame raised, source light x%.3f, brightest pixel %.3f\n",
-                             halationWidth, halationHeight, clipLevel, context.clipLuminance, lightStops,
-                             100.0 * raisedPixels / (double(halationWidth) * halationHeight),
-                             recordedLight > 0.0 ? 1.0 + addedLight / recordedLight : 1.0, tapPeakMax);
-            }
-        }
-        // Halation: the kernel traced through this film's own layers
-        // (tools/halation_tracer.cc) -- a ring that starts where the base
-        // reflects totally, with the colour split the layer stack produces,
-        // and without the uniform-field share the stock curve already holds,
-        // so flat areas are untouched and only edges and lights halate.
-        // Strength keeps the budget the Gaussian model had: white light puts
-        // halation * 0.12 into the red layer (x warmth, blue / warmth).
-        if (halation > 0.001f && !tiny) {
-            const filmhalation::Construction construction = materialHaloConstruction(stockRecord, fp);
-            const filmhalation::HaloTable& haloTable = filmhalation::table(construction);
-            const float whiteToRed = haloTable.total[0][0] + haloTable.total[1][0] + haloTable.total[2][0];
-            // V5 kept the Gaussian model's budget (white light puts
-            // halation * 0.12 into the red layer, whatever the stack); V6
-            // takes the traced kernels at their own energy.
-            // The tracer treats the emulsion as a fully diffusing layer, which
-            // sends far more light past the base's critical angle than a real
-            // coating does; that barely matters behind an anti-halation layer,
-            // but without one (backing removed, and the monochrome stack) the
-            // traced return was several times what such films show. Those two
-            // are scaled to about a third.
-            // (Told apart by the return itself: over 3% of white light into the red layer.)
-            const bool unprotected = whiteToRed > 0.03f;
-            const float traced = unprotected ? 0.35f : 1.f;
-            const float scale = tracedEnergy ? halation * traced : halation * 0.12f / std::max(whiteToRed, 1e-9f);
-            const float layerWarmth[3] = {halationWarmth, 1.f, 1.f / halationWarmth};
-            float gain[3][3];
-            for (int b = 0; b < 3; ++b) {
-                for (int k = 0; k < 3; ++k) {
-                    gain[b][k] = scale * layerWarmth[k];
-                    haloUniform[b][k] = gain[b][k] * haloTable.total[b][k];
+            // Halation: the kernel traced through this film's own layers
+            // (tools/halation_tracer.cc) -- a ring that starts where the base
+            // reflects totally, with the colour split the layer stack produces,
+            // and without the uniform-field share the stock curve already holds,
+            // so flat areas are untouched and only edges and lights halate.
+            // Strength keeps the budget the Gaussian model had: white light puts
+            // halation * 0.12 into the red layer (x warmth, blue / warmth).
+            if (halation > 0.001f && !tiny) {
+                const filmhalation::Construction construction = materialHaloConstruction(stockRecord, fp);
+                const filmhalation::HaloTable& haloTable = filmhalation::table(construction);
+                const float whiteToRed = haloTable.total[0][0] + haloTable.total[1][0] + haloTable.total[2][0];
+                // V5 kept the Gaussian model's budget (white light puts
+                // halation * 0.12 into the red layer, whatever the stack); V6
+                // takes the traced kernels at their own energy.
+                // The tracer treats the emulsion as a fully diffusing layer, which
+                // sends far more light past the base's critical angle than a real
+                // coating does; that barely matters behind an anti-halation layer,
+                // but without one (backing removed, and the monochrome stack) the
+                // traced return was several times what such films show. Those two
+                // are scaled to about a third.
+                // (Told apart by the return itself: over 3% of white light into the red layer.)
+                const bool unprotected = whiteToRed > 0.03f;
+                const float traced = unprotected ? 0.35f : 1.f;
+                const float scale = tracedEnergy ? halation * traced : halation * 0.12f / std::max(whiteToRed, 1e-9f);
+                const float layerWarmth[3] = {halationWarmth, 1.f, 1.f / halationWarmth};
+                float gain[3][3];
+                for (int b = 0; b < 3; ++b) {
+                    for (int k = 0; k < 3; ++k) {
+                        gain[b][k] = scale * layerWarmth[k];
+                        haloUniform[b][k] = gain[b][k] * haloTable.total[b][k];
+                    }
+                }
+                float** const sourceRows[3] = {source[0], source[1], source[2]};
+                float** const haloRows[3] = {materialHalo[0], materialHalo[1], materialHalo[2]};
+                // Off the optical axis light meets the film at an angle and the
+                // halo leans outwards (tools/halation_tracer.cc --oblique). The
+                // tilt at each point follows from its distance to the frame's
+                // centre and a typical exit pupil distance for the format.
+                filmhalation::Obliquity obliquity;
+                obliquity.centreX = ((fullWidth * 0.5f - context.originX) / opticalScale + 0.5f) / halationReduction - 0.5f;
+                obliquity.centreY = ((fullHeight * 0.5f - context.originY) / opticalScale + 0.5f) / halationReduction - 0.5f;
+                // SLR (retrofocus) lenses put their exit pupil well in front of
+                // the film, wide rangefinder lenses close to it, telecentric
+                // designs at infinity: no lean at all.
+                const bool rangefinder = fp.lensDesign == "rangefinder";
+                obliquity.exitPupilMM = fp.format == "120" ? (rangefinder ? 45.f : 90.f)
+                    : fp.format == "large" ? (rangefinder ? 100.f : 200.f)
+                    : (rangefinder ? 25.f : 60.f);
+                // Convolve on the reduced plane, but take the uniform share off in
+                // the per-pixel loop below, where a small light's own exposure is
+                // known exactly instead of smeared over a reduced pixel.
+                if (!filmhalation::convolve(construction, sourceRows, haloRows, halationWidth, halationHeight,
+                                             pixelsPerMM, halationSize, gain, multiThread, false,
+                                             fp.lensDesign == "telecentric" ? nullptr : &obliquity,
+                                             !context.oneShot && context.scale > 1, context.superseded,
+                                             !context.oneShot && context.scale > 1
+                                                 && !std::getenv("STEEP_NO_SETTLED_SPECTRUM")
+                                                 && MemGuard::commitHeadroomBytes() >= (6ULL << 30)
+                                                 && MemGuard::physicalMemoryBytes() >= (16ULL << 30))) {
+                    return;
                 }
             }
-            float** const sourceRows[3] = {source[0], source[1], source[2]};
-            float** const haloRows[3] = {materialHalo[0], materialHalo[1], materialHalo[2]};
-            // Off the optical axis light meets the film at an angle and the
-            // halo leans outwards (tools/halation_tracer.cc --oblique). The
-            // tilt at each point follows from its distance to the frame's
-            // centre and a typical exit pupil distance for the format.
-            filmhalation::Obliquity obliquity;
-            obliquity.centreX = ((fullWidth * 0.5f - context.originX) / opticalScale + 0.5f) / halationReduction - 0.5f;
-            obliquity.centreY = ((fullHeight * 0.5f - context.originY) / opticalScale + 0.5f) / halationReduction - 0.5f;
-            // SLR (retrofocus) lenses put their exit pupil well in front of
-            // the film, wide rangefinder lenses close to it, telecentric
-            // designs at infinity: no lean at all.
-            const bool rangefinder = fp.lensDesign == "rangefinder";
-            obliquity.exitPupilMM = fp.format == "120" ? (rangefinder ? 45.f : 90.f)
-                : fp.format == "large" ? (rangefinder ? 100.f : 200.f)
-                : (rangefinder ? 25.f : 60.f);
-            // Convolve on the reduced plane, but take the uniform share off in
-            // the per-pixel loop below, where a small light's own exposure is
-            // known exactly instead of smeared over a reduced pixel.
-            filmhalation::convolve(construction, sourceRows, haloRows, halationWidth, halationHeight, pixelsPerMM, halationSize, gain,
-                                   multiThread, false, fp.lensDesign == "telecentric" ? nullptr : &obliquity);
-        }
 
-        // An export's planes are full size and never asked for again: kept,
-        // they held up to three of them (hundreds of MB) after the export.
-        if (!context.oneShot) {
-        auto entry = std::make_shared<HaloCacheEntry>();
-        entry->sourceHash = sourceHash;
-        entry->width = halationWidth;
-        entry->height = halationHeight;
-        entry->reduction = halationReduction;
-        entry->originX = context.originX;
-        entry->originY = context.originY;
-        entry->fullWidth = fullWidth;
-        entry->fullHeight = fullHeight;
-        entry->opticalScale = opticalScale;
-        entry->clipLuminance = context.clipLuminance;
-        entry->tapWhite = filmTapWhite;
-        entry->fp = fp;
-        std::memcpy(entry->haloUniform, haloUniform, sizeof(haloUniform));
-        for (int c = 0; c < 3; ++c) {
-            copyPlane(materialHalo[c], entry->halo[c], halationWidth, halationHeight);
-            copyPlane(materialBloom[c], entry->bloom[c], halationWidth, halationHeight);
+            if (context.superseded && context.superseded()) {
+                return;
+            }
+            // An export's planes are full size and never asked for again: kept,
+            // they held up to three of them (hundreds of MB) after the export.
+            optics = entry;
+            if (cacheable) {
+                entry->sourceHash = sourceHash;
+                entry->width = halationWidth;
+                entry->height = halationHeight;
+                entry->reduction = halationReduction;
+                entry->originX = context.originX;
+                entry->originY = context.originY;
+                entry->fullWidth = fullWidth;
+                entry->fullHeight = fullHeight;
+                entry->opticalScale = opticalScale;
+                entry->clipLuminance = context.clipLuminance;
+                entry->tapWhite = filmTapWhite;
+                entry->fp = opticalKey;
+                std::lock_guard<std::mutex> lock(haloCacheMutex);
+                constexpr size_t limit = 128 * 1024 * 1024;
+                const auto bytes = [](const HaloCacheEntry& e) { return size_t(e.width) * e.height * 6 * sizeof(float); };
+                size_t retained = bytes(*entry);
+                if (retained <= limit) {
+                    for (const auto& old : haloCache) {
+                        retained += bytes(*old);
+                    }
+                    haloCache.push_front(std::move(entry));
+                    while (haloCache.size() > 3 || retained > limit) {
+                        retained -= bytes(*haloCache.back());
+                        haloCache.pop_back();
+                    }
+                }
+            } // cacheable
+        } // miss
+        if (edittrace::enabled()) {
+            const auto hashed = cacheable ? size_t(halationWidth) * halationHeight * (recoverLights ? 8 : 3) * sizeof(float) : 0;
+            edittrace::logf("film-halo hit=%d hashBytes=%llu copies=0 hashMs=%.2f opticsMs=%.2f",
+                            int(hit), static_cast<unsigned long long>(hashed), (hashDone - startHash) / 1000.,
+                            (edittrace::nowUs() - hashDone) / 1000.);
         }
-        std::lock_guard<std::mutex> lock(haloCacheMutex);
-        haloCache.push_front(std::move(entry));
-        while (haloCache.size() > 3) {   // preview, detail crop, and one spare
-            haloCache.pop_back();
-        }
-        } // !oneShot
-        } // !haloHit
+    }
+
+    if (context.superseded && context.superseded()) {
+        return;
     }
 
     // V6 emulsion sharpness: each layer records the image through the
@@ -3301,11 +3337,12 @@ void filmPresetsV3(
     const float printGain = std::exp2(LIM(static_cast<float>(fp.printExposure), -2.f, 2.f));
     const bool finalPrintShoulder = materialModel && stockRecord.stockClass != StockClass::Custom;
     const bool monochromeOutput = stockRecord.stockClass == StockClass::Monochrome || processName == "bw";
+    if (context.superseded && context.superseded()) {
+        return;
+    }
+
     const float couplerStrength = coupling * v4CouplerClassGain(stockRecord.stockClass);
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
-#endif
-    for (int row = 0; row < lab->H; ++row) {
+    const auto printRow = [&](int row) {
         for (int col = 0; col < lab->W; ++col) {
             float sourceR;
             float sourceG;
@@ -3335,7 +3372,10 @@ void filmPresetsV3(
                 adjacencySourceLuma = std::max(luminance(r, g, b) + softenedLuma(row, col), 0.f);
             }
 
-            if (materialHalo[0]) {
+            if (optics) {
+                const auto& materialHalo = optics->halo;
+                const auto& materialBloom = optics->bloom;
+                const auto& haloUniform = optics->haloUniform;
                 const float lowX = (col + 0.5f) / halationReduction - 0.5f;
                 const float lowY = (row + 0.5f) / halationReduction - 0.5f;
                 const float weight = sourceWeight(std::max(r, std::max(g, b)));
@@ -3511,6 +3551,22 @@ void filmPresetsV3(
             Color::rgbxyz(r, g, b, x, y, z, matrix);
             Color::XYZ2Lab(x, y, z, lab->L[row][col], lab->a[row][col], lab->b[row][col]);
         }
+    };
+
+    // Poll on the coordinator thread only. A partial print is discarded by
+    // the crop owner. Normal renders and exports use one parallel region.
+    const int rowsPerBand = context.superseded ? 192 : std::max(lab->H, 1);
+    for (int first = 0; first < lab->H; first += rowsPerBand) {
+        if (context.superseded && context.superseded()) {
+            return;
+        }
+        const int last = std::min(first + rowsPerBand, lab->H);
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
+#endif
+        for (int row = first; row < last; ++row) {
+            printRow(row);
+        }
     }
 
     halationSource.free();
@@ -3543,6 +3599,96 @@ void filmPresetsV3(
             }
         }
     }
+}
+
+// A drag at fit zoom can spend more time evaluating film density and print
+// response per pixel than in the optical convolution. Evaluate the change
+// on a smaller grid, then apply that change to the original detailed image.
+// The coordinator always owes a full pass after using this path.
+bool filmDragPreview(LabImage& lab, const procparams::FilmPresetsParams& fp,
+                     const FilmLabContext& context, bool multiThread,
+                     const float (*matrix)[3], bool clampOOG, float tapWhite)
+{
+    if (!context.interactive || context.oneShot || context.scale < 2 || fp.modelVersion < 5
+        || !matrix || !context.sceneTap || !context.rgbSnapshot || lab.W < 64 || lab.H < 64
+        || context.sceneTap->getWidth() != lab.W || context.sceneTap->getHeight() != lab.H
+        || context.rgbSnapshot->W != lab.W || context.rgbSnapshot->H != lab.H
+        || static_cast<size_t>(lab.W) * lab.H < 160000 || std::getenv("STEEP_FULL_FILM_DRAG")) {
+        return false;
+    }
+
+    // A chroma correction interpolated across a sharp colour edge would
+    // leak the source colours into a monochrome print.
+    if (fp.process == "bw" || findStock(fp.preset).stockClass == StockClass::Monochrome) {
+        return false;
+    }
+
+    // Keep the navigator and detail pass within one input interval where
+    // possible. Cap spatial reduction to retain small lights and texture.
+    const size_t pixels = static_cast<size_t>(lab.W) * lab.H;
+    const int step = pixels >= 2600000 ? 4 : pixels >= 1250000 ? 3 : 2;
+    const int w = (lab.W + step - 1) / step;
+    const int h = (lab.H + step - 1) / step;
+    LabImage base(w, h), snapshot(w, h);
+    Imagefloat tap(w, h);
+    const auto& scene = *context.sceneTap;
+    const auto& rgb = *context.rgbSnapshot;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (multiThread)
+#endif
+    for (int y = 0; y < h; ++y) {
+        const int endY = std::min(lab.H, (y + 1) * step);
+        for (int x = 0; x < w; ++x) {
+            const int endX = std::min(lab.W, (x + 1) * step);
+            // Average the *linear* source, never point-sample highlights.
+            // Partial cells at right and bottom get their actual area.
+            float l = 0, a = 0, b = 0, sl = 0, sa = 0, sb = 0, r = 0, g = 0, blue = 0;
+            for (int j = y * step; j < endY; ++j) {
+                for (int i = x * step; i < endX; ++i) {
+                    l += lab.L[j][i]; a += lab.a[j][i]; b += lab.b[j][i];
+                    sl += rgb.L[j][i]; sa += rgb.a[j][i]; sb += rgb.b[j][i];
+                    r += scene.r.ptrs[j][i]; g += scene.g.ptrs[j][i]; blue += scene.b.ptrs[j][i];
+                }
+            }
+            const float inv = 1.f / ((endY - y * step) * (endX - x * step));
+            base.L[y][x] = l * inv; base.a[y][x] = a * inv; base.b[y][x] = b * inv;
+            snapshot.L[y][x] = sl * inv; snapshot.a[y][x] = sa * inv; snapshot.b[y][x] = sb * inv;
+            tap.r.ptrs[y][x] = r * inv; tap.g.ptrs[y][x] = g * inv; tap.b.ptrs[y][x] = blue * inv;
+        }
+    }
+
+    LabImage graded(base, true);
+    auto reduced = context;
+    reduced.scale *= step;
+    reduced.samplingScale = (context.samplingScale > 0 ? context.samplingScale : context.scale) * step;
+    reduced.sceneTap = &tap;
+    reduced.rgbSnapshot = &snapshot;
+    reduced.interactive = false; // already reduced, do not halve the optical planes again
+    filmPresetsV3(&graded, fp, reduced, multiThread, matrix, clampOOG, tapWhite);
+    const auto remapStart = edittrace::enabled() ? edittrace::nowUs() : 0;
+    const bool vectorize = step == 4 && !std::getenv("STEEP_SCALAR_FILM_DRAG");
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (multiThread)
+#endif
+    for (int y = 0; y < h; ++y) {
+        // The same correction is used by every pixel touching this cell.
+        for (int x = 0; x < w; ++x) {
+            graded.L[y][x] -= base.L[y][x];
+            graded.a[y][x] -= base.a[y][x];
+            graded.b[y][x] -= base.b[y][x];
+        }
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (multiThread)
+#endif
+    for (int y = 0; y < lab.H; ++y) {
+        filmremap::applyRow(lab, base, graded, y, step, vectorize);
+    }
+    if (edittrace::enabled()) edittrace::logf("[filmDrag] step=%d remap=%.2fms",
+        step, (edittrace::nowUs() - remapStart) / 1000.);
+    context.reducedOptics = true;
+    return true;
 }
 
 } // namespace
@@ -3633,7 +3779,10 @@ void ImProcFunctions::filmPresets(
             haveTapMatrix = true;
         }
 
-        filmPresetsV3(lab, fp, context, multiThread, haveTapMatrix ? tapToCanonical : nullptr, params->toneCurve.clampOOG, filmTapWhite);
+        const auto matrix = haveTapMatrix ? tapToCanonical : nullptr;
+        if (!filmDragPreview(*lab, fp, context, multiThread, matrix, params->toneCurve.clampOOG, filmTapWhite)) {
+            filmPresetsV3(lab, fp, context, multiThread, matrix, params->toneCurve.clampOOG, filmTapWhite);
+        }
         return;
     }
 

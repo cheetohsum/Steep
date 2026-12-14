@@ -7,6 +7,7 @@
  *  (at your option) any later version.
  */
 #include "steepperflog.h"
+#include "../rtengine/opentrace.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -34,15 +35,10 @@ void fileBrowserPerfLog(const char* fmt, ...)
     }
 
     std::lock_guard<std::mutex> lock(fileBrowserPerfLogMutex);
-    // Same fallback chain as editorpanel.cc's editorOpenLog so both traces
-    // land in one file (MSYS2 login shells clear USERPROFILE but keep HOME).
-    const char* home = std::getenv("USERPROFILE");
-    if (!home) {
-        home = std::getenv("HOME");
+    static FILE* f = nullptr;
+    if (!f) {
+        f = rtengine::openSelectionTrace();
     }
-    const std::string path = home ? std::string(home) + "\\steep-fileSel.log" : "steep-fileSel.log";
-
-    FILE* const f = std::fopen(path.c_str(), "ab");
     if (!f) {
         return;
     }
@@ -51,5 +47,5 @@ void fileBrowserPerfLog(const char* fmt, ...)
     va_start(args, fmt);
     std::vfprintf(f, fmt, args);
     va_end(args);
-    std::fclose(f);
+    std::fflush(f);
 }

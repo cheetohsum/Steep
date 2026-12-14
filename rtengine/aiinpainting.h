@@ -98,6 +98,7 @@ public:
 
     /// Finish the deferred model load (starting it if needed). tileSize()
     /// is only meaningful afterwards. False when no model could be loaded.
+    void prepareIfIdle();
     bool ensureLoaded(const SmartRepairJob& job = {});
 
     /// Longest side the model is run at for this repair version: 512 for a

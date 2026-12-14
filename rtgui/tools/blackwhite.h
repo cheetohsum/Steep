@@ -72,8 +72,6 @@ public:
     void curveChanged        (CurveEditor* ce) override;
     void curveMode1Changed   ();
     bool curveMode1Changed_  ();
-    void curveMode1Changed2  ();
-    bool curveMode1Changed2_ ();
     void algoChanged         ();
 
     Glib::ustring getSettingString ();
@@ -109,7 +107,6 @@ private:
     MyComboBoxText*      beforeCurveMode;
     CurveEditorGroup*    afterCurveCEG;
     DiagonalCurveEditor* afterCurve;
-    MyComboBoxText*      afterCurveMode;
     Gtk::ToggleButton*   autoch;
     Gtk::Box*            autoHBox;
     Gtk::Button*         neutral;
@@ -152,7 +149,7 @@ private:
     Gtk::Separator* enabledccSep;
     Gtk::CheckButton* enabledcc;
     bool lastEnabledcc, lastAuto;
-    sigc::connection enaccconn, tcmodeconn, tcmodeconn2, autoconn, neutralconn;
+    sigc::connection enaccconn, tcmodeconn, autoconn, neutralconn;
 
     double nextredbw;
     double nextgreenbw;

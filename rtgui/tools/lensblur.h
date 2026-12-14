@@ -60,6 +60,8 @@ private:
     sigc::connection pickConn;
     double focusX;
     double focusY;
+    bool rotatingPlane = false;
+    double startPlaneAngle = 0.;
     // 1 for a photo saved with the original look; anything changed here
     // that only the depth model has moves it to 2.
     int model;

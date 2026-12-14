@@ -62,7 +62,12 @@
 #ifdef _WIN32
 #include "rtengine/leanwindows.h"
 #include <shellapi.h>
-#endif // _WIN32
+#elif defined(__APPLE__)
+#include <glibmm/spawn.h>
+#else
+#include <giomm/appinfo.h>
+#include <giomm/file.h>
+#endif
 
 namespace {
 
@@ -906,7 +911,20 @@ const ProcParams& Thumbnail::getProcParamsU ()
  */
 rtengine::procparams::ProcParams* Thumbnail::createProcParamsForUpdate(bool returnParams, bool force, bool flaggingMode, bool persist, bool* ranProfileBuilder)
 {
-    // try to load the last saved parameters from the cache or from the paramfile file
+    // Already loaded, including pending in-memory edits. Avoid resolving
+    // the default profile on disk and constructing a second default profile
+    // just to overwrite it with a copy of this one.
+    if (!force && hasProcParams()) {
+        if (ranProfileBuilder) {
+            *ranProfileBuilder = false;
+        }
+        if (!returnParams) {
+            return nullptr;
+        }
+        MyMutex::MyLock lock(mutex);
+        return new ProcParams(getProcParamsU());
+    }
+
     ProcParams* ldprof = nullptr;
 
     const auto& options = App::get().options();
@@ -1218,20 +1236,56 @@ Glib::RefPtr<Gdk::Pixbuf> Thumbnail::loadPersistedRenderPixbufLocked (const Proc
     return render;
 }
 
-Glib::RefPtr<Gdk::Pixbuf> Thumbnail::loadPersistedRenderPixbuf (double& scale)
+double Thumbnail::editorScaleLocked(const Glib::RefPtr<Gdk::Pixbuf>& pixbuf, double fallback) const
 {
-    MyMutex::MyLock lock(mutex);
+    if (!pixbuf || pixbuf->get_width() <= 0 || pixbuf->get_height() <= 0 || cfs.width <= 0 || cfs.height <= 0) {
+        return fallback > 0.0 ? fallback : 1.0;
+    }
+
+    // Use the orientation already associated with the rendered thumbnail.
+    // Materializing default settings here can trigger a white-balance lookup.
+    const bool swap = pparams->coarse.rotate == 90 || pparams->coarse.rotate == 270;
+    return std::max(static_cast<double>(swap ? cfs.height : cfs.width) / pixbuf->get_width(),
+                    static_cast<double>(swap ? cfs.width : cfs.height) / pixbuf->get_height());
+}
+
+double Thumbnail::tryEditorScale(const Glib::RefPtr<Gdk::Pixbuf>& pixbuf, double fallback)
+{
+    if (!mutex.trylock()) {
+        return fallback > 0.0 ? fallback : 1.0;
+    }
+    std::lock_guard<MyMutex> lock(mutex, std::adopt_lock);
+    return editorScaleLocked(pixbuf, fallback);
+}
+
+Glib::RefPtr<Gdk::Pixbuf> Thumbnail::loadEditorPreview(
+    double& scale, int fallbackHeight, const std::function<bool()>& stillWanted)
+{
+    // A single worker services the latest selection. Don't let an obsolete
+    // request wait behind a slow RAW thumbnail and hold up its successor.
+    while (!mutex.trylock()) {
+        if (!stillWanted()) return {};
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::lock_guard<MyMutex> lock(mutex, std::adopt_lock);
+    if (!stillWanted()) return {};
+
     scale = 1.0;
     int fullW = 0;
     int fullH = 0;
     const auto render = loadPersistedRenderPixbufLocked(*pparams, fullW, fullH);
-
     if (render) {
         scale = std::max(static_cast<double>(fullW) / render->get_width(),
                          static_cast<double>(fullH) / render->get_height());
+        return render;
     }
+    if (fallbackHeight <= 0 || !stillWanted()) return {};
 
-    return render;
+    // The render key and JPEG were already checked above. Only try the
+    // browser cache/base now. Never put a large editor image in a tile slot.
+    auto tile = loadCachedPreviewLocked(fallbackHeight, scale, false);
+    scale = editorScaleLocked(tile, scale);
+    return tile;
 }
 
 rtengine::IImage8* Thumbnail::loadPersistedRenderLocked (const ProcParams& pp, int h, double& scale)
@@ -1393,6 +1447,7 @@ void Thumbnail::clearProcParams (int whoClearedIt)
         if (pparamsValid) {
             updateCache();
         } else {
+            profileErrors_ = 0;
             // Nothing valid remains to persist.
             pendingParamsFlush_ = false;
 
@@ -1487,6 +1542,7 @@ void Thumbnail::setProcParams (const ProcParams& pp, ParamsEdited* pe, int whoCh
         // do not update rank, colorlabel and inTrash
         updateProcParamsProperties(true);
 
+        ++paramsRevision_;
         if (updateCacheNow) {
             updateCache();
         } else {
@@ -1744,12 +1800,17 @@ Glib::RefPtr<Gdk::Pixbuf> Thumbnail::tryLoadCachedPreviewPixbuf(int h, double& s
 {
     MyMutex::MyLock lock(mutex);
 
+    return loadCachedPreviewLocked(h, scale, true);
+}
+
+Glib::RefPtr<Gdk::Pixbuf> Thumbnail::loadCachedPreviewLocked(int h, double& scale, bool usePersisted)
+{
     if (cachedPixbuf_) {
         scale = cachedPixbufScale_;
         return cachedPixbuf_;
     }
 
-    if (cfs.thumbImgType != CacheImageData::QUICK_THUMBNAIL) {
+    if (usePersisted && cfs.thumbImgType != CacheImageData::QUICK_THUMBNAIL) {
         double renderScale = 1.0;
         std::unique_ptr<rtengine::IImage8> persisted(loadPersistedRenderLocked(getProcParamsU(), h, renderScale));
 
@@ -1853,6 +1914,12 @@ std::vector<rtengine::IImage8*> Thumbnail::processFullThumbBatch(
     CacheImageData data;
     {
         MyMutex::MyLock lock(mutex);
+
+        // The strip may have changed while we waited for a thumbnail job.
+        // Check before loading a base or developing an embedded RAW.
+        if (cancelled && cancelled()) {
+            return images;
+        }
 
         if (cfs.thumbImgType == CacheImageData::QUICK_THUMBNAIL) {
             _generateThumbnailImage();
@@ -2280,7 +2347,7 @@ void Thumbnail::updateCache (bool updatePParams, bool updateCacheImageData)
         if (!cacheProfileName.empty()) {
             cachemgr->noteCacheFileWritten(cacheProfileName);
         }
-        pparams->save (
+        const int failures = pparams->save (
             fileProfileName,
             cacheProfileName,
             true
@@ -2288,11 +2355,22 @@ void Thumbnail::updateCache (bool updatePParams, bool updateCacheImageData)
         if (!fileProfileName.empty()) {
             cachemgr->noteCacheFileWritten(fileProfileName);
 
-            ownSidecarDigest_ = sidecarDigest(fileProfileName);
+            if (!(failures & 1)) {
+                ownSidecarDigest_ = sidecarDigest(fileProfileName);
+                sidecarRevision_ = paramsRevision_;
+            }
         }
         if (!cacheProfileName.empty()) {
             cachemgr->noteCacheFileWritten(cacheProfileName);
+            if (!(failures & 2)) {
+                cacheRevision_ = paramsRevision_;
+            }
         }
+        // The thumbnail lock spans serialization and publication. A later edit
+        // advances the revision and marks it pending under the same lock.
+        profileErrors_ = failures;
+        pendingParamsFlush_ = failures || (!fileProfileName.empty() && sidecarRevision_ != paramsRevision_)
+            || (!cacheProfileName.empty() && cacheRevision_ != paramsRevision_);
     }
 
     if (updateCacheImageData) {
@@ -2312,8 +2390,6 @@ void Thumbnail::updateCache (bool updatePParams, bool updateCacheImageData)
 
     saveXMPSidecarProperties();
 
-    // Whatever was pending is on disk now (all callers hold the mutex).
-    pendingParamsFlush_ = false;
 }
 
 Thumbnail::~Thumbnail ()
@@ -2474,9 +2550,37 @@ bool Thumbnail::openDefaultViewer(int destination)
     return true;
 
 #else
-    // TODO: Add more OSes here
-    printf("Automatic opening not supported on this OS\n");
-    return false;
+    const auto& options = App::get().options();
+    const Glib::ustring path = destination == 3 ? fname
+        : Glib::ustring::compose("%1.%2", BatchQueue::calcAutoFileNameBase(fname), options.saveFormatBatch.format);
+    const bool fileExists = Glib::file_test(path, Glib::FILE_TEST_IS_REGULAR);
+    const auto folder = Glib::path_get_dirname(path);
+    if (destination == 1 ? !fileExists : !Glib::file_test(folder, Glib::FILE_TEST_IS_DIR)) {
+        return false;
+    }
+
+    try {
+#ifdef __APPLE__
+        // A separate argv preserves spaces and punctuation in filenames.
+        std::vector<std::string> args{"/usr/bin/open"};
+        if (destination != 1 && fileExists) {
+            args.emplace_back("-R");
+        }
+        args.emplace_back("--");
+        args.emplace_back(fileExists ? path.raw() : folder);
+        Glib::spawn_async("", args);
+#else
+        // GIO chooses the file manager or MIME handler for the desktop.
+        const auto target = Gio::File::create_for_path(destination == 1 ? path.raw() : folder);
+        Gio::AppInfo::launch_default_for_uri_async(target->get_uri());
+#endif
+        return true;
+    } catch (const Glib::Error& error) {
+        if (options.rtSettings.verbose) {
+            std::fprintf(stderr, "Could not open %s: %s\n", path.c_str(), error.what().c_str());
+        }
+        return false;
+    }
 #endif
 
 }

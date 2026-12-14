@@ -1,5 +1,6 @@
 #pragma once
 #include <memory>
+#include <functional>
 #include <string>
 #include <glibmm/ustring.h>
 namespace rtengine
@@ -13,6 +14,7 @@ class DepthEstimator
   public:
     DepthEstimator();
     ~DepthEstimator();
+    void prepare(const std::string& modelDir);
     // Relative depth, 0..65535 near to far, negative where invalid. The source
     // is linear RGB in workingProfile; the map keeps the source's proportions.
     // `farRatio`, when asked for, is the model's own reading of the farthest
@@ -31,7 +33,8 @@ class DepthEstimator
     // depth(); meant for the editor's scene depth.
     std::unique_ptr<Imagefloat> detailedDepth(const Imagefloat &source, const std::string &modelDir,
                                               const Glib::ustring &workingProfile, int longEdge,
-                                              float *farRatio = nullptr);
+                                              float *farRatio = nullptr,
+                                              const std::function<void(const Imagefloat&)>& onBase = {});
 
   private:
     struct Impl;

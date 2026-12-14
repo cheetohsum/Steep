@@ -1,5 +1,7 @@
 #include "rtengine/masksampling.h"
+#include "rtengine/aimaskcodec.h"
 #include "rtengine/maskpaint.h"
+#include "rtgui/maskoverlay.h"
 
 #include <iostream>
 #include <limits>
@@ -18,6 +20,24 @@ int main()
 {
     using rtengine::masksampling::atPixel;
     try {
+        // Every 16-bit code, wrapped deltas in both directions and a
+        // non-aligned tail. The 0.5 decision must survive rounding.
+        constexpr int samples = 65539;
+        std::vector<float> values(samples), decoded(samples);
+        std::vector<unsigned char> packed(2 * samples);
+        for (int i = 0; i < 65536; ++i) {
+            values[i] = ((i * 7919) & 65535) / 65535.f;
+        }
+        values[65536] = std::nextafter(.5f, 0.f);
+        values[65537] = .5f;
+        values[65538] = std::nextafter(.5f, 1.f);
+        rtengine::aimaskcodec::pack(values.data(), samples, packed.data());
+        rtengine::aimaskcodec::unpack(packed.data(), samples, decoded.data());
+        check(std::equal(values.begin(), values.begin() + 65536, decoded.begin()),
+              "all probability codes round trip across positive and negative deltas");
+        check(decoded[65536] < .5f && decoded[65537] >= .5f && decoded[65538] >= .5f,
+              "cache quantization preserves the half coverage threshold");
+
         array2D<float> ramp(128, 96);
         for (int y = 0; y < 96; ++y) for (int x = 0; x < 128; ++x)
             ramp[y][x] = .6f * (x + .5f) / 128 + .4f * (y + .5f) / 96;
@@ -91,6 +111,64 @@ int main()
         }
         check(sum > 0 && std::abs(cx / sum - 420) < .001 && std::abs(cy / sum - 244) < .001,
               "manual corrections on AI masks stay centered at their saved brush position");
+        // Odd dimensions and a padded row expose stale neighbours and
+        // incorrect assumptions about stride in the overlay cache.
+        constexpr int w = 131, h = 75, stride = 137;
+        array2D<float> mask(w, h);
+        mask.fill(0.f);
+        steep::MaskOverlay tiles;
+        tiles.reset(w, h);
+        std::vector<std::uint32_t> wash(stride * h, 0);
+        std::vector<int> contours(w * h);
+        auto render = [&](int expected) {
+            std::fill(contours.begin(), contours.end(), 0);
+            const int built = tiles.update(mask, wash.data(), stride, 0, 0, w, h,
+                [&](int x, int y, bool v, bool hor) { contours[y*w+x] = int(v) + 2*int(hor); });
+            if (built != expected) return false;
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                const bool in = mask[y][x] >= .5f;
+                const int edgeFlags = x && y ? int(in != (mask[y][x-1] >= .5f))
+                    + 2*int(in != (mask[y-1][x] >= .5f)) : 0;
+                if (wash[y*stride+x] != steep::MaskOverlay::pixel(mask[y][x])
+                    || contours[y*w+x] != edgeFlags || wash[y*stride+w]) return false;
+            }
+            return true;
+        };
+        check(render(6) && render(0), "hover reuses all wash and outline tiles");
+        mask[63][63] = 1.f;
+        tiles.invalidate(63, 63, 64, 64);
+        check(render(4) && render(0), "a dab repairs both sides of tile seams");
+        mask[63][63] = 0.f;
+        tiles.invalidate(63, 63, 64, 64);
+        check(render(4), "restoring an undo patch removes the old outline");
+        mask[h-1][w-1] = .75f;
+        tiles.invalidate(w-1, h-1, w+8, h+8);
+        check(render(1), "a corner dab rebuilds only the clipped corner tile");
+
+        for (bool add : {false, true}) for (int points : {100, 1000, 10000}) {
+            constexpr int width = 62, height = 39;
+            array2D<float> reference(width, height), live(width, height);
+            reference.fill(add ? 0.f : 1.f);
+            live.fill(add ? 0.f : 1.f);
+            rtengine::MaskPaint whole, part;
+            stroke.add = add;
+            stroke.strength = .87;
+            stroke.points.clear();
+            whole.strokes.push_back(stroke);
+            part.strokes.push_back(stroke);
+            auto& path = whole.strokes.front().points;
+            for (int i = 0; i < points; ++i) {
+                path.push_back({.5 + .54 * std::cos(i * .09), .5 + .42 * std::sin(i * .11)});
+                part.strokes.front().points.assign(i ? path.end()-2 : path.begin(), path.end());
+                part.apply(live, width, height, false);
+            }
+            whole.apply(reference, width, height, false);
+            float worst = 0.f;
+            for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+                worst = std::max(worst, std::abs(live[y][x] - reference[y][x]));
+            }
+            check(worst < 1.e-6f, "incremental brush matches full replay");
+        }
         std::cout << "Mask sampling tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';

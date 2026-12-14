@@ -263,7 +263,19 @@ protected:
     sigc::connection autoCullPollConnection_;
     std::future<void> autoCullDone_;
     std::shared_ptr<std::atomic<bool>> autoCullCancel_;
-    std::vector<std::pair<Thumbnail*, int>> autoCullUndo_; // thumbnail (ref held) + previous pick
+    struct CullDecision {
+        std::shared_ptr<Thumbnail> photo;
+        int previousPick;
+        const char* reason;
+    };
+    std::vector<CullDecision> autoCullUndo_;
+    size_t autoCullReviewed_ = 0;
+    size_t autoCullFailed_ = 0;
+    size_t autoCullSkipped_ = 0;
+    size_t autoCullRejected_ = 0;
+    bool autoCullHasReport_ = false;
+    void restoreCullDecisions(const std::unordered_set<Thumbnail*>* selected);
+    void discardChangedCullDecisions();
 
     // Deferred rating persistence: rank/label/pick apply in memory instantly,
     // the per-image cache/sidecar writes drain in idle chunks so large
@@ -375,6 +387,8 @@ public:
     std::vector<FileBrowserEntry*> getRejectedEntries ();
     void startAutoCull (int focusTolerance, int exposureTolerance);
     void undoAutoCull ();
+    void showAutoCullResults();
+    bool hasAutoCullResults() const { return autoCullHasReport_; }
     bool hasAutoCullUndo () const { return !autoCullUndo_.empty(); }
     bool isQuickActionRunning () const { return quickActionRunning_; }
 
@@ -384,9 +398,7 @@ public:
     void openEditorImage(const Glib::ustring& fname, eRTNav preloadDirectionHint = NAV_NONE);
     void openNextPreviousEditorImage(const Glib::ustring& fname, eRTNav eNextPrevious);
 
-#ifdef _WIN32
     void openDefaultViewer (int destination);
-#endif
 
     void thumbRearrangementNeeded () override;
     void visibleRangeChanged () override;

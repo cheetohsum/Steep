@@ -40,6 +40,7 @@ class BatchQueuePanel;
 class EditorPanel;
 struct ExternalEditor;
 class FilePanel;
+enum class PreferencesPage;
 class PLDBridge;
 
 namespace mcp { class McpServer; }
@@ -73,7 +74,6 @@ private:
     // Header bar and navigation
     Gtk::HeaderBar* headerBar;
     Gtk::MenuButton* optionsBtn;
-    Gtk::ComboBoxText* bgColorCombo;
     Gtk::CheckButton* chkFocusMask;
     Gtk::CheckButton* chkSharpMask;
     Gtk::CheckButton* chkClippedShadows;
@@ -106,7 +106,7 @@ private:
     double startupAnimTime_;       // elapsed seconds
     // When the splash starts leaving. Starts at the end of the full
     // choreography and is pulled in once the window is ready.
-    double startupExitAt_ = 2.35;
+    double startupExitAt_ = 0.42;
     bool startupAnimActive_;
     sigc::connection startupAnimConn_;
     Cairo::RefPtr<Cairo::ImageSurface> logoSurface_;
@@ -154,7 +154,7 @@ public:
 
     void showRawPedia();
     void showICCProfileCreator ();
-    void showPreferences ();
+    void showPreferences (PreferencesPage page);
     void on_realize () override;
     void toggle_fullscreen ();
     void minimize_window ();

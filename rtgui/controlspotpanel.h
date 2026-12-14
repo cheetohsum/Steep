@@ -21,6 +21,7 @@
 #ifndef _CONTROLSPOTPANEL_H_
 #define _CONTROLSPOTPANEL_H_
 
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -172,6 +173,7 @@ public:
      * @return The raised event type (refer to eventType enumeration)
      */
     int getEventType();
+    bool hasSelectionEvent() const { return eventType == SpotSelection; }
     /**
      * Getter of params of associated spot
      *
@@ -722,6 +724,13 @@ private:
 
     // Sidebar hover mask overlay
     bool sidebarHoverActive_ = false;
+    struct Swatch {
+        std::vector<double> values;
+        std::vector<int> polygon;
+        Glib::ustring range;
+        Glib::RefPtr<Gdk::Pixbuf> image;
+    };
+    std::map<int, Swatch> swatches_;
     int hoveredSpotIndex_ = -1;
     bool eyePinned_ = false;  // true = eye clicked to pin overlay on, stays on even without hover
     void setSidebarHoverGeometry(int spotIndex);
@@ -738,6 +747,7 @@ public:
     // The row whose geometry setSidebarHoverGeometry lit, so clearing it
     // resets that one spot instead of rebuilding every spot's outline on
     // each hover change. -1: unknown, reset them all.
+    unsigned sidebarHoverModifiers_ = 0;
     int sidebarHoverSpot_ = -1;
     void resetSidebarHover();
 private:

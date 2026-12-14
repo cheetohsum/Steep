@@ -43,6 +43,8 @@
 #include <algorithm>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
+#include <memory>
 
 #include <glib/gstdio.h>
 #include <glibmm/checksum.h>
@@ -610,9 +612,74 @@ public:
 namespace
 {
 
-std::vector<Glib::ustring> listSubDirs (const Glib::RefPtr<Gio::File>& dir, bool addHidden)
+#ifdef _WIN32
+// The search records already include folder and hidden attributes. Avoid
+// constructing a GFileInfo and converting every photo name just to discard it.
+bool listWindowsFolders(const std::string& path, bool addHidden, std::vector<Glib::ustring>& folders)
+{
+    if (path.empty()) {
+        return false;
+    }
+    const auto pattern = Glib::build_filename(path, "*");
+    std::unique_ptr<gunichar2, decltype(&g_free)> wide(
+        g_utf8_to_utf16(pattern.c_str(), -1, nullptr, nullptr, nullptr), g_free);
+    if (!wide) {
+        return false;
+    }
+
+    WIN32_FIND_DATAW entry;
+    const auto handle = FindFirstFileExW(reinterpret_cast<const wchar_t*>(wide.get()),
+        FindExInfoBasic, &entry, FindExSearchNameMatch, nullptr, 0);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::unique_ptr<void, decltype(&FindClose)> search(handle, FindClose);
+    do {
+        const auto flags = entry.dwFileAttributes;
+        if (!(flags & FILE_ATTRIBUTE_DIRECTORY) || (!addHidden && (flags & FILE_ATTRIBUTE_HIDDEN))) {
+            continue;
+        }
+        const auto* name = entry.cFileName;
+        if (name[0] == L'.' && (!name[1] || (name[1] == L'.' && !name[2]))) {
+            continue;
+        }
+        std::unique_ptr<char, decltype(&g_free)> utf8(
+            g_utf16_to_utf8(reinterpret_cast<const gunichar2*>(name), -1, nullptr, nullptr, nullptr), g_free);
+        if (!utf8) {
+            return false;
+        }
+        folders.emplace_back(utf8.get());
+    } while (FindNextFileW(handle, &entry));
+    return GetLastError() == ERROR_NO_MORE_FILES;
+}
+#endif
+
+// A removed file no longer has a queryable type. Match it against the
+// tree's actual directory names, including case-insensitive Windows events.
+std::string removedNameKey(const Glib::ustring& name)
+{
+#ifdef _WIN32
+    return name.casefold().raw();
+#elif defined(__APPLE__)
+    return name.normalize().raw();
+#else
+    return name.raw();
+#endif
+}
+
+std::vector<Glib::ustring> listSubDirs (const Glib::RefPtr<Gio::File>& dir, bool addHidden, bool* complete = nullptr)
 {
     std::vector<Glib::ustring> subDirs;
+    if (complete) *complete = false;
+
+#ifdef _WIN32
+    if (listWindowsFolders(dir->get_path(), addHidden, subDirs)) {
+        if (complete) *complete = true;
+        return subDirs;
+    }
+    // Preserve GIO handling for unsupported paths and incomplete searches.
+    subDirs.clear();
+#endif
 
     try {
 
@@ -632,12 +699,11 @@ std::vector<Glib::ustring> listSubDirs (const Glib::RefPtr<Gio::File>& dir, bool
                     break;
                 }
 
-                const Glib::ustring fileName = file->get_name ();
                 // The Windows GIO backend can occasionally omit standard::type even
                 // when it was requested, and get_file_type() warns in that case.
                 const bool isDir = file->has_attribute (G_FILE_ATTRIBUTE_STANDARD_TYPE)
                     ? file->get_file_type () == Gio::FILE_TYPE_DIRECTORY
-                    : Glib::file_test (Glib::build_filename (dirPath, fileName), Glib::FILE_TEST_IS_DIR);
+                    : Glib::file_test (Glib::build_filename (dirPath, file->get_name ()), Glib::FILE_TEST_IS_DIR);
 
                 if (!isDir) {
                     continue;
@@ -649,15 +715,16 @@ std::vector<Glib::ustring> listSubDirs (const Glib::RefPtr<Gio::File>& dir, bool
                     continue;
                 }
 
-                subDirs.push_back (fileName);
+                subDirs.emplace_back(file->get_name());
             } catch (const Glib::Exception& exception) {
 
                 if (rtengine::settings->verbose) {
                     std::cerr << exception.what().c_str() << std::endl;
                 }
-
+                return subDirs;
             }
         }
+        if (complete) *complete = true;
 
     } catch (const Glib::Exception& exception) {
 
@@ -756,6 +823,7 @@ DirBrowser::DirBrowser () : dirTreeModel(),
     });
 
     previewSettingsChanged().connect(sigc::mem_fun(*this, &DirBrowser::refreshFolderPreviews));
+    folderLayoutChanged().connect(sigc::mem_fun(*this, &DirBrowser::refreshFolderLayout));
 
 }
 
@@ -1243,12 +1311,9 @@ void DirBrowser::on_sort_column_changed() const
     options.dirBrowserSortType = tvc.get_sort_order();
 }
 
-void DirBrowser::browseForFolder ()
+Glib::ustring DirBrowser::chooseFolder (Gtk::Window& parent)
 {
-    Gtk::Window* toplevel = dynamic_cast<Gtk::Window*>(get_toplevel());
-    if (!toplevel) return;
-
-    Gtk::FileChooserDialog fc(*toplevel, M("DIRBROWSER_BROWSE"), Gtk::FILE_CHOOSER_ACTION_SELECT_FOLDER);
+    Gtk::FileChooserDialog fc(parent, M("DIRBROWSER_BROWSE"), Gtk::FILE_CHOOSER_ACTION_SELECT_FOLDER);
     fc.set_name("RTFileChooser");
     fc.set_default_size(780, 520);
 
@@ -1258,13 +1323,14 @@ void DirBrowser::browseForFolder ()
     fc.add_button(M("GENERAL_OK"), Gtk::RESPONSE_OK);
     fc.set_default_response(Gtk::RESPONSE_OK);
 
-    int result = fc.run();
+    return fc.run() == Gtk::RESPONSE_OK ? Glib::ustring(fc.get_filename()) : Glib::ustring();
+}
 
-    if (result == Gtk::RESPONSE_OK) {
-        Glib::ustring dir = fc.get_filename();
-        if (!dir.empty()) {
-            open(dir);
-        }
+void DirBrowser::browseForFolder ()
+{
+    if (auto* parent = dynamic_cast<Gtk::Window*>(get_toplevel())) {
+        const auto dir = chooseFolder(*parent);
+        if (!dir.empty()) open(dir);
     }
 }
 
@@ -1347,37 +1413,29 @@ void DirBrowser::row_collapsed (const Gtk::TreeModel::iterator& iter, const Gtk:
 void DirBrowser::updateDir (const Gtk::TreeModel::iterator& iter)
 {
 
-    // first test if some files are deleted
-    bool change = true;
+    const auto dir = Gio::File::create_for_path(iter->get_value(dtColumns.dirname));
+    bool complete = false;
+    const auto subDirs = listSubDirs(dir, App::get().options().fbShowHidden, &complete);
+    // An interrupted enumeration is not evidence that existing rows vanished.
+    if (!complete) return;
 
-    while (change) {
-        change = false;
+    // One listing already contains the current set of directories. Avoid two
+    // filesystem probes per row and a nested scan for every child name.
+    std::unordered_set<std::string> unmatched;
+    unmatched.reserve(subDirs.size());
+    for (const auto& name : subDirs) unmatched.insert(name.raw());
 
-        for (Gtk::TreeModel::iterator it = iter->children().begin(); it != iter->children().end(); ++it)
-            if (!Glib::file_test (it->get_value (dtColumns.dirname), Glib::FILE_TEST_EXISTS)
-                    || !Glib::file_test (it->get_value (dtColumns.dirname), Glib::FILE_TEST_IS_DIR)) {
-                GThreadLock lock;
-                dirTreeModel->erase (it);
-                change = true;
-                break;
-            }
+    GThreadLock lock;
+    const auto children = iter->children();
+    for (auto it = children.begin(); it != children.end(); ) {
+        if (unmatched.erase(it->get_value(dtColumns.filename).raw())) {
+            ++it;
+        } else {
+            it = dirTreeModel->erase(it);
+        }
     }
-
-    // test if new files are created
-    auto dir = Gio::File::create_for_path (iter->get_value (dtColumns.dirname));
-    auto subDirs = listSubDirs (dir, App::get().options().fbShowHidden);
-
-    for (size_t i = 0; i < subDirs.size(); i++) {
-        bool found = false;
-
-        for (Gtk::TreeModel::iterator it = iter->children().begin(); it != iter->children().end() && !found ; ++it) {
-            found = (it->get_value (dtColumns.filename) == subDirs[i]);
-        }
-
-        if (!found) {
-            GThreadLock lock;
-            addDir (iter, subDirs[i]);
-        }
+    for (const auto& name : subDirs) {
+        if (unmatched.erase(name.raw())) addDir(iter, name);
     }
 
     iter->set_value(dtColumns.childrenLoaded, true);
@@ -1386,15 +1444,17 @@ void DirBrowser::updateDir (const Gtk::TreeModel::iterator& iter)
 void DirBrowser::addDir (const Gtk::TreeModel::iterator& iter, const Glib::ustring& dirname)
 {
 
-    Gtk::TreeModel::iterator child = dirTreeModel->append(iter->children());
-    child->set_value (dtColumns.filename, dirname);
-    child->set_value (dtColumns.icon_name, closedfolder);
-    Glib::ustring fullname = Glib::build_filename (iter->get_value (dtColumns.dirname), dirname);
-    child->set_value (dtColumns.dirname, fullname);
-    child->set_value (dtColumns.childrenLoaded, false);
-    Gtk::TreeModel::iterator fooRow = dirTreeModel->append(child->children());
-    fooRow->set_value (dtColumns.filename, Glib::ustring("foo"));
-    fooRow->set_value (dtColumns.childrenLoaded, false);
+    // Insert complete rows so the view receives one notification per row.
+    // New boolean columns default to false, including childrenLoaded.
+    auto parent = iter;
+    const auto full = Glib::build_filename(iter->get_value(dtColumns.dirname), dirname);
+    GtkTreeIter child, placeholder;
+    gtk_tree_store_insert_with_values(dirTreeModel->gobj(), &child, parent.gobj(), -1,
+        dtColumns.filename.index(), dirname.c_str(),
+        dtColumns.icon_name.index(), closedfolder.c_str(),
+        dtColumns.dirname.index(), full.c_str(), -1);
+    gtk_tree_store_insert_with_values(dirTreeModel->gobj(), &placeholder, &child, -1,
+        dtColumns.filename.index(), "foo", -1);
 }
 
 void DirBrowser::row_activated (const Gtk::TreeModel::Path& path, Gtk::TreeViewColumn* column)
@@ -1549,6 +1609,7 @@ Gtk::TreePath DirBrowser::expandToDir (const Glib::ustring& absDirPath)
         if (count == 0) {
             dirstr = dirstr + "\\";
         }
+        const auto folded = dirstr.casefold();
 
 #endif
         Gtk::TreeModel::iterator i = dirTreeModel->get_iter (path);
@@ -1559,7 +1620,7 @@ Gtk::TreePath DirBrowser::expandToDir (const Glib::ustring& absDirPath)
             Glib::ustring str = crow[dtColumns.filename];
 #ifdef _WIN32
 
-            if (str.casefold() == dirstr.casefold()) {
+            if (str.casefold() == folded) {
 #else
 
             if (str == dirstr) {
@@ -1713,41 +1774,41 @@ void DirBrowser::open (const Glib::ustring& dirname, const Glib::ustring& fileNa
 
 void DirBrowser::file_changed (const Glib::RefPtr<Gio::File>& file, const Glib::RefPtr<Gio::File>& other_file, Gio::FileMonitorEvent event_type, const Gtk::TreeModel::iterator& iter, const Glib::ustring& dirName)
 {
-    // file is the file that is/was in the monitored directory. other_file is
-    // null if only one file is involved (create/delete events), the file that
-    // is/was in another directory, or the new name for a renamed file. We want
-    // to inspect the file type of the changed file, so we decide which file to
-    // use based on the event type.
-    const Glib::RefPtr<Gio::File> current_file =
-        (event_type == Gio::FILE_MONITOR_EVENT_MOVED ||
-            event_type == Gio::FILE_MONITOR_EVENT_RENAMED ||
-            event_type == Gio::FILE_MONITOR_EVENT_MOVED_OUT)
-            ? other_file
-            : file;
-
-    // No need to update the directory if the even type is not rename, move,
-    // create, or delete, or if the file is not a directory.
-    if (!current_file ||
-        event_type == Gio::FILE_MONITOR_EVENT_CHANGED ||
-        event_type == Gio::FILE_MONITOR_EVENT_CHANGES_DONE_HINT ||
-        event_type == Gio::FILE_MONITOR_EVENT_ATTRIBUTE_CHANGED ||
-        event_type == Gio::FILE_MONITOR_EVENT_PRE_UNMOUNT ||
-        (event_type != Gio::FILE_MONITOR_EVENT_DELETED &&
-            event_type != Gio::FILE_MONITOR_EVENT_UNMOUNTED &&
-            !Glib::file_test(current_file->get_path(), Glib::FILE_TEST_IS_DIR))) {
+    if (event_type == Gio::FILE_MONITOR_EVENT_DELETED || event_type == Gio::FILE_MONITOR_EVENT_MOVED_OUT) {
+        // GIO often supplies no destination for a move out of the watched
+        // folder. Treat it just like a deletion of the old name.
+        if (file && !iter->children().empty()) {
+            scheduleUpdateDir(iter, removedNameKey(file->get_basename()));
+        }
         return;
     }
 
-    scheduleUpdateDir (iter);
+    if (event_type == Gio::FILE_MONITOR_EVENT_UNMOUNTED) {
+        scheduleUpdateDir(iter);
+        return;
+    }
+    const bool renamed = event_type == Gio::FILE_MONITOR_EVENT_MOVED || event_type == Gio::FILE_MONITOR_EVENT_RENAMED;
+    if (!renamed && event_type != Gio::FILE_MONITOR_EVENT_CREATED && event_type != Gio::FILE_MONITOR_EVENT_MOVED_IN) {
+        return;
+    }
+    const auto& destination = renamed ? other_file : file;
+    if (destination && Glib::file_test(destination->get_path(), Glib::FILE_TEST_IS_DIR)) {
+        scheduleUpdateDir(iter);
+    } else if (renamed && file && !iter->children().empty()) {
+        scheduleUpdateDir(iter, removedNameKey(file->get_basename()));
+    }
 }
 
-void DirBrowser::scheduleUpdateDir (const Gtk::TreeModel::iterator& iter)
+void DirBrowser::scheduleUpdateDir (const Gtk::TreeModel::iterator& iter, const std::string& removedName)
 {
-    // Monitor events come in bursts (imports, tools churning temp files,
-    // sidecar/cache writes). Rescanning synchronously for each one pinned the
-    // GUI thread inside updateDir; coalesce per directory row instead.
-    const Glib::ustring dirName = iter->get_value (dtColumns.dirname);
-    pendingDirUpdates_[dirName.raw()] = Gtk::TreeRowReference (dirTreeModel, dirTreeModel->get_path (iter));
+    // Coalesce notifications per directory. A real addition takes precedence
+    // over the cheaper removal check, in either order.
+    const auto dirName = iter->get_value(dtColumns.dirname);
+    auto& pending = pendingDirUpdates_[dirName.raw()];
+    if (!pending.row.gobj() || !pending.row.is_valid()) {
+        pending.row = Gtk::TreeRowReference(dirTreeModel, dirTreeModel->get_path(iter));
+    }
+    pending.changes.record(removedName);
 
     if (!dirUpdateConn_.connected()) {
         dirUpdateConn_ = Glib::signal_timeout().connect (
@@ -1761,19 +1822,20 @@ void DirBrowser::scheduleUpdateDir (const Gtk::TreeModel::iterator& iter)
 
 void DirBrowser::flushPendingDirUpdates ()
 {
-    std::map<std::string, Gtk::TreeRowReference> pending;
-    pending.swap (pendingDirUpdates_);
+    decltype(pendingDirUpdates_) pending;
+    pending.swap(pendingDirUpdates_);
 
     for (const auto& entry : pending) {
-        if (!entry.second.is_valid()) {
-            continue;
-        }
+        const auto& change = entry.second;
+        if (!change.row.is_valid()) continue;
+        const auto iter = dirTreeModel->get_iter(change.row.get_path());
+        if (!iter) continue;
 
-        Gtk::TreeModel::iterator iter = dirTreeModel->get_iter (entry.second.get_path());
-
-        if (iter) {
-            updateDir (iter);
-        }
+        const auto childName = [this](const Gtk::TreeModel::Row& row) {
+            return removedNameKey(row.get_value(dtColumns.filename));
+        };
+        if (!change.changes.affectsTree(iter->children(), childName)) continue;
+        updateDir(iter);
     }
 }
 
@@ -2294,6 +2356,20 @@ void DirBrowser::startStripFade (const Glib::ustring& dirname)
     });
 }
 
+sigc::signal<void, bool>& DirBrowser::folderLayoutChanged ()
+{
+    static sigc::signal<void, bool> signal;
+    return signal;
+}
+
+void DirBrowser::refreshFolderLayout (bool resort)
+{
+    if (resort && dirTreeModel) {
+        dirTreeModel->set_sort_func(dtColumns.filename, sigc::mem_fun(*this, &DirBrowser::sortRows_));
+    }
+    dirtree->queue_draw();
+}
+
 void DirBrowser::refreshFolderPreviews ()
 {
     ++previewGeneration_;
@@ -2471,7 +2547,7 @@ void DirBrowser::buildPreviewPopover ()
             } catch (Options::Error& error) {
                 std::cerr << "Failed to save options: " << error.get_msg() << std::endl;
             }
-            dirtree->queue_draw();
+            folderLayoutChanged().emit(false);
         });
     }
     grid->attach(*showGrid, 0, 5, 2, 1);
@@ -2499,10 +2575,7 @@ void DirBrowser::buildPreviewPopover ()
         try {
             Options::saveAsync();
         } catch (Options::Error&) {}
-        if (dirTreeModel) {
-            // Setting the sort function again re-sorts with the new order.
-            dirTreeModel->set_sort_func(dtColumns.filename, sigc::mem_fun(*this, &DirBrowser::sortRows_));
-        }
+        folderLayoutChanged().emit(true);
     });
     grid->attach(*orderLabel, 0, 6, 1, 1);
     grid->attach(*orderCombo_, 1, 6, 1, 1);

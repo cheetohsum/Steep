@@ -61,6 +61,8 @@ EDITOR_PLACEHOLDER_DETAIL_RE = re.compile(
 RAW_LOAD_PHASE_RE = re.compile(
     r"\[rawLoad\] (identify|loadRaw|compress|setup|metadata|total) duration=(\d+)ms(?: .*?)? file=(.*)"
 )
+EDITOR_B_START_RE = re.compile(r"\[editorOpen\] phaseB start file=(.+)")
+EDITOR_FIRST_PREVIEW_RE = re.compile(r"\[editorOpen\] first engine preview after=(\d+)ms")
 EDITOR_PHASE_RE = re.compile(
     r"\[editorOpen\] "
     r"(placeholder pick|close|processor setup|visual setup|phaseA|phaseB core|phaseB scheduled|dir sync opened|browser init) "
@@ -186,6 +188,10 @@ def summarize_log(path: Path) -> dict[str, list[float] | int]:
     editor_processor_setup: list[float] = []
     editor_visual_setup: list[float] = []
     editor_phase_a: list[float] = []
+    phase_a_end: dict[str, float] = {}
+    editor_phase_b_wait: list[float] = []
+    editor_foreground_deferrals = 0
+    editor_first_preview: list[float] = []
     editor_phase_b_core: list[float] = []
     editor_phase_b_scheduled: list[float] = []
     editor_dir_sync_open: list[float] = []
@@ -299,6 +305,16 @@ def summarize_log(path: Path) -> dict[str, list[float] | int]:
                 raw_metadata.append(value)
             elif phase == "total":
                 raw_total.append(value)
+        elif match := EDITOR_FIRST_PREVIEW_RE.search(line):
+            editor_first_preview.append(float(match.group(1)))
+        elif "[editorOpen] phaseB deferred foreground-active" in line:
+            editor_foreground_deferrals += 1
+        elif match := EDITOR_B_START_RE.search(line):
+            # Only compare the editor's own timestamps. Other components
+            # use different origins, and tabbed opens can be interleaved.
+            end = phase_a_end.pop(match.group(1), None)
+            if end is not None and line_time is not None and line_time >= end:
+                editor_phase_b_wait.append(line_time - end)
         elif match := EDITOR_PHASE_RE.search(line):
             phase = match.group(1)
             value = float(match.group(2))
@@ -317,6 +333,8 @@ def summarize_log(path: Path) -> dict[str, list[float] | int]:
                 editor_visual_setup.append(value)
             elif phase == "phaseA":
                 editor_phase_a.append(value)
+                if line_time is not None:
+                    phase_a_end[match.group(3)] = line_time
             elif phase == "phaseB core":
                 editor_phase_b_core.append(value)
             elif phase == "phaseB scheduled":
@@ -425,6 +443,9 @@ def summarize_log(path: Path) -> dict[str, list[float] | int]:
         "editor_processor_setup": editor_processor_setup,
         "editor_visual_setup": editor_visual_setup,
         "editor_phase_a": editor_phase_a,
+        "editor_phase_b_wait": editor_phase_b_wait,
+        "editor_foreground_deferrals": editor_foreground_deferrals,
+        "editor_first_preview": editor_first_preview,
         "editor_phase_b_core": editor_phase_b_core,
         "editor_phase_b_scheduled": editor_phase_b_scheduled,
         "editor_dir_sync_open": editor_dir_sync_open,
@@ -508,6 +529,9 @@ def print_summary(label: str, summary: dict[str, list[float] | int]) -> None:
     print(f"  editor close:         {stats(summary['editor_close'])}")
     print(f"  editor processor:     {stats(summary['editor_processor_setup'])}")
     print(f"  editor visual setup:  {stats(summary['editor_visual_setup'])}")
+    print(f"  editor A to B wait:   {stats(summary['editor_phase_b_wait'])}")
+    print(f"  foreground deferrals: {summary['editor_foreground_deferrals']}")
+    print(f"  editor first preview: {stats(summary['editor_first_preview'])}")
     print(f"  editor phase B core:  {stats(summary['editor_phase_b_core'])}")
     print(f"  editor phase B total: {stats(summary['editor_phase_b_scheduled'])}")
     print(f"  dir sync open:        {stats(summary['editor_dir_sync_open'])}")

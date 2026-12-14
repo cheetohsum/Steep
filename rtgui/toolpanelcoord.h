@@ -119,6 +119,9 @@ class ImageEditorCoordinator;
 class MetaDataPanel;
 class SmartMaskBar;
 
+struct SteepAutoPreview;
+struct SteepAutoLook;
+
 class ToolPanelCoordinator :
     public ToolPanelListener,
     public ToolBarListener,
@@ -238,6 +241,8 @@ protected:
     // Mask mode grouped panels
     ToolGroup* spotGroup;
     ToolGroup* maskingGroup;
+    Gtk::Label* activeMaskLabel_ = nullptr;
+    void updateActiveMaskLabel(const rtengine::procparams::ProcParams* params);
     SmartMaskBar* smartMaskBar = nullptr;
 
     PreviewStrip* exposureStrip_ = nullptr;
@@ -318,6 +323,7 @@ private:
     bool maskModeActive_ = false;
     unsigned editGroupRestoreGeneration_ = 0;
     sigc::connection editGroupCollapseConn_;
+    sigc::connection stripVisibilityConn_;
     bool quickPreviewActive_ = false;
     int quickPreviewVariant_ = -1;
     sigc::connection quickPreviewFinalizeConn_;
@@ -325,6 +331,7 @@ private:
     // `this`, so the destructor must be able to stop them.
     std::vector<std::shared_ptr<sigc::connection>> hoverMenuPollConns_;
     std::unique_ptr<Glib::ThreadPool> quickAutoEditPool_;
+    std::shared_ptr<SteepAutoPreview> quickAutoPreview_;
     std::shared_ptr<std::atomic<unsigned>> quickAutoEditGeneration_;
     Thumbnail* quickAutoEditThumbnail_ = nullptr;
     bool quickAutoEditCommitPending_ = false;
@@ -384,7 +391,9 @@ private:
     }
     void buildQuickEditBar();
     void applyQuickEditParams(rtengine::procparams::ProcParams params, const Glib::ustring& descr, bool commit);
-    void requestQuickAutoParams(int mode, const Glib::ustring& descr, bool commit);
+    void requestQuickAutoParams(int mode, const Glib::ustring& descr, bool commit,
+                                const SteepAutoLook* wheels = nullptr);
+    void commitGradeWheels(const rtengine::procparams::ColorGradingParams& grade, const Glib::ustring& descr);
     rtengine::procparams::ProcParams makeQuickBWParams(int mode) const;
     void beginQuickPreview(const rtengine::procparams::ProcParams& params, const Glib::ustring& descr);
     void endQuickPreview(bool restore);
@@ -418,6 +427,10 @@ private:
     void expandTransformSection(Gtk::Box* content, SectionHeader* header);
 
     // Debounced mask overlay toggling
+    sigc::connection maskPoll_;
+    bool canvasMaskActive_ = false;
+    void stopCanvasMask();
+    void refreshCanvasMask(int index);
     sigc::connection hoverMaskDebounce_;
     sigc::connection hoverMaskWatchdog_;
 

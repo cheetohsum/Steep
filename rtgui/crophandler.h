@@ -20,6 +20,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <gtkmm.h>
@@ -164,10 +165,18 @@ private:
         int width = 0;
         int height = 0;
         int scale = 1;
+        int zoom = 0;
+        int limitWidth = 0;
+        int limitHeight = 0;
+        int fullWidth = 0;
+        int fullHeight = 0;
+        unsigned long long revision = 0;
     };
 
     void compDim();
-    bool acceptUpdate(const PendingUpdate& update) const;
+    struct PreparedFrame;
+    void publishFrame();
+    void resetFrames();
     /// cropPixbuf is about to stop matching the window: keep it for painting.
     void holdCropPixbuf();
 
@@ -178,11 +187,12 @@ private:
     int cax, cay;           // clamped crop anchor's coordinate, i.e. point of the image that coincide to the center of the display area, expressed in image coordinates; cannot be outside the image's bounds; but if cax==cay==-1, designate the center of the image
     int cx, cy, cw, ch;     // position and size of the requested crop ; position expressed in image coordinates, so cx and cy might be negative and cw and ch higher than the image's 1:1 size
     int cropX, cropY, cropW, cropH; // cropPixbuf's displayed area (position and size), i.e. coordinates in 1:1 scale, i.e. cx, cy, cw & ch trimmed to the image's bounds
-    bool enabled;
-    std::vector<unsigned char> cropimg;
-    std::vector<unsigned char> cropimgtrue;
-    int cropimg_width, cropimg_height;
-    PendingUpdate pendingUpdate;
+    std::atomic<bool> enabled;
+    // Only immutable, fully prepared frames cross to the GTK thread.
+    std::mutex frameMutex_;
+    PendingUpdate viewport_;
+    unsigned long long trueRevision_ = 0;
+    std::unique_ptr<PreparedFrame> pendingFrame_;
     int deviceScale;
     bool isLowUpdatePriority;
 

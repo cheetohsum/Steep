@@ -48,9 +48,12 @@
 #endif
 
 #include "filebrowser.h"
+#include "shortcutdigit.h"
+#include "browserwork.h"
 #include "phototagwidgets.h"
 
 #include "autoedit.h"
+#include "autolookpreview.h"
 #include "backgroundtasks.h"
 #include "steepperflog.h"
 #include "batchqueue.h"
@@ -134,6 +137,7 @@ void prepareAutoLevelImageSource(
 }
 
 struct AutoEditBatchState {
+    SteepAutoLook look = steepAutoLook();
     std::vector<Thumbnail*> thumbnails;
     AutoEditMode mode = AutoEditMode::Neutral;
     std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
@@ -564,6 +568,22 @@ FileBrowser::FileBrowser () :
 
     int p = 0;
     pmenu = new Gtk::Menu ();
+    steep::autolook::changed().connect(sigc::mem_fun(*getDrawingArea(), &Gtk::Widget::queue_draw));
+    steep::autolook::tileFinished().connect(sigc::track_obj([this](const Glib::ustring& path) {
+        if (!getDrawingArea()->get_mapped()) {
+            return;
+        }
+        // A local repaint only visits the damaged cell. Advance the single
+        // speculative job explicitly, including when the tile just completed
+        // has scrolled away. Never keep entry pointers in background jobs.
+        MYREADERLOCK(l, entryRW);
+        for (auto* entry : visibleEntries_) {
+            if (entry->thumbnail && entry->thumbnail->getFileName() == path) {
+                ThumbBrowserBase::redrawNeeded(entry);
+            }
+            entry->requestVisibleLook();
+        }
+    }, *this));
 
     // GTK freezes a popup window's repaints until a configure event
     // confirms each move/resize request. On Windows, a request the OS
@@ -704,6 +724,7 @@ FileBrowser::FileBrowser () :
             };
             if (hoverPreviews) {
                 zone.hoverPreview = target;
+                zone.tip += "\n" + M("FILEBROWSER_LOOK_HINT");
             }
             inlineZones->push_back(std::move(zone));
         };
@@ -806,8 +827,51 @@ FileBrowser::FileBrowser () :
                       [this]() -> Gtk::MenuItem* { return aiDenoise; });
         addInlineIcon(autoRow.second, "rotate-straighten-small", M("TP_ROTATE_AUTO_LEVEL"),
                       [this]() -> Gtk::MenuItem* { return autoLevel; });
+        addInlineAction(autoRow.second, "curve-settings", M("QUICKEDIT_SETTINGS"), [this]() {
+            cancelAutoEditHoverPreview(nullptr, true);
+            configureSteepAutoLook(*this);
+        });
+        inlineZones->back().widget->get_accessible()->set_name(M("QUICKEDIT_SETTINGS"));
+        atk_object_set_role(inlineZones->back().widget->get_accessible()->gobj(), ATK_ROLE_PUSH_BUTTON);
         pmenu->attach(*autoRow.first, 0, 1, p, p + 1);
         p++;
+
+        // The submenu is also keyboard-accessible. Right-clicking one of
+        // the look icons is a shortcut for the same session-wide setting.
+        auto* defaults = Gtk::manage(new Gtk::MenuItem(M("FILEBROWSER_LOOK_MENU")));
+        auto* choices = Gtk::manage(new Gtk::Menu());
+        defaults->set_submenu(*choices);
+        Gtk::RadioMenuItem::Group group;
+        for (int i = steep::autolook::Off; i <= int(AutoEditMode::GradedFilm); ++i) {
+            const auto label = M(i == steep::autolook::Off ? "FILEBROWSER_LOOK_OFF"
+                                                           : autoEditModeLabel(static_cast<AutoEditMode>(i)));
+            auto* choice = Gtk::manage(new Gtk::RadioMenuItem(group, label));
+            choices->append(*choice);
+            choice->signal_toggled().connect([this, choice, i]() {
+                if (choice->get_active() && i != steep::autolook::mode()) {
+                    cancelAutoEditHoverPreview(nullptr, true);
+                    steep::autolook::select(i);
+                }
+            });
+            pmenu->signal_show().connect([choice, i]() {
+                if (i == steep::autolook::mode()) choice->set_active(true);
+            });
+        }
+        choices->append(*Gtk::manage(new Gtk::SeparatorMenuItem()));
+        auto* notice = Gtk::manage(new Gtk::MenuItem(M("FILEBROWSER_LOOK_OPEN")));
+        notice->set_sensitive(false);
+        choices->append(*notice);
+        choices->show_all();
+        pmenu->signal_show().connect([defaults]() {
+            const int active = steep::autolook::mode();
+            auto label = M("FILEBROWSER_LOOK_MENU");
+            if (active != steep::autolook::Off) {
+                label += " · " + M(autoEditModeLabel(static_cast<AutoEditMode>(active)));
+            }
+            defaults->set_label(label);
+        });
+        pmenu->attach(*defaults, 0, 1, p, p + 1);
+        ++p;
 
         // Processing profile operations: copy (all) / copy-settings dropdown /
         // paste / paste partial / apply dropdown
@@ -902,13 +966,25 @@ FileBrowser::FileBrowser () :
 
         pmenu->signal_button_press_event().connect(
             [this, hitZoneAt](GdkEventButton* event) -> bool {
-                if (!event || event->button != 1) {
+                if (!event || (event->button != 1 && event->button != 3)) {
                     return false;
                 }
 
                 InlineZone* hit = hitZoneAt(event->x_root, event->y_root);
                 if (!hit) {
                     return false;
+                }
+                if (event->button == 3) {
+                    if (!hit->hoverPreview) return false;
+                    const auto* item = hit->hoverPreview();
+                    const auto look = item == autoGradedFilm ? AutoEditMode::GradedFilm
+                        : item == autoGradeFilm ? AutoEditMode::GradeFilm
+                        : item == autoGrade ? AutoEditMode::Grade : AutoEditMode::Neutral;
+                    cancelAutoEditHoverPreview(nullptr, true);
+                    pmenu->popdown();
+                    steep::autolook::select(steep::autolook::mode() == int(look)
+                        ? steep::autolook::Off : int(look));
+                    return true;
                 }
 
                 const auto action = hit->action;
@@ -1335,6 +1411,8 @@ FileBrowser::FileBrowser () :
 
 #if defined(_WIN32)
     Gtk::manage(miOpenDefaultViewer = new MyImageMenuItem (M("FILEBROWSER_OPENDEFAULTVIEWER"), "external-editor"));
+#else
+    Gtk::manage(miOpenDefaultViewer = new MyImageMenuItem (M("FILEBROWSER_OPENPROCESSED"), "external-editor"));
 #endif
 
     // Build a list of menu items
@@ -1357,12 +1435,10 @@ FileBrowser::FileBrowser () :
             p++;
             Gtk::Menu* submenuExtProg = Gtk::manage (new Gtk::Menu());
 
-#ifdef _WIN32
             if (miOpenDefaultViewer) {
                 submenuExtProg->attach (*miOpenDefaultViewer, 0, 1, p, p + 1);
                 p++;
             }
-#endif
             for (auto it = mMenuExtProgs.begin(); it != mMenuExtProgs.end(); it++, itemNo++) {
                 submenuExtProg->attach (*Gtk::manage(amiExtProg[itemNo] = new Gtk::MenuItem ((*it).first)), 0, 1, p, p + 1);
                 p++;
@@ -1373,12 +1449,10 @@ FileBrowser::FileBrowser () :
             menuExtProg->set_no_show_all(true);
             menuExtProg->hide();  // surfaced via the bottom tools row
         } else {
-#ifdef _WIN32
             if (miOpenDefaultViewer) {
                 pmenu->attach (*miOpenDefaultViewer, 0, 1, p, p + 1);
                 p++;
             }
-#endif
             for (auto it = mMenuExtProgs.begin(); it != mMenuExtProgs.end(); it++, itemNo++) {
                 pmenu->attach (*Gtk::manage(amiExtProg[itemNo] = new Gtk::MenuItem ((*it).first)), 0, 1, p, p + 1);
                 p++;
@@ -1983,11 +2057,9 @@ FileBrowser::FileBrowser () :
         amiExtProg[i]->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), amiExtProg[i]));
     }
 
-#ifdef _WIN32
     if (miOpenDefaultViewer) {
         miOpenDefaultViewer->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), miOpenDefaultViewer));
     }
-#endif
 
     trash->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), trash));
     untrash->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), untrash));
@@ -2387,9 +2459,6 @@ FileBrowser::~FileBrowser ()
     autoCullPollConnection_.disconnect();
     if (autoCullDone_.valid()) {
         autoCullDone_.get();
-    }
-    for (auto& undo : autoCullUndo_) {
-        undo.first->decreaseRef();
     }
     autoCullUndo_.clear();
 
@@ -2815,7 +2884,7 @@ void FileBrowser::startAutoEditHoverPreview(Gtk::MenuItem* item)
             const auto generationState = autoEditHoverGeneration_;
             autoEditHoverInFlight_ = true;
 
-            autoEditHoverPool_->push([this, generationState, generation, mode, desired, filename, thumbnail]() {
+            autoEditHoverPool_->push([this, generationState, generation, mode, desired, filename, thumbnail, look = steepAutoLook()]() {
                 if (generationState->load(std::memory_order_acquire) != generation) {
                     thumbnail->decreaseRef();
                     return;
@@ -2823,7 +2892,7 @@ void FileBrowser::startAutoEditHoverPreview(Gtk::MenuItem* item)
 
                 const rtengine::procparams::ProcParams sourceParams = thumbnail->getProcParamsCopy();
                 rtengine::procparams::ProcParams params;
-                buildSteepAutoEditParamsFeatures(*thumbnail, mode, sourceParams, params);
+                buildSteepAutoEditParamsFeatures(*thumbnail, mode, sourceParams, params, look);
                 if (generationState->load(std::memory_order_acquire) != generation) {
                     thumbnail->decreaseRef();
                     return;
@@ -2905,6 +2974,7 @@ void FileBrowser::startAutoEditHoverPreview(Gtk::MenuItem* item)
                         desired.second,
                         scale,
                         crop);
+                    steep::autolook::hover(filename);
                     current->updateImage(update);
                     autoEditHoverInFlight_ = false;
                     autoEditHoverPreviewFile_ = filename;
@@ -2949,6 +3019,7 @@ void FileBrowser::cancelAutoEditHoverPreview(Gtk::MenuItem* item, bool restore)
             entry->invalidateTransientPreview(restore);
         }
         autoEditHoverPreviewFile_.clear();
+        steep::autolook::hover({});
     }
 }
 
@@ -3890,7 +3961,7 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
 
                 try {
                     const rtengine::procparams::ProcParams sourceParams = thm->getProcParamsCopy();
-                    features = buildSteepAutoEditParamsFeatures(*thm, state->mode, sourceParams, pp);
+                    features = buildSteepAutoEditParamsFeatures(*thm, state->mode, sourceParams, pp, state->look);
                 } catch (const std::exception& exception) {
                     succeeded = false;
                     error = exception.what();
@@ -4227,10 +4298,8 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
             }
         }
         queue_draw ();
-#ifdef _WIN32
     } else if (miOpenDefaultViewer && m == miOpenDefaultViewer) {
         openDefaultViewer(1);
-#endif
     }
 }
 
@@ -4428,7 +4497,6 @@ void FileBrowser::partPasteProfile ()
     }
 }
 
-#ifdef _WIN32
 void FileBrowser::openDefaultViewer (int destination)
 {
     bool success = true;
@@ -4446,16 +4514,12 @@ void FileBrowser::openDefaultViewer (int destination)
         msgd.run ();
     }
 }
-#endif
 
 bool FileBrowser::keyPressed (GdkEventKey* event)
 {
     bool ctrl  = event->state & GDK_CONTROL_MASK;
     bool shift = event->state & GDK_SHIFT_MASK;
     bool alt   = event->state & GDK_MOD1_MASK;
-#ifdef __WIN32__
-    bool altgr = event->state & GDK_MOD2_MASK;
-#endif
 
     if ((event->keyval == GDK_KEY_C || event->keyval == GDK_KEY_c) && ctrl && shift) {
         menuItemActivated (copyTo);
@@ -4525,7 +4589,6 @@ bool FileBrowser::keyPressed (GdkEventKey* event)
         }
 
         openRequested(mselected);
-#ifdef _WIN32
     } else if (event->keyval == GDK_KEY_F5) {
         int dest = 1;
 
@@ -4537,7 +4600,6 @@ bool FileBrowser::keyPressed (GdkEventKey* event)
 
         openDefaultViewer (dest);
         return true;
-#endif
     } else if (event->keyval == GDK_KEY_Page_Up) {
         scrollPage(GDK_SCROLL_UP);
         return true;
@@ -4546,8 +4608,7 @@ bool FileBrowser::keyPressed (GdkEventKey* event)
         return true;
     }
 
-#ifdef __WIN32__
-    else if (!shift && !ctrl && !alt && !altgr) { // pick/reject flags
+    if (!shift && !ctrl && !alt && !steep::shortcut::altGr(*event)) { // pick/reject flags
         switch(event->keyval) {
         case GDK_KEY_p:
         case GDK_KEY_P:
@@ -4564,133 +4625,16 @@ bool FileBrowser::keyPressed (GdkEventKey* event)
         }
     }
 
-    if (!shift && !ctrl && !alt && !altgr) { // rank
-        switch(event->hardware_keycode) {
-        case 0x30:  // 0-key
-            requestRanking (0);
-            return true;
-
-        case 0x31:  // 1-key
-            requestRanking (1);
-            return true;
-
-        case 0x32:  // 2-key
-            requestRanking (2);
-            return true;
-
-        case 0x33:  // 3-key
-            requestRanking (3);
-            return true;
-
-        case 0x34:  // 4-key
-            requestRanking (4);
-            return true;
-
-        case 0x35:  // 5-key
-            requestRanking (5);
-            return true;
-        }
-    } else if (shift && ctrl && !alt && !altgr) { // color labels
-        switch(event->hardware_keycode) {
-        case 0x30:  // 0-key
-            requestColorLabel (0);
-            return true;
-
-        case 0x31:  // 1-key
-            requestColorLabel (1);
-            return true;
-
-        case 0x32:  // 2-key
-            requestColorLabel (2);
-            return true;
-
-        case 0x33:  // 3-key
-            requestColorLabel (3);
-            return true;
-
-        case 0x34:  // 4-key
-            requestColorLabel (4);
-            return true;
-
-        case 0x35:  // 5-key
-            requestColorLabel (5);
-            return true;
-        }
+    const int number = steep::shortcut::digit(*event);
+    const auto action = steep::shortcut::photoAction(*event, number);
+    if (action == steep::shortcut::PhotoAction::Rank) {
+        requestRanking(number);
+        return true;
     }
-
-#else
-    else if (!shift && !ctrl && !alt) { // pick/reject flags
-        switch(event->keyval) {
-        case GDK_KEY_p:
-        case GDK_KEY_P:
-            requestPick (1);
-            return true;
-        case GDK_KEY_u:
-        case GDK_KEY_U:
-            requestPick (0);
-            return true;
-        case GDK_KEY_x:
-        case GDK_KEY_X:
-            requestPick (-1);
-            return true;
-        }
+    if (action == steep::shortcut::PhotoAction::Color) {
+        requestColorLabel(number);
+        return true;
     }
-
-    if (!shift && !ctrl && !alt) { // rank
-        switch(event->hardware_keycode) {
-        case 0x13:
-            requestRanking (0);
-            return true;
-
-        case 0x0a:
-            requestRanking (1);
-            return true;
-
-        case 0x0b:
-            requestRanking (2);
-            return true;
-
-        case 0x0c:
-            requestRanking (3);
-            return true;
-
-        case 0x0d:
-            requestRanking (4);
-            return true;
-
-        case 0x0e:
-            requestRanking (5);
-            return true;
-        }
-    } else if (shift && ctrl && !alt) { // color labels
-        switch(event->hardware_keycode) {
-        case 0x13:
-            requestColorLabel (0);
-            return true;
-
-        case 0x0a:
-            requestColorLabel (1);
-            return true;
-
-        case 0x0b:
-            requestColorLabel (2);
-            return true;
-
-        case 0x0c:
-            requestColorLabel (3);
-            return true;
-
-        case 0x0d:
-            requestColorLabel (4);
-            return true;
-
-        case 0x0e:
-            requestColorLabel (5);
-            return true;
-        }
-    }
-
-#endif
 
     return false;
 }
@@ -4842,7 +4786,6 @@ void FileBrowser::applyFilter (const BrowserFilter& filter)
     // remove items not complying the filter from the selection
     bool selchanged = false;
     numFiltered = 0;
-    std::vector<ThumbBrowserEntryBase*> newlyVisibleThumbnailEntries;
     {
         MYWRITERLOCK(l, entryRW);
 
@@ -4854,46 +4797,21 @@ void FileBrowser::applyFilter (const BrowserFilter& filter)
         }
 
         for (size_t i = 0; i < fd.size(); i++) {
-            const bool wasFiltered = fd[i]->filtered;
             const bool passesFilter = filterPassThrough_ || checkFilter(fd[i]);
             fd[i]->filtered = !passesFilter;
-
             if (passesFilter) {
-                numFiltered++;
-                if (wasFiltered) {
-                    newlyVisibleThumbnailEntries.push_back(fd[i]);
-                }
-            } else if (fd[i]->selected) {
-                fd[i]->selected = false;
-                std::vector<ThumbBrowserEntryBase*>::iterator j = std::find(selected.begin(), selected.end(), fd[i]);
-                selected.erase(j);
-
-                if (lastClicked == fd[i]) {
-                    lastClicked = nullptr;
-                }
-
-                selchanged = true;
+                ++numFiltered;
             }
         }
-        if (selected.empty() || (anchor && std::find(selected.begin(), selected.end(), anchor) == selected.end())) {
-            anchor = nullptr;
-        }
+        selchanged = steep::browser::pruneSelection(selected, lastClicked, anchor);
     }
 
     if (selchanged) {
         notifySelectionListener ();
     }
 
-    std::vector<ThumbImageUpdater::Request> newlyVisibleThumbnailRequests;
-    newlyVisibleThumbnailRequests.reserve(newlyVisibleThumbnailEntries.size());
-    for (auto* entry : newlyVisibleThumbnailEntries) {
-        entry->appendQuickThumbnailJob(newlyVisibleThumbnailRequests);
-    }
-
-    if (!newlyVisibleThumbnailRequests.empty()) {
-        thumbImageUpdater->addBatch(newlyVisibleThumbnailRequests);
-    }
-
+    // Passing a filter does not mean a tile is on screen. The draw following
+    // layout requests the entire current viewport, even for partial damage.
     tbl->filterApplied();
     redraw(nullptr, true);
 }
@@ -5338,10 +5256,10 @@ namespace {
 // Auto-cull verdict from the same scene statistics the auto-edit uses.
 // Tolerances are 0-100; higher culls more aggressively. The verdicts are
 // deliberately conservative: only blatant garbage should ever be flagged.
-bool shouldAutoCull (const AutoGradeFeatures& f, int focusTolerance, int exposureTolerance)
+const char* autoCullReason (const AutoGradeFeatures& f, int focusTolerance, int exposureTolerance)
 {
     if (!f.valid) {
-        return false;
+        return nullptr;
     }
 
     const double focusT = focusTolerance / 100.0;
@@ -5350,7 +5268,7 @@ bool shouldAutoCull (const AutoGradeFeatures& f, int focusTolerance, int exposur
     // Blatant failures regardless of tolerance: essentially uniform black or
     // white frames (lens cap, misfire, blown test shot).
     if (f.dynamicRange < 0.045 && (f.medianLuma < 0.04 || f.medianLuma > 0.96)) {
-        return true;
+        return f.medianLuma < 0.04 ? "FILEBROWSER_CULL_BLACK" : "FILEBROWSER_CULL_WHITE";
     }
 
     // Out of focus. Mean gradient conflates smooth composition with blur —
@@ -5361,7 +5279,7 @@ bool shouldAutoCull (const AutoGradeFeatures& f, int focusTolerance, int exposur
     const double strongEdgeThreshold = 0.00002 + 0.00034 * focusT;
     if (f.strongEdgeFraction < strongEdgeThreshold
             && f.edgeDensity < 0.008 + 0.010 * focusT) {
-        return true;
+        return "FILEBROWSER_CULL_SOFT";
     }
 
     // Overexposed: TRUE clipped whites dominating the frame. Bright high-key
@@ -5369,7 +5287,7 @@ bool shouldAutoCull (const AutoGradeFeatures& f, int focusTolerance, int exposur
     // default strictness well over half the frame must be genuinely blown.
     const double clipThreshold = 0.80 - 0.40 * exposureT;
     if (f.clippedFraction > clipThreshold) {
-        return true;
+        return "FILEBROWSER_CULL_HIGHLIGHTS";
     }
 
     // Severely underexposed with nothing bright anywhere and almost no
@@ -5379,10 +5297,10 @@ bool shouldAutoCull (const AutoGradeFeatures& f, int focusTolerance, int exposur
     if (f.medianLuma < underThreshold
             && f.highlightFraction < 0.002
             && f.dynamicRange < 0.10) {
-        return true;
+        return "FILEBROWSER_CULL_DARK";
     }
 
-    return false;
+    return nullptr;
 }
 
 }
@@ -5394,10 +5312,12 @@ void FileBrowser::startAutoCull (int focusTolerance, int exposureTolerance)
     }
 
     struct AutoCullState {
-        std::vector<Thumbnail*> thumbnails;      // refs held for the run
+        std::vector<CullDecision> thumbnails;
+        size_t failed = 0;
+        size_t skipped = 0;
         std::shared_ptr<std::atomic<bool>> cancel;
         std::mutex resultsMutex;
-        std::vector<Thumbnail*> readyRejects;
+        std::vector<CullDecision> readyRejects;
         std::atomic<size_t> analyzed{0};
         std::atomic<bool> analysisFinished{false};
     };
@@ -5411,23 +5331,28 @@ void FileBrowser::startAutoCull (int focusTolerance, int exposureTolerance)
         state->thumbnails.reserve(fd.size());
         for (auto* entry : fd) {
             auto* fileEntry = static_cast<FileBrowserEntry*>(entry);
-            // Already-rejected images need no analysis
-            if (fileEntry->thumbnail && fileEntry->thumbnail->getPick() != -1) {
-                fileEntry->thumbnail->increaseRef();
-                state->thumbnails.push_back(fileEntry->thumbnail);
+            auto* photo = fileEntry->thumbnail;
+            if (!photo || photo->getPick() == -1) {
+                ++state->skipped;
+                continue;
             }
+            photo->increaseRef();
+            state->thumbnails.push_back({
+                std::shared_ptr<Thumbnail>(photo, [](Thumbnail* p) { p->decreaseRef(); }),
+                photo->getPick(), nullptr});
         }
     }
 
     if (state->thumbnails.empty()) {
         tbl->quickActionProgress(M("FILEBROWSER_AUTOCULL"), 0.0);
+        Gtk::MessageDialog empty(M("FILEBROWSER_CULL_NO_ELIGIBLE"), false, Gtk::MESSAGE_INFO);
+        if (auto* parent = dynamic_cast<Gtk::Window*>(get_toplevel())) empty.set_transient_for(*parent);
+        empty.run();
         return;
     }
 
-    // A fresh run replaces the previous undo set
-    for (auto& undo : autoCullUndo_) {
-        undo.first->decreaseRef();
-    }
+    // An empty run must not discard the last set of restorable decisions.
+    autoCullHasReport_ = false;
     autoCullUndo_.clear();
 
     quickActionRunning_ = true;
@@ -5438,19 +5363,22 @@ void FileBrowser::startAutoCull (int focusTolerance, int exposureTolerance)
     }
 
     autoCullDone_ = steep::runBackgroundJoinable([state, focusTolerance, exposureTolerance]() {
-        for (auto* thm : state->thumbnails) {
+        for (auto& item : state->thumbnails) {
             if (state->cancel->load(std::memory_order_acquire)) {
                 break;
             }
 
             try {
-                const AutoGradeFeatures features = analyzeSteepAutoGrade(*thm);
-                if (shouldAutoCull(features, focusTolerance, exposureTolerance)) {
+                const AutoGradeFeatures features = analyzeSteepAutoGrade(*item.photo);
+                if (!features.valid) ++state->failed;
+                item.reason = autoCullReason(features, focusTolerance, exposureTolerance);
+                if (item.reason) {
                     std::lock_guard<std::mutex> lock(state->resultsMutex);
-                    state->readyRejects.push_back(thm);
+                    state->readyRejects.push_back(item);
                 }
             } catch (...) {
-                fileBrowserPerfLog("[autoCull] analysis failed for %s\n", thm->getFileName().c_str());
+                ++state->failed;
+                fileBrowserPerfLog("[autoCull] analysis failed for %s\n", item.photo->getFileName().c_str());
             }
 
             state->analyzed.fetch_add(1, std::memory_order_release);
@@ -5462,7 +5390,10 @@ void FileBrowser::startAutoCull (int focusTolerance, int exposureTolerance)
     autoCullPollConnection_.disconnect();
     autoCullPollConnection_ = Glib::signal_timeout().connect(
         [this, state]() -> bool {
-            std::vector<Thumbnail*> culled;
+            // Read completion before draining. Otherwise the worker could
+            // publish the final rejection between the swap and the check.
+            const bool finished = state->analysisFinished.load(std::memory_order_acquire);
+            std::vector<CullDecision> culled;
             {
                 std::lock_guard<std::mutex> lock(state->resultsMutex);
                 culled.swap(state->readyRejects);
@@ -5472,12 +5403,13 @@ void FileBrowser::startAutoCull (int focusTolerance, int exposureTolerance)
                 if (bppcl) {
                     bppcl->beginBatchPParamsChange(culled.size());
                 }
-                for (auto* thm : culled) {
-                    // Record previous state for undo; the undo list owns a ref
-                    thm->increaseRef();
-                    autoCullUndo_.emplace_back(thm, thm->getPick());
+                for (auto& item : culled) {
+                    auto* thm = item.photo.get();
+                    // A manual change during analysis wins.
+                    if (thm->getPick() != item.previousPick) continue;
                     thm->setPick(-1);
-                    thm->updateCache();
+                    queueThumbnailPersist(thm);
+                    autoCullUndo_.push_back(std::move(item));
                 }
                 if (bppcl) {
                     bppcl->endBatchPParamsChange();
@@ -5494,7 +5426,7 @@ void FileBrowser::startAutoCull (int focusTolerance, int exposureTolerance)
                     state->thumbnails.size()),
                 std::max(0.01, static_cast<double>(analyzed) / state->thumbnails.size()));
 
-            if (!state->analysisFinished.load(std::memory_order_acquire)) {
+            if (!finished) {
                 return true;
             }
 
@@ -5502,10 +5434,17 @@ void FileBrowser::startAutoCull (int focusTolerance, int exposureTolerance)
                 autoCullDone_.get();
             }
 
-            for (auto* thm : state->thumbnails) {
-                thm->decreaseRef();
-            }
+            autoCullReviewed_ = analyzed - state->failed;
+            autoCullFailed_ = state->failed;
+            autoCullSkipped_ = state->skipped;
+            autoCullRejected_ = autoCullUndo_.size();
+            autoCullHasReport_ = true;
             state->thumbnails.clear();
+            std::set<std::string> folders;
+            for (const auto& item : autoCullUndo_) {
+                folders.insert(Glib::path_get_dirname(item.photo->getFileName()));
+            }
+            for (const auto& dir : folders) DirBrowser::folderFlagsChanged().emit(dir);
 
             tbl->quickActionProgress(
                 Glib::ustring::compose(
@@ -5515,47 +5454,186 @@ void FileBrowser::startAutoCull (int focusTolerance, int exposureTolerance)
                 0.0);
             quickActionRunning_ = false;
 
-            // Re-apply so a standing hide-rejects preference takes effect
             applyFilter(filter);
             queue_draw();
+            Glib::signal_idle().connect_once(sigc::mem_fun(*this, &FileBrowser::showAutoCullResults));
             return false;
         },
         60,
         G_PRIORITY_DEFAULT_IDLE);
 }
 
-void FileBrowser::undoAutoCull ()
+void FileBrowser::discardChangedCullDecisions()
 {
-    if (autoCullUndo_.empty()) {
-        return;
-    }
+    // A photographer can unflag or pick a reject directly in the browser.
+    // Do not offer to overwrite that later decision when reopening results.
+    autoCullUndo_.erase(std::remove_if(autoCullUndo_.begin(), autoCullUndo_.end(),
+        [](const CullDecision& item) { return item.photo->getPick() != -1; }), autoCullUndo_.end());
+}
 
-    if (bppcl) {
-        bppcl->beginBatchPParamsChange(autoCullUndo_.size());
-    }
-    for (auto& undo : autoCullUndo_) {
-        undo.first->setPick(undo.second);
-        undo.first->updateCache();
-        undo.first->decreaseRef();
-    }
-    if (bppcl) {
-        bppcl->endBatchPParamsChange();
-    }
+void FileBrowser::restoreCullDecisions(const std::unordered_set<Thumbnail*>* selected)
+{
+    if (quickActionRunning_) return;
+    discardChangedCullDecisions();
+    const auto restore = [selected](const CullDecision& item) {
+        return !selected || selected->count(item.photo.get()) != 0;
+    };
+    const size_t restored = std::count_if(autoCullUndo_.begin(), autoCullUndo_.end(), restore);
+    if (!restored) return;
 
-    const size_t restored = autoCullUndo_.size();
-    autoCullUndo_.clear();
-
+    if (bppcl) bppcl->beginBatchPParamsChange(restored);
+    std::set<std::string> folders;
+    for (const auto& item : autoCullUndo_) {
+        if (!restore(item)) continue;
+        item.photo->setPick(item.previousPick);
+        queueThumbnailPersist(item.photo.get());
+        folders.insert(Glib::path_get_dirname(item.photo->getFileName()));
+    }
+    autoCullUndo_.erase(std::remove_if(autoCullUndo_.begin(), autoCullUndo_.end(), restore),
+                        autoCullUndo_.end());
+    if (bppcl) bppcl->endBatchPParamsChange();
+    for (const auto& dir : folders) DirBrowser::folderFlagsChanged().emit(dir);
     if (tbl) {
         tbl->quickActionProgress(
-            Glib::ustring::compose(
-                "%1: %2",
-                M("FILEBROWSER_AUTOCULL_UNDO"),
-                Glib::ustring::compose(M("FILEBROWSER_AUTOCULL_UNDONE"), restored)),
-            0.0);
+            Glib::ustring::compose(M("FILEBROWSER_AUTOCULL_UNDONE"), restored), 0.0);
     }
-
     applyFilter(filter);
     queue_draw();
+}
+
+void FileBrowser::undoAutoCull ()
+{
+    restoreCullDecisions(nullptr);
+}
+
+void FileBrowser::showAutoCullResults()
+{
+    if (!autoCullHasReport_ || quickActionRunning_) return;
+    discardChangedCullDecisions();
+
+    Gtk::Dialog dialog(M("FILEBROWSER_CULL_TITLE"), true);
+    if (auto* parent = dynamic_cast<Gtk::Window*>(get_toplevel())) dialog.set_transient_for(*parent);
+    auto* content = dialog.get_content_area();
+    content->set_border_width(16);
+    content->set_spacing(10);
+    Gtk::Label summary, details, hint;
+    for (auto* label : {&summary, &details, &hint}) {
+        label->set_halign(Gtk::ALIGN_START);
+        label->set_line_wrap(true);
+        label->set_max_width_chars(80);
+    }
+    summary.set_text(Glib::ustring::compose(M("FILEBROWSER_CULL_SUMMARY"),
+        autoCullReviewed_, autoCullRejected_, autoCullReviewed_ - autoCullRejected_));
+    content->pack_start(summary, Gtk::PACK_SHRINK);
+    if (autoCullSkipped_ || autoCullFailed_) {
+        details.set_text(Glib::ustring::compose(M("FILEBROWSER_CULL_SKIPPED"),
+            autoCullSkipped_, autoCullFailed_));
+        content->pack_start(details, Gtk::PACK_SHRINK);
+    }
+    content->pack_start(hint, Gtk::PACK_SHRINK);
+
+    struct Columns : Gtk::TreeModel::ColumnRecord {
+        Gtk::TreeModelColumn<unsigned int> index;
+        Gtk::TreeModelColumn<Glib::ustring> name, reason, previous, path;
+        Columns() { add(index); add(name); add(reason); add(previous); add(path); }
+    } cols;
+    auto rows = Gtk::ListStore::create(cols);
+    Gtk::TreeView list(rows);
+    list.append_column(M("GENERAL_FILE"), cols.name);
+    list.append_column(M("FILEBROWSER_CULL_REASON"), cols.reason);
+    list.append_column(M("FILEBROWSER_CULL_PRIOR"), cols.previous);
+    list.set_tooltip_column(cols.path.index());
+    list.set_search_column(cols.name.index());
+    list.set_rules_hint(true);
+    auto selection = list.get_selection();
+    selection->set_mode(Gtk::SELECTION_MULTIPLE);
+    Gtk::ScrolledWindow scroll;
+    scroll.set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+    scroll.set_size_request(420, 280);
+    scroll.add(list);
+    Gtk::Box body(Gtk::ORIENTATION_HORIZONTAL, 12);
+    Gtk::Image preview;
+    preview.set_size_request(224, 224);
+    body.pack_start(scroll, Gtk::PACK_EXPAND_WIDGET);
+    body.pack_start(preview, Gtk::PACK_SHRINK);
+    content->pack_start(body, Gtk::PACK_EXPAND_WIDGET);
+
+    auto* restore = dialog.add_button(M("FILEBROWSER_CULL_RESTORE"), Gtk::RESPONSE_APPLY);
+    dialog.add_button(M("GENERAL_CLOSE"), Gtk::RESPONSE_CLOSE);
+    dialog.set_default_response(Gtk::RESPONSE_CLOSE);
+    auto populate = [&]() {
+        rows->clear();
+        for (unsigned i = 0; i < autoCullUndo_.size(); ++i) {
+            const auto& item = autoCullUndo_[i];
+            const auto& path = item.photo->getFileName();
+            auto row = *rows->append();
+            row[cols.index] = i;
+            row[cols.name] = Glib::path_get_basename(path);
+            row[cols.path] = path;
+            row[cols.reason] = M(item.reason);
+            row[cols.previous] = M(item.previousPick > 0 ? "FILEBROWSER_CULL_PICKED" : "FILEBROWSER_CULL_UNFLAGGED");
+        }
+        const bool any = !autoCullUndo_.empty();
+        body.set_visible(any);
+        restore->set_visible(any);
+        restore->set_sensitive(false);
+        if (any) {
+            hint.set_text(Glib::ustring::compose(M("FILEBROWSER_CULL_HINT"), autoCullUndo_.size()));
+        } else {
+            hint.set_text(M(autoCullRejected_ ? "FILEBROWSER_CULL_RESTORED" : "FILEBROWSER_CULL_NONE"));
+        }
+    };
+    // Disk misses are loaded on the IO lane. A new selection or closing
+    // the dialog invalidates the previous request before it can touch GTK.
+    std::shared_ptr<int> previewRequest;
+    const auto showPreview = [&preview](const Glib::RefPtr<Gdk::Pixbuf>& pix) {
+        const double factor = 224.0 / std::max(pix->get_width(), pix->get_height());
+        preview.set(pix->scale_simple(std::max(1, int(pix->get_width()*factor)),
+                                      std::max(1, int(pix->get_height()*factor)), Gdk::INTERP_BILINEAR));
+    };
+    sigc::connection changed = selection->signal_changed().connect([&]() {
+        previewRequest.reset();
+        const auto paths = selection->get_selected_rows();
+        restore->set_sensitive(!paths.empty());
+        preview.clear();
+        if (paths.size() != 1) return;
+        const auto row = rows->get_iter(paths.front());
+        if (!row) return;
+        const unsigned index = (*row)[cols.index];
+        if (index >= autoCullUndo_.size()) return;
+        auto photo = autoCullUndo_[index].photo;
+        double scale = 1.0;
+        if (auto pix = photo->tryGetCachedPixbuf(scale)) {
+            showPreview(pix);
+            return;
+        }
+        previewRequest = std::make_shared<int>(0);
+        std::weak_ptr<int> pending = previewRequest;
+        steep::runBackground([photo, pending, showPreview]() {
+            if (pending.expired()) return;
+            double scale = 1.0;
+            auto pix = photo->tryLoadCachedPreviewPixbuf(224, scale);
+            if (!pix || pending.expired()) return;
+            Glib::signal_idle().connect_once([pending, showPreview, pix]() {
+                if (!pending.expired()) showPreview(pix);
+            });
+        });
+    });
+    dialog.show_all();
+    populate();
+    while (dialog.run() == Gtk::RESPONSE_APPLY) {
+        std::unordered_set<Thumbnail*> chosen;
+        for (const auto& path : selection->get_selected_rows()) {
+            const auto row = rows->get_iter(path);
+            if (!row) continue;
+            const unsigned index = (*row)[cols.index];
+            if (index < autoCullUndo_.size()) chosen.insert(autoCullUndo_[index].photo.get());
+        }
+        restoreCullDecisions(&chosen);
+        populate();
+    }
+    previewRequest.reset();
+    changed.disconnect();
 }
 
 void FileBrowser::pickRequested (std::vector<FileBrowserEntry*> tbe, int pick)
@@ -5580,6 +5658,7 @@ void FileBrowser::pickRequested (std::vector<FileBrowserEntry*> tbe, int pick)
         tbe[i]->startPickAnimation();
     }
 
+    if (pick != -1 && !autoCullUndo_.empty()) discardChangedCullDecisions();
     applyFilter (filter);
     notifyFolderFlags(tbe);
 

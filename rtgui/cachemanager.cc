@@ -35,6 +35,9 @@
 #endif
 
 #include "cachemanager.h"
+#include "albumpreviewcache.h"
+#include "backgroundtasks.h"
+#include "rtengine/aimaskstorage.h"
 
 #include "guiutils.h"
 #include "options.h"
@@ -92,6 +95,12 @@ void CacheManager::init ()
 
     openEntries.clear ();
     baseDir = App::get().options().cacheBaseDir;
+    const auto maskDir = App::get().options().rtSettings.aiMaskCacheDir.raw();
+    if (!maskDir.empty() && !std::getenv("STEEP_AIMASK_NO_DISK_CACHE")) {
+        steep::runBackground([maskDir]() {
+            steep::maskstorage::maintain(maskDir, steep::maskstorage::Action::Prune);
+        });
+    }
     profilesDir_ = Glib::build_filename(baseDir, "profiles");
     imagesDir_ = Glib::build_filename(baseDir, "images");
     embProfilesDir_ = Glib::build_filename(baseDir, "embprofiles");
@@ -323,8 +332,13 @@ void CacheManager::closeCache () const
 
 void CacheManager::clearAll () const
 {
+    steep::AlbumPreviewCache::shared(App::get().options().cacheBaseDir.raw()).clear();
     MyMutex::MyLock lock (mutex);
 
+    const auto maskDir = App::get().options().rtSettings.aiMaskCacheDir.raw();
+    steep::runBackground([maskDir]() {
+        steep::maskstorage::maintain(maskDir, steep::maskstorage::Action::Clear);
+    });
     for (const auto& cacheDir : cacheDirs) {
         deleteDir (cacheDir);
     }
@@ -333,6 +347,7 @@ void CacheManager::clearAll () const
 
 void CacheManager::clearImages () const
 {
+    steep::AlbumPreviewCache::shared(App::get().options().cacheBaseDir.raw()).clear();
     MyMutex::MyLock lock (mutex);
 
     deleteDir ("data");
@@ -344,6 +359,7 @@ void CacheManager::clearImages () const
 
 void CacheManager::clearProfiles () const
 {
+    steep::AlbumPreviewCache::shared(App::get().options().cacheBaseDir.raw()).clear();
     MyMutex::MyLock lock (mutex);
 
     deleteDir ("profiles");

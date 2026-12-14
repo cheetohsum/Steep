@@ -37,6 +37,7 @@
 #include "zoompanel.h"
 
 class ImageAreaPanel;
+class MaskDisplay;
 
 class ImageArea final :
     public Gtk::DrawingArea,
@@ -108,6 +109,7 @@ protected:
     steep::motion::Handle switchFade_;
     CropWindow* createDetailWindow_(int x, int y, int w, int h);
 public:
+    std::shared_ptr<MaskDisplay> maskDisplay;
     CropWindow* mainCropWindow;
     CropWindow* flawnOverWindow;
     ZoomPanel* zoomPanel;

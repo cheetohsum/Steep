@@ -17,6 +17,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "splash.h"
+#include "buildidentity.h"
 
 #include <glib/gstdio.h>
 
@@ -113,37 +114,35 @@ Splash::Splash (Gtk::Window& parent, bool modal) : Gtk::Dialog(M("GENERAL_ABOUT"
     nb->append_page (*splashImage,  M("ABOUT_TAB_SPLASH"));
     splashImage->show ();
 
-    // Tab 2: the information about the current version
-    std::string buildFileName = Glib::build_filename (App::get().creditsPath(), "AboutThisBuild.txt");
-
-    if ( Glib::file_test(buildFileName, (Glib::FILE_TEST_EXISTS)) ) {
-        FILE *f = g_fopen (buildFileName.c_str (), "rt");
-
-        if (f != nullptr) {
-            char* buffer = new char[1024];
-            std::ostringstream ostr;
-
-            while (fgets (buffer, 1024, f)) {
-                ostr << buffer;
-            }
-
-            delete [] buffer;
-            fclose (f);
-
-            Glib::RefPtr<Gtk::TextBuffer> textBuffer = Gtk::TextBuffer::create();
-            textBuffer->set_text((Glib::ustring)(ostr.str()));
-
-            Gtk::ScrolledWindow *buildSW = Gtk::manage (new Gtk::ScrolledWindow());
-            Gtk::TextView *buildTV = Gtk::manage (new Gtk::TextView (textBuffer));
-            // Monospace via themes/common/widgets.css (#AboutBuildText)
-            buildTV->set_name("AboutBuildText");
-            buildTV->set_editable(false);
-            buildTV->set_left_margin (10);
-            buildTV->set_right_margin (5);
-            buildSW->add(*buildTV);
-            nb->append_page (*buildSW, M("ABOUT_TAB_BUILD"));
+    // Use the running binary even if a different package's text file is nearby.
+    auto diagnostics = steep::buildDiagnostics(App::get().argv0());
+    const auto manifest = Glib::build_filename(App::get().creditsPath(), "AboutThisBuild.txt");
+    gchar* contents = nullptr;
+    if (g_file_get_contents(manifest.c_str(), &contents, nullptr, nullptr)) {
+        const std::string info(contents);
+        g_free(contents);
+        const auto details = info.find("Commit date:");
+        if (details != std::string::npos && info.find("Commit: " + steep::buildRevision().raw()) != std::string::npos) {
+            diagnostics += info.substr(details);
         }
     }
+    auto buildBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
+    auto buildSW = Gtk::manage(new Gtk::ScrolledWindow());
+    auto buildTV = Gtk::manage(new Gtk::TextView());
+    buildTV->get_buffer()->set_text(diagnostics);
+    buildTV->set_name("AboutBuildText");
+    buildTV->set_editable(false);
+    buildTV->set_left_margin(10);
+    buildTV->set_right_margin(5);
+    buildSW->add(*buildTV);
+    buildBox->pack_start(*buildSW, Gtk::PACK_EXPAND_WIDGET);
+    auto copy = Gtk::manage(new Gtk::Button(M("ABOUT_COPY_DIAGNOSTICS")));
+    copy->set_halign(Gtk::ALIGN_END);
+    copy->signal_clicked().connect([diagnostics]() {
+        Gtk::Clipboard::get()->set_text(diagnostics);
+    });
+    buildBox->pack_start(*copy, Gtk::PACK_SHRINK);
+    nb->append_page(*buildBox, M("ABOUT_TAB_BUILD"));
 
     // Tab 3: the credits
     std::string creditsFileName = Glib::build_filename (App::get().creditsPath(), "AUTHORS.txt");

@@ -21,11 +21,13 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <functional>
 
 #include "rtengine/rt_math.h"
 
 #include <gtkmm.h>
 #include "rtwindow.h"
+#include "buildidentity.h"
 #include "guiutils.h"
 #include "motion.h"
 #include "cachemanager.h"
@@ -42,6 +44,8 @@
 #include "batchqueueentry.h"
 #include "editorpanel.h"
 #include "filepanel.h"
+#include "dirbrowser.h"
+#include "dircleanupwindow.h"
 #include "filecatalog.h"
 #include "filebrowser.h"
 #include "indclippedpanel.h"
@@ -63,9 +67,8 @@
 #include "rtengine/leanwindows.h"
 #endif
 
-// Startup splash: shortest time it stays up, and how long it takes to leave.
-static const double STARTUP_MIN_SECONDS = 0.7;
-static const double STARTUP_EXIT_SECONDS = 0.3;
+// A fallback deadline, never a minimum wait for a responsive workspace.
+static constexpr double STARTUP_EXIT_SECONDS = 0.14;
 
 Glib::RefPtr<Gtk::CssProvider> cssForced;
 Glib::RefPtr<Gtk::CssProvider> cssRT;
@@ -782,269 +785,96 @@ RTWindow::RTWindow ()
 
         startupAnimActive_ = true; // active immediately so first draw shows the overlay
 
-        startupOverlay_->signal_draw ().connect (
-            [this](const Cairo::RefPtr<Cairo::Context>& cr) -> bool {
-                if (!startupAnimActive_) return false;
+        startupOverlay_->add_events(Gdk::BUTTON_PRESS_MASK);
+        auto dismiss = [this]() {
+            if (!startupAnimActive_) {
+                return false;
+            }
+            startupAnimActive_ = false;
+            startupOverlay_->set_no_show_all(true);
+            startupOverlay_->hide();
+            return true;
+        };
+        startupOverlay_->signal_button_press_event().connect(
+            [dismiss](GdkEventButton*) { return dismiss(); }, false);
+        signal_key_press_event().connect([dismiss](GdkEventKey* key) {
+            const bool wasVisible = dismiss();
+            return wasVisible && key->keyval == GDK_KEY_Escape;
+        }, false);
 
-                const int w = startupOverlay_->get_allocated_width ();
-                const int h = startupOverlay_->get_allocated_height ();
-                const double t = startupAnimTime_;
-
-                // ~2.9 s on the frame clock. A starburst opens behind the
-                // mark, three arches draw themselves in, a satellite rides an
-                // orbit round the mark while a band of light sweeps across,
-                // the wordmark rises letter by letter over a rule, and then
-                // the whole composition drifts toward the viewer and fades.
-                const auto clamp01 = [](double v) { return std::max(0.0, std::min(1.0, v)); };
-                const auto easeOut = [](double p) { return 1.0 - std::pow(1.0 - p, 3.0); };
-                const auto easeInOut = [](double p) { return p < 0.5 ? 4 * p * p * p : 1 - std::pow(-2 * p + 2, 3) / 2; };
-                const auto phase = [&](double from, double to) { return clamp01((t - from) / (to - from)); };
-
-                // The exit starts when the window is ready (see on_realize),
-                // not at a fixed point of the choreography.
-                const double exitP = easeInOut(phase(startupExitAt_, startupExitAt_ + STARTUP_EXIT_SECONDS));
-                const double opacity = 1.0 - exitP;
-
-                if (opacity <= 0.001) {
+        auto word = startupOverlay_->create_pango_layout("S T E E P");
+        startupOverlay_->signal_draw().connect(
+            [this, word, lastSize = 0](const Cairo::RefPtr<Cairo::Context>& cr) mutable -> bool {
+                if (!startupAnimActive_ || steep::motion::reduceMotion()) {
                     return false;
                 }
-
-                const Gdk::RGBA bg = themeColor(*this, "steep_surface_1", Gdk::RGBA("#14171f"));
-                const Gdk::RGBA accent = themeColor(*this, "steep_accent", Gdk::RGBA("#d6a650"));
-                const Gdk::RGBA ink = themeColor(*this, "steep_text_hi", Gdk::RGBA("#ccd4e0"));
-                const Gdk::RGBA dim = themeColor(*this, "steep_text_dim", Gdk::RGBA("#8a92a1"));
-                const auto setRgba = [&](const Gdk::RGBA& c, double a) {
-                    cr->set_source_rgba(c.get_red(), c.get_green(), c.get_blue(), a);
+                const int w = startupOverlay_->get_allocated_width();
+                const int h = startupOverlay_->get_allocated_height();
+                const double t = startupAnimTime_;
+                const auto smooth = [](double p) {
+                    p = std::max(0., std::min(1., p));
+                    return p*p*(3. - 2.*p);
                 };
-
-                cr->set_source_rgba(bg.get_red(), bg.get_green(), bg.get_blue(), opacity);
-                cr->paint();
-
-                const double cx = w * 0.5;
-                const double cy = h * 0.5;
-                const double unit = std::max(150.0, std::min(280.0, std::min(w, h) * 0.22));
-                const double baseY = cy + unit * 0.55;
-                // The mark sits in the middle of the innermost arch, clear of its dome.
-                const double markY = baseY - unit * 0.58;
-
-                // A soft pool of light behind everything, brightening as the
-                // mark arrives.
-                {
-                    const double bloom = easeOut(phase(0.3, 1.4));
-                    auto pool = Cairo::RadialGradient::create(cx, markY, 0, cx, markY, unit * 1.6);
-                    pool->add_color_stop_rgba(0.0, accent.get_red(), accent.get_green(), accent.get_blue(), 0.10 * bloom * opacity);
-                    pool->add_color_stop_rgba(1.0, accent.get_red(), accent.get_green(), accent.get_blue(), 0.0);
-                    cr->set_source(pool);
-                    cr->paint();
-                }
-
-                // The exit: a slow drift toward the viewer, and a lift.
+                const double alpha = 1. - smooth((t - startupExitAt_) / STARTUP_EXIT_SECONDS);
+                const double u = std::min(248., .30 * std::min(w, h));
+                const auto color = [&](const Gdk::RGBA& c, double opacity) {
+                    cr->set_source_rgba(c.get_red(), c.get_green(), c.get_blue(), opacity * alpha);
+                };
+                const auto accent = themeColor(*this, "steep_accent", Gdk::RGBA("#d6a650"));
+                const auto ink = themeColor(*this, "steep_text_hi", Gdk::RGBA("#ccd4e0"));
                 cr->save();
-                const double zoom = 1.0 + 0.05 * exitP;
-                cr->translate(cx, cy - 10.0 * exitP);
-                cr->scale(zoom, zoom);
-                cr->translate(-cx, -cy);
-
-                // Starburst: fine rays opening out from behind the mark,
-                // turning slowly the whole time.
-                {
-                    const double open = easeOut(phase(0.0, 1.3));
-                    const int rays = 56;
-                    const double inner = unit * 0.42;
-                    const double outer = inner + unit * 0.9 * open;
-                    cr->set_line_width(1.0);
-                    cr->set_line_cap(Cairo::LINE_CAP_ROUND);
-
-                    for (int i = 0; i < rays; ++i) {
-                        const double a = 2.0 * M_PI * i / rays + 0.12 * t;
-                        const double len = (i % 2 == 0) ? 1.0 : 0.62;
-                        setRgba(accent, opacity * open * (i % 2 == 0 ? 0.13 : 0.07));
-                        cr->move_to(cx + std::cos(a) * inner, markY + std::sin(a) * inner);
-                        cr->line_to(cx + std::cos(a) * (inner + (outer - inner) * len),
-                                    markY + std::sin(a) * (inner + (outer - inner) * len));
-                        cr->stroke();
-                    }
-                }
-
-                // Arches: the Atelier container shape, nested.
-                const auto archPath = [&](double aw, double ah) {
-                    const double r = aw / 2.0;
-                    cr->begin_new_path();
-                    cr->move_to(cx - r, baseY);
-                    cr->line_to(cx - r, baseY - (ah - r));
-                    cr->arc(cx, baseY - (ah - r), r, M_PI, 2 * M_PI);
-                    cr->line_to(cx + r, baseY);
-                };
-
+                color(themeColor(*this, "steep_surface_1", Gdk::RGBA("#14171f")), 1.);
+                cr->paint();
+                cr->translate(w*.5, h*.5);
+                // One continuous pen motion. The quiet inner arches stay put.
                 for (int i = 0; i < 3; ++i) {
-                    const double aw = unit * (1.25 - 0.22 * i);
-                    const double ah = unit * (1.55 - 0.22 * i);
-                    const double r = aw / 2.0;
-                    const double length = 2.0 * (ah - r) + M_PI * r;
-                    const double drawn = easeInOut(phase(0.15 + 0.18 * i, 1.15 + 0.18 * i));
-
-                    if (drawn <= 0.0) {
-                        continue;
-                    }
-
-                    archPath(aw, ah);
-                    const std::vector<double> dash = {length * drawn, length};
-                    cr->set_dash(dash, 0.0);
-                    cr->set_line_width(i == 0 ? 1.8 : 1.1);
-                    cr->set_line_cap(Cairo::LINE_CAP_ROUND);
-                    setRgba(accent, opacity * (0.9 - 0.25 * i));
-                    cr->stroke();
-                    cr->unset_dash();
-
-                    // A bright bead running at the tip of the line as it draws.
-                    if (drawn < 1.0) {
-                        archPath(aw, ah);
-                        const std::vector<double> bead = {0.0, length * drawn, 0.001, length * 2};
-                        cr->set_dash(bead, 0.0);
-                        cr->set_line_width(i == 0 ? 5.0 : 3.5);
-                        setRgba(accent, opacity * 0.9 * std::sin(drawn * M_PI));
-                        cr->stroke();
-                        cr->unset_dash();
-                    }
-                }
-
-                // Band of light sweeping left to right inside the outer arch.
-                {
-                    const double sweep = easeInOut(phase(0.8, 2.0));
-
-                    if (sweep > 0.0 && sweep < 1.0) {
-                        const double sx = cx - unit * 1.1 + sweep * unit * 2.2;
-                        auto light = Cairo::LinearGradient::create(sx - unit * 0.4, 0, sx + unit * 0.4, 0);
-                        light->add_color_stop_rgba(0.0, accent.get_red(), accent.get_green(), accent.get_blue(), 0.0);
-                        light->add_color_stop_rgba(0.5, accent.get_red(), accent.get_green(), accent.get_blue(),
-                                                   0.12 * opacity * std::sin(sweep * M_PI));
-                        light->add_color_stop_rgba(1.0, accent.get_red(), accent.get_green(), accent.get_blue(), 0.0);
-                        archPath(unit * 1.25, unit * 1.55);
-                        cr->close_path();
-                        cr->set_source(light);
-                        cr->fill();
-                    }
-                }
-
-                // Orbit: a thin ellipse round the mark with a satellite on it.
-                {
-                    const double ring = easeOut(phase(0.55, 1.35));
-
-                    if (ring > 0.0) {
-                        const double rx = unit * 0.34, ry = unit * 0.12;   // inside the innermost arch
-                        const double tilt = -0.32;
-                        cr->save();
-                        cr->translate(cx, markY);
-                        cr->rotate(tilt);
-                        cr->scale(rx, ry);
-                        cr->begin_new_path();
-                        cr->arc(0, 0, 1.0, 0, 2 * M_PI * ring);
-                        cr->restore();
-                        cr->set_line_width(0.9);
-                        setRgba(dim, opacity * 0.55);
-                        cr->stroke();
-
-                        // Starts on the left, clear of the mark fading in at the
-                        // centre, and comes to rest on the right.
-                        const double a = M_PI + 2.0 * M_PI * easeInOut(phase(0.7, 2.3)) * 1.5;
-                        const double ex = std::cos(a) * rx, ey = std::sin(a) * ry;
-                        const double px = cx + ex * std::cos(tilt) - ey * std::sin(tilt);
-                        const double py = markY + ex * std::sin(tilt) + ey * std::cos(tilt);
-                        auto glow = Cairo::RadialGradient::create(px, py, 0, px, py, 9);
-                        glow->add_color_stop_rgba(0.0, accent.get_red(), accent.get_green(), accent.get_blue(), opacity * ring * 0.9);
-                        glow->add_color_stop_rgba(1.0, accent.get_red(), accent.get_green(), accent.get_blue(), 0.0);
-                        cr->set_source(glow);
-                        cr->arc(px, py, 9, 0, 2 * M_PI);
-                        cr->fill();
-                        setRgba(ink, opacity * ring);
-                        cr->arc(px, py, 2.2, 0, 2 * M_PI);
-                        cr->fill();
-                    }
-                }
-
-                // The mark: fades in and settles from slightly large.
-                const double markP = easeOut(phase(0.5, 1.4));
-
-                if (logoSurface_ && markP > 0.0) {
-                    const double logoW = logoSurface_->get_width();
-                    const double logoH = logoSurface_->get_height();
-                    const double target = unit * 0.5 * (1.1 - 0.1 * markP);
-                    const double s = target / std::max(logoW, logoH);
+                    const double r = (.46 - .065*i) * u;
+                    const double leg = .45*u;
+                    const double length = 2*leg + M_PI*r;
+                    const double p = i ? 1. : .10 + .90*smooth(t/.22);
                     cr->save();
-                    cr->translate(cx - logoW * s * 0.5, markY - logoH * s * 0.5 + 8.0 * (1.0 - markP));
-                    cr->scale(s, s);
-                    cr->set_source(logoSurface_, 0, 0);
-                    cr->paint_with_alpha(opacity * markP);
+                    cr->move_to(-r, .20*u);
+                    cr->line_to(-r, -.25*u);
+                    cr->arc(0, -.25*u, r, M_PI, 2*M_PI);
+                    cr->line_to(r, .20*u);
+                    if (!i) {
+                        cr->set_dash(std::vector<double>{length*p, length+1.}, 0.);
+                    }
+                    cr->set_line_width(i ? 1. : 1.7);
+                    color(accent, i ? .30*smooth(t/.22) : .90);
+                    cr->stroke();
                     cr->restore();
                 }
-
-                // Wordmark: each letter rises into place in turn while the
-                // tracking closes in.
-                const double wordP = easeOut(phase(0.95, 1.85));
-
-                if (wordP > 0.0) {
-                    static const char* const letters[] = {"S", "T", "E", "E", "P"};
+                if (t > .22 && t < .42) {
+                    const double p = smooth((t-.22)/.20);
+                    const double a = M_PI*(1.+p);
+                    color(ink, std::sin(M_PI*p));
+                    cr->arc(.46*u*std::cos(a), u*(-.25+.46*std::sin(a)), 2.8, 0, 2*M_PI);
+                    cr->fill();
+                }
+                if (logoSurface_) {
+                    cr->save();
+                    const double scale = .42*u / std::max(logoSurface_->get_width(),logoSurface_->get_height());
+                    cr->translate(-logoSurface_->get_width()*scale*.5, -.13*u-logoSurface_->get_height()*scale*.5);
+                    cr->scale(scale, scale);
+                    cr->set_source(logoSurface_, 0, 0);
+                    cr->paint_with_alpha(alpha);
+                    cr->restore();
+                }
+                const int size = std::max(9, int(u*.12));
+                if (size != lastSize) {
                     Pango::FontDescription font;
                     font.set_family("Michroma, Jost, sans-serif");
-                    font.set_size(static_cast<int>(unit * 0.11) * PANGO_SCALE);
-                    const double tracking = unit * (0.09 + 0.10 * (1.0 - wordP));
-                    std::vector<Glib::RefPtr<Pango::Layout>> layouts;
-                    double total = 0.0;
-                    int th = 0;
-
-                    for (const char* letter : letters) {
-                        auto layout = Pango::Layout::create(cr);
-                        layout->set_font_description(font);
-                        layout->set_text(letter);
-                        int lw, lh;
-                        layout->get_pixel_size(lw, lh);
-                        th = std::max(th, lh);
-                        total += lw;
-                        layouts.push_back(layout);
-                    }
-
-                    total += tracking * (layouts.size() - 1);
-                    double x = cx - total * 0.5;
-                    const double textY = baseY + unit * 0.12;
-
-                    for (size_t i = 0; i < layouts.size(); ++i) {
-                        const double lp = easeOut(phase(0.95 + 0.09 * i, 1.55 + 0.09 * i));
-                        int lw, lh;
-                        layouts[i]->get_pixel_size(lw, lh);
-                        cr->move_to(x, textY + 10.0 * (1.0 - lp));
-                        setRgba(ink, opacity * lp);
-                        layouts[i]->show_in_cairo_context(cr);
-                        x += lw + tracking;
-                    }
-
-                    // A fine rule under the wordmark, drawn out from the
-                    // centre, with a small diamond at each end.
-                    const double ruleP = easeInOut(phase(1.35, 2.0));
-
-                    if (ruleP > 0.0) {
-                        const double rule = unit * 0.55 * ruleP;
-                        const double ry = std::round(textY + th + 12) + 0.5;
-                        setRgba(dim, opacity * 0.7);
-                        cr->set_line_width(1.0);
-                        cr->move_to(cx - rule, ry);
-                        cr->line_to(cx + rule, ry);
-                        cr->stroke();
-
-                        for (const double ex : {cx - rule, cx + rule}) {
-                            const double d = 3.0 * ruleP;
-                            setRgba(accent, opacity * ruleP);
-                            cr->move_to(ex, ry - d);
-                            cr->line_to(ex + d, ry);
-                            cr->line_to(ex, ry + d);
-                            cr->line_to(ex - d, ry);
-                            cr->close_path();
-                            cr->fill();
-                        }
-                    }
+                    font.set_absolute_size(size * PANGO_SCALE);
+                    word->set_font_description(font);
+                    lastSize = size;
                 }
-
+                int tw, th;
+                word->get_pixel_size(tw, th);
+                color(ink, 1.);
+                cr->move_to(-tw*.5, .43*u-th*.5);
+                word->show_in_cairo_context(cr);
                 cr->restore();
-
                 return true;
             }, false);
 
@@ -1065,122 +895,15 @@ RTWindow::RTWindow ()
         optionsBtn->set_name ("OptionsMenuButton");
         optionsBtn->set_relief (Gtk::RELIEF_NONE);
         optionsBtn->set_image (*Gtk::manage (new RTImage ("steep-logo", Gtk::ICON_SIZE_LARGE_TOOLBAR)));
-        optionsBtn->set_tooltip_markup (M ("MAIN_BUTTON_PREFERENCES"));
-
-        Gtk::Popover* optionsPopover = Gtk::manage (new Gtk::Popover ());
-        optionsPopover->set_name ("OptionsPopover");
-        Gtk::Box* optionsBox = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_VERTICAL, 2));
-        optionsBox->set_margin_top (8);
-        optionsBox->set_margin_bottom (8);
-        optionsBox->set_margin_start (10);
-        optionsBox->set_margin_end (10);
-
-        Gtk::Button* menuHelpBtn = Gtk::manage (new Gtk::Button ());
-        {
-            Gtk::Box* hbox = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
-            hbox->pack_start (*Gtk::manage (new RTImage ("questionmark", Gtk::ICON_SIZE_LARGE_TOOLBAR)), false, false);
-            hbox->pack_start (*Gtk::manage (new Gtk::Label (M ("GENERAL_HELP"))), false, false);
-            menuHelpBtn->add (*hbox);
-        }
-        menuHelpBtn->set_relief (Gtk::RELIEF_NONE);
-        menuHelpBtn->signal_clicked().connect ([this, optionsPopover]() {
-            optionsPopover->popdown();
-            showRawPedia();
-        });
-
-        Gtk::Button* menuIccBtn = Gtk::manage (new Gtk::Button ());
-        {
-            Gtk::Box* hbox = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
-            hbox->pack_start (*Gtk::manage (new RTImage ("gamut-plus", Gtk::ICON_SIZE_LARGE_TOOLBAR)), false, false);
-            hbox->pack_start (*Gtk::manage (new Gtk::Label (M ("MAIN_BUTTON_ICCPROFCREATOR"))), false, false);
-            menuIccBtn->add (*hbox);
-        }
-        menuIccBtn->set_relief (Gtk::RELIEF_NONE);
-        menuIccBtn->signal_clicked().connect ([this, optionsPopover]() {
-            optionsPopover->popdown();
-            showICCProfileCreator();
-        });
-
-        Gtk::Button* menuPrefsBtn = Gtk::manage (new Gtk::Button ());
-        {
-            Gtk::Box* hbox = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
-            hbox->pack_start (*Gtk::manage (new RTImage ("preferences", Gtk::ICON_SIZE_LARGE_TOOLBAR)), false, false);
-            hbox->pack_start (*Gtk::manage (new Gtk::Label (M ("MAIN_BUTTON_PREFERENCES"))), false, false);
-            menuPrefsBtn->add (*hbox);
-        }
-        menuPrefsBtn->set_relief (Gtk::RELIEF_NONE);
-        menuPrefsBtn->signal_clicked().connect ([this, optionsPopover]() {
-            optionsPopover->popdown();
-            showPreferences();
-        });
-
-        Gtk::Separator* menuSep1 = Gtk::manage (new Gtk::Separator (Gtk::ORIENTATION_HORIZONTAL));
-
-        Gtk::Button* menuNavBtn = Gtk::manage (new Gtk::Button ());
-        {
-            Gtk::Box* hbox = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
-            hbox->pack_start (*Gtk::manage (new RTImage ("color-picker", Gtk::ICON_SIZE_LARGE_TOOLBAR)), false, false);
-            hbox->pack_start (*Gtk::manage (new Gtk::Label (M ("MAIN_MENU_NAVIGATOR"))), false, false);
-            menuNavBtn->add (*hbox);
-        }
-        menuNavBtn->set_relief (Gtk::RELIEF_NONE);
-        menuNavBtn->signal_clicked().connect ([this, optionsPopover]() {
-            optionsPopover->popdown();
-            EditorPanel* ep = getActiveEditorPanel();
-            if (ep) {
-                ep->showNavigatorDialog();
-            }
-        });
-
-        Gtk::Button* menuHistBtn = Gtk::manage (new Gtk::Button ());
-        {
-            Gtk::Box* hbox = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
-            hbox->pack_start (*Gtk::manage (new RTImage ("undo", Gtk::ICON_SIZE_LARGE_TOOLBAR)), false, false);
-            hbox->pack_start (*Gtk::manage (new Gtk::Label (M ("MAIN_MENU_HISTORY"))), false, false);
-            menuHistBtn->add (*hbox);
-        }
-        menuHistBtn->set_relief (Gtk::RELIEF_NONE);
-        menuHistBtn->signal_clicked().connect ([this, optionsPopover]() {
-            optionsPopover->popdown();
-            EditorPanel* ep = getActiveEditorPanel();
-            if (ep) {
-                ep->showHistoryDialog();
-            }
-        });
-
-        Gtk::Separator* menuSep2 = Gtk::manage (new Gtk::Separator (Gtk::ORIENTATION_HORIZONTAL));
-
-        Gtk::Box* bgColorRow = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
-        bgColorRow->set_margin_start (4);
-        bgColorRow->set_margin_end (4);
-        Gtk::Label* bgColorLabel = Gtk::manage (new Gtk::Label (M ("MAIN_MENU_PREVIEW_BG")));
-        bgColorCombo = Gtk::manage (new Gtk::ComboBoxText ());
-        bgColorCombo->append (M ("MAIN_MENU_PREVIEW_BG_THEME"));
-        bgColorCombo->append (M ("MAIN_MENU_PREVIEW_BG_BLACK"));
-        bgColorCombo->append (M ("MAIN_MENU_PREVIEW_BG_GREY"));
-        bgColorCombo->append (M ("MAIN_MENU_PREVIEW_BG_WHITE"));
-        bgColorCombo->set_active (0);
-        bgColorRow->pack_start (*bgColorLabel, false, false);
-        bgColorRow->pack_end (*bgColorCombo, false, false);
-
-        bgColorCombo->signal_changed().connect ([this]() {
-            EditorPanel* ep = getActiveEditorPanel();
-            if (!ep) return;
-            PreviewModePanel* pmp = ep->getPreviewModePanel();
-            if (!pmp) return;
-            // Combo order: Theme(0), Black(1), Grey(2), White(3)
-            // Internal order: Theme=0, Black=1, White=2, Grey=3
-            const int comboToInternal[] = {0, 1, 3, 2};
-            int idx = bgColorCombo->get_active_row_number();
-            if (idx >= 0 && idx < 4) {
-                pmp->setBackColor(comboToInternal[idx]);
-            }
-        });
-
-        Gtk::Separator* menuSep3 = Gtk::manage (new Gtk::Separator (Gtk::ORIENTATION_HORIZONTAL));
+        optionsBtn->set_tooltip_text(M("MAIN_MENU_TOOLTIP"));
+        auto* optionsPopover = Gtk::manage(new Gtk::Popover());
+        optionsPopover->set_name("OptionsPopover");
+        auto* optionsBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
+        const auto syncing = std::make_shared<bool>(false);
 
         chkFocusMask = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_FOCUSMASK")));
-        chkFocusMask->signal_toggled().connect ([this]() {
+        chkFocusMask->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             IndicateClippedPanel* icp = ep->getIndicateClippedPanel();
@@ -1188,7 +911,8 @@ RTWindow::RTWindow ()
         });
 
         chkSharpMask = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_SHARPMASK")));
-        chkSharpMask->signal_toggled().connect ([this]() {
+        chkSharpMask->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             IndicateClippedPanel* icp = ep->getIndicateClippedPanel();
@@ -1196,7 +920,8 @@ RTWindow::RTWindow ()
         });
 
         chkClippedShadows = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_CLIPPED_SHADOWS")));
-        chkClippedShadows->signal_toggled().connect ([this]() {
+        chkClippedShadows->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             IndicateClippedPanel* icp = ep->getIndicateClippedPanel();
@@ -1204,7 +929,8 @@ RTWindow::RTWindow ()
         });
 
         chkClippedHighlights = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_CLIPPED_HIGHLIGHTS")));
-        chkClippedHighlights->signal_toggled().connect ([this]() {
+        chkClippedHighlights->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             IndicateClippedPanel* icp = ep->getIndicateClippedPanel();
@@ -1212,7 +938,8 @@ RTWindow::RTWindow ()
         });
 
         chkHistogramProfile = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_HISTOGRAM_PROFILE")));
-        chkHistogramProfile->signal_toggled().connect ([this]() {
+        chkHistogramProfile->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             Gtk::ToggleButton* tb = ep->getToggleHistogramProfile();
@@ -1221,93 +948,37 @@ RTWindow::RTWindow ()
             }
         });
 
-        optionsPopover->signal_show().connect ([this]() {
-            EditorPanel* ep = getActiveEditorPanel();
-            if (!ep) {
-                return;
-            }
-            PreviewModePanel* pmp = ep->getPreviewModePanel();
-            if (pmp) {
-                // Internal order: Theme=0, Black=1, White=2, Grey=3
-                // Combo order: Theme(0), Black(1), Grey(2), White(3)
-                const int internalToCombo[] = {0, 1, 3, 2};
-                int bc = pmp->GetbackColor();
-                if (bc >= 0 && bc < 4) {
-                    bgColorCombo->set_active(internalToCombo[bc]);
-                }
-            }
-            IndicateClippedPanel* icp = ep->getIndicateClippedPanel();
-            if (icp) {
-                chkFocusMask->set_active(icp->showFocusMask());
-                chkSharpMask->set_active(icp->showSharpMask());
-                chkClippedShadows->set_active(icp->showClippedShadows());
-                chkClippedHighlights->set_active(icp->showClippedHighlights());
-            }
-            Gtk::ToggleButton* tb = ep->getToggleHistogramProfile();
-            if (tb) {
-                chkHistogramProfile->set_active(tb->get_active());
-            }
-
-            // Sync preview channel checkboxes
-            if (pmp) {
-                chkPreviewR->set_active(pmp->showR());
-                chkPreviewG->set_active(pmp->showG());
-                chkPreviewB->set_active(pmp->showB());
-                chkPreviewL->set_active(pmp->showL());
-            }
-
-            // Sync color management controls
-            intentCombo->set_active(ep->getRenderingIntent());
-
-#if !defined(__APPLE__)
-            // Repopulate profile combo
-            profileCombo->remove_all();
-            int profileCount = ep->getMonitorProfileCount();
-            for (int i = 0; i < profileCount; i++) {
-                profileCombo->append(ep->getMonitorProfileName(i));
-            }
-            profileCombo->set_active(ep->getMonitorProfileIndex());
-#endif
-
-            chkSoftProof->set_active(ep->getSoftProofing());
-            chkGamutCheck->set_active(ep->getGamutCheck());
-        });
-
-        // -- Preview Channel section --
-        Gtk::Separator* menuSep4 = Gtk::manage (new Gtk::Separator (Gtk::ORIENTATION_HORIZONTAL));
-
-        Gtk::Label* previewChannelLabel = Gtk::manage (new Gtk::Label ());
-        previewChannelLabel->set_markup ("<b>" + M ("MAIN_MENU_PREVIEW_CHANNEL") + "</b>");
-        previewChannelLabel->set_halign (Gtk::ALIGN_START);
-        previewChannelLabel->set_margin_start (4);
-
         chkPreviewR = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_PREVIEW_RED")));
         chkPreviewG = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_PREVIEW_GREEN")));
         chkPreviewB = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_PREVIEW_BLUE")));
         chkPreviewL = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_PREVIEW_LUMINOSITY")));
 
-        chkPreviewR->signal_toggled().connect ([this]() {
+        chkPreviewR->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             PreviewModePanel* pmp = ep->getPreviewModePanel();
             if (!pmp) return;
             if (pmp->showR() != chkPreviewR->get_active()) pmp->toggleR();
         });
-        chkPreviewG->signal_toggled().connect ([this]() {
+        chkPreviewG->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             PreviewModePanel* pmp = ep->getPreviewModePanel();
             if (!pmp) return;
             if (pmp->showG() != chkPreviewG->get_active()) pmp->toggleG();
         });
-        chkPreviewB->signal_toggled().connect ([this]() {
+        chkPreviewB->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             PreviewModePanel* pmp = ep->getPreviewModePanel();
             if (!pmp) return;
             if (pmp->showB() != chkPreviewB->get_active()) pmp->toggleB();
         });
-        chkPreviewL->signal_toggled().connect ([this]() {
+        chkPreviewL->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             PreviewModePanel* pmp = ep->getPreviewModePanel();
@@ -1316,8 +987,6 @@ RTWindow::RTWindow ()
         });
 
         // -- Color Management section --
-        Gtk::Separator* menuSep5 = Gtk::manage (new Gtk::Separator (Gtk::ORIENTATION_HORIZONTAL));
-
         Gtk::Box* intentRow = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
         intentRow->set_margin_start (4);
         intentRow->set_margin_end (4);
@@ -1330,11 +999,12 @@ RTWindow::RTWindow ()
         intentRow->pack_start (*intentLabel, false, false);
         intentRow->pack_end (*intentCombo, false, false);
 
-        intentCombo->signal_changed().connect ([this]() {
+        intentCombo->signal_changed().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             int idx = intentCombo->get_active_row_number();
-            if (idx >= 0) ep->setRenderingIntent(idx);
+            if (idx >= 0 && idx != ep->getRenderingIntent()) ep->setRenderingIntent(idx);
         });
 
         Gtk::Box* profileRow = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
@@ -1345,15 +1015,17 @@ RTWindow::RTWindow ()
         profileRow->pack_start (*profileLabel, false, false);
         profileRow->pack_end (*profileCombo, false, false);
 
-        profileCombo->signal_changed().connect ([this]() {
+        profileCombo->signal_changed().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             int idx = profileCombo->get_active_row_number();
-            if (idx >= 0) ep->setMonitorProfileIndex(idx);
+            if (idx >= 0 && idx != ep->getMonitorProfileIndex()) ep->setMonitorProfileIndex(idx);
         });
 
         chkSoftProof = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_SOFT_PROOFING")));
-        chkSoftProof->signal_toggled().connect ([this]() {
+        chkSoftProof->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             if (ep->getSoftProofing() != chkSoftProof->get_active())
@@ -1361,7 +1033,8 @@ RTWindow::RTWindow ()
         });
 
         chkGamutCheck = Gtk::manage (new Gtk::CheckButton (M ("MAIN_MENU_GAMUT_WARNING")));
-        chkGamutCheck->signal_toggled().connect ([this]() {
+        chkGamutCheck->signal_toggled().connect ([this, syncing]() {
+            if (*syncing) return;
             EditorPanel* ep = getActiveEditorPanel();
             if (!ep) return;
             if (ep->getGamutCheck() != chkGamutCheck->get_active())
@@ -1400,62 +1073,152 @@ RTWindow::RTWindow ()
         Gtk::Box* viewCol = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_VERTICAL, 6));
         viewCol->set_size_request (300, -1);
 
-        // The MCP entry, drawn like its neighbours.
-        Gtk::Box* mcpRow = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 8));
-        mcpRow->pack_start (*Gtk::manage (new RTImage ("atom", Gtk::ICON_SIZE_LARGE_TOOLBAR)), false, false);
-        mcpRow->pack_start (*Gtk::manage (new Gtk::Label (M ("MCP_MENU_BUTTON"))), false, false);
-        Gtk::Button* menuMcpBtn = Gtk::manage (new Gtk::Button ());
-        menuMcpBtn->add (*mcpRow);
-        menuMcpBtn->set_relief (Gtk::RELIEF_NONE);
-        menuMcpBtn->signal_clicked().connect ([this]() {
-            optionsBtn->get_popover()->hide();
-            showMcpDialog();
+        const auto addAction = [appCol, optionsPopover](const char* key, const char* icon,
+                                                         const std::function<void()>& run) {
+            auto* button = Gtk::manage(new Gtk::Button());
+            auto* row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+            row->pack_start(*Gtk::manage(new RTImage(icon, Gtk::ICON_SIZE_BUTTON)), Gtk::PACK_SHRINK);
+            row->pack_start(*Gtk::manage(new Gtk::Label(M(key), Gtk::ALIGN_START)), Gtk::PACK_EXPAND_WIDGET);
+            button->add(*row);
+            button->set_relief(Gtk::RELIEF_NONE);
+            button->get_style_context()->add_class("options-item");
+            button->signal_clicked().connect([optionsPopover, run]() {
+                optionsPopover->popdown();
+                run();
+            });
+            appCol->pack_start(*button, Gtk::PACK_SHRINK);
+            return button;
+        };
+        const auto section = [appCol, heading](const char* key) {
+            auto* label = heading(M(key));
+            label->set_margin_top(8);
+            appCol->pack_start(*label, Gtk::PACK_SHRINK);
+            return label;
+        };
+
+        addAction("MAIN_BUTTON_PREFERENCES", "preferences", [this]() {
+            showPreferences(PreferencesPage::General);
         });
 
-        for (Gtk::Button* b : {menuPrefsBtn, menuHelpBtn, menuIccBtn, menuMcpBtn, menuNavBtn, menuHistBtn}) {
-            b->get_style_context()->add_class ("options-item");
+        section("MAIN_MENU_LIBRARY");
+        addAction("DIRBROWSER_BROWSE", "folder-open-browse", [this]() {
+            if (!fpanel || !fpanel->dirBrowser) return;
+            const auto dir = DirBrowser::chooseFolder(*this);
+            if (dir.empty()) return;
+            if (queueOverlayVisible) hideQueueOverlay();
+            mainNB->set_current_page(mainNB->page_num(*fpanel));
+            fpanel->dirBrowser->open(dir);
+        });
+        addAction("DIRCLEANUP_TITLE", "folder-subfolder", [this]() {
+            DirCleanupWindow::open(this);
+        })->set_tooltip_text(M("MAIN_MENU_CLEANUP_HINT"));
+        addAction("PREFERENCES_TAB_PLACES", "places-favorites", [this]() {
+            showPreferences(PreferencesPage::Places);
+        });
+
+        addAction("FILEBROWSER_AUTOCULL", "flag-pick", [this]() {
+            if (fpanel && fpanel->fileCatalog) fpanel->fileCatalog->showRejectsPopover(*optionsBtn);
+        });
+
+        section("MAIN_MENU_TOOLS");
+        addAction("PREFERENCES_TAB_CACHE", "gears", [this]() {
+            showPreferences(PreferencesPage::Cache);
+        });
+        addAction("MAIN_BUTTON_ICCPROFCREATOR", "gamut-plus", [this]() { showICCProfileCreator(); });
+        addAction("MCP_MENU_BUTTON", "atom", [this]() { showMcpDialog(); });
+
+        auto* windowsHeading = section("MAIN_MENU_SEC_WINDOWS");
+        auto* navigator = addAction("MAIN_MENU_NAVIGATOR", "color-picker", [this]() {
+            if (auto* ep = getActiveEditorPanel()) ep->showNavigatorDialog();
+        });
+        auto* history = addAction("MAIN_MENU_HISTORY", "undo", [this]() {
+            if (auto* ep = getActiveEditorPanel()) ep->showHistoryDialog();
+        });
+        appCol->pack_start(*Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_HORIZONTAL)), Gtk::PACK_SHRINK, 5);
+        addAction("GENERAL_HELP", "questionmark", [this]() { showRawPedia(); });
+
+        // The viewer is local to the open editor. Keep the application
+        // actions usable even when the browser has no selected photo.
+        auto* divider = Gtk::manage(new Gtk::Separator(Gtk::ORIENTATION_VERTICAL));
+        auto* bgSeg = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 0));
+        makeSegmented(*bgSeg);
+        Gtk::RadioButton::Group bgGroup;
+        const char* bgKeys[] = {"MAIN_MENU_PREVIEW_BG_THEME", "MAIN_MENU_PREVIEW_BG_BLACK",
+                                "MAIN_MENU_PREVIEW_BG_GREY", "MAIN_MENU_PREVIEW_BG_WHITE"};
+        const int backgrounds[] = {0, 1, 3, 2}; // PreviewModePanel puts white before grey.
+        std::vector<Gtk::RadioButton*> backgroundsById(4);
+        for (int i = 0; i < 4; ++i) {
+            auto* radio = Gtk::manage(new Gtk::RadioButton(bgGroup, M(bgKeys[i])));
+            const int id = backgrounds[i];
+            backgroundsById[id] = radio;
+            radio->set_mode(false);
+            radio->signal_toggled().connect([this, radio, id, syncing]() {
+                if (*syncing || !radio->get_active()) return;
+                auto* ep = getActiveEditorPanel();
+                auto* panel = ep ? ep->getPreviewModePanel() : nullptr;
+                if (panel && panel->GetbackColor() != id) panel->setBackColor(id);
+            });
+            bgSeg->pack_start(*radio, true, true);
         }
 
-        appCol->pack_start (*menuPrefsBtn, false, false);
-        appCol->pack_start (*menuHelpBtn, false, false);
-        appCol->pack_start (*menuIccBtn, false, false);
-        appCol->pack_start (*menuMcpBtn, false, false);
-        Gtk::Label* windowsHeading = heading (M ("MAIN_MENU_SEC_WINDOWS"));
-        windowsHeading->set_margin_top (10);
-        appCol->pack_start (*windowsHeading, false, false);
-        appCol->pack_start (*menuNavBtn, false, false);
-        appCol->pack_start (*menuHistBtn, false, false);
+        optionsPopover->signal_show().connect([this, windowsHeading, navigator, history, divider,
+                                              viewCol, backgroundsById, syncing]() {
+            auto* ep = isEditorPanel(mainNB->get_current_page()) ? getActiveEditorPanel() : nullptr;
+            const bool editing = !queueOverlayVisible && ep && !ep->getFileName().empty();
+            windowsHeading->set_visible(editing);
+            navigator->set_visible(editing);
+            history->set_visible(editing);
+            divider->set_visible(editing);
+            viewCol->set_visible(editing);
+            if (!editing) return;
 
-        // Background: a segmented choice; the combo stays as its model, so
-        // the sync on show and the handler above are untouched.
-        Gtk::Box* bgSeg = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL, 0));
-        makeSegmented (*bgSeg);
-        {
-            Gtk::RadioButton::Group bgGroup;
-            const char* bgKeys[] = {"MAIN_MENU_PREVIEW_BG_THEME", "MAIN_MENU_PREVIEW_BG_BLACK",
-                                    "MAIN_MENU_PREVIEW_BG_GREY", "MAIN_MENU_PREVIEW_BG_WHITE"};
-            auto radios = std::make_shared<std::vector<Gtk::RadioButton*>> ();
-
-            for (int i = 0; i < 4; ++i) {
-                Gtk::RadioButton* r = Gtk::manage (new Gtk::RadioButton (bgGroup, M (bgKeys[i])));
-                r->set_mode (false);
-                r->signal_toggled().connect ([this, r, i]() {
-                    if (r->get_active() && bgColorCombo->get_active_row_number() != i) {
-                        bgColorCombo->set_active (i);
-                    }
-                });
-                bgSeg->pack_start (*r, true, true);
-                radios->push_back (r);
+            // Loading the current state must never apply it back to the
+            // editor, particularly while rebuilding the monitor list.
+            *syncing = true;
+            auto* pmp = ep->getPreviewModePanel();
+            if (pmp) {
+                const int id = pmp->GetbackColor();
+                if (id >= 0 && id < int(backgroundsById.size())) {
+                    backgroundsById[id]->set_active(true);
+                }
+            }
+            IndicateClippedPanel* icp = ep->getIndicateClippedPanel();
+            if (icp) {
+                chkFocusMask->set_active(icp->showFocusMask());
+                chkSharpMask->set_active(icp->showSharpMask());
+                chkClippedShadows->set_active(icp->showClippedShadows());
+                chkClippedHighlights->set_active(icp->showClippedHighlights());
+            }
+            Gtk::ToggleButton* tb = ep->getToggleHistogramProfile();
+            if (tb) {
+                chkHistogramProfile->set_active(tb->get_active());
             }
 
-            bgColorCombo->signal_changed().connect ([this, radios]() {
-                const int i = bgColorCombo->get_active_row_number();
+            // Sync preview channel checkboxes
+            if (pmp) {
+                chkPreviewR->set_active(pmp->showR());
+                chkPreviewG->set_active(pmp->showG());
+                chkPreviewB->set_active(pmp->showB());
+                chkPreviewL->set_active(pmp->showL());
+            }
 
-                if (i >= 0 && i < static_cast<int>(radios->size()) && !(*radios)[i]->get_active()) {
-                    (*radios)[i]->set_active (true);
-                }
-            });
-        }
+            // Sync color management controls
+            intentCombo->set_active(ep->getRenderingIntent());
+
+#if !defined(__APPLE__)
+            // Repopulate profile combo
+            profileCombo->remove_all();
+            int profileCount = ep->getMonitorProfileCount();
+            for (int i = 0; i < profileCount; i++) {
+                profileCombo->append(ep->getMonitorProfileName(i));
+            }
+            profileCombo->set_active(ep->getMonitorProfileIndex());
+#endif
+
+            chkSoftProof->set_active(ep->getSoftProofing());
+            chkGamutCheck->set_active(ep->getGamutCheck());
+            *syncing = false;
+        });
 
         viewCol->pack_start (*heading (M ("MAIN_MENU_PREVIEW_BG")), false, false);
         viewCol->pack_start (*bgSeg, false, false);
@@ -1516,19 +1279,12 @@ RTWindow::RTWindow ()
         viewCol->pack_start (*proofRow, false, false);
 
         menuCols->pack_start (*appCol, false, false);
-        menuCols->pack_start (*Gtk::manage (new Gtk::Separator (Gtk::ORIENTATION_VERTICAL)), false, false);
+        menuCols->pack_start (*divider, false, false);
         menuCols->pack_start (*viewCol, true, true);
 
         optionsBox->pack_start (*menuHeader, false, false);
         optionsBox->pack_start (*Gtk::manage (new Gtk::Separator (Gtk::ORIENTATION_HORIZONTAL)), false, false);
         optionsBox->pack_start (*menuCols, false, false);
-
-        // The separators the single column used are not part of this layout.
-        for (Gtk::Separator* s : {menuSep1, menuSep2, menuSep3, menuSep4, menuSep5}) {
-            delete s;
-        }
-
-        delete previewChannelLabel;
 
         optionsBox->show_all ();
         optionsPopover->add (*optionsBox);
@@ -1677,6 +1433,7 @@ RTWindow::RTWindow ()
 
 RTWindow::~RTWindow()
 {
+    startupAnimConn_.disconnect();
 
     // Managed editor panels can outlive this destructor body. Detach them
     // before mcpServer_ is destroyed so EditorPanel::close() cannot call back
@@ -1730,49 +1487,41 @@ void RTWindow::on_realize ()
     }
 
     if (startupOverlay_ && startupAnimActive_) {
-        auto startTime = std::make_shared<Glib::Timer>();
-        startTime->start();
-
-        // The splash is cover for startup work, not a fixed-length show: it
-        // leaves as soon as the main loop has drained what startup queued
-        // (a low-priority idle only runs then), but stays long enough to
-        // read as a deliberate beat rather than a flash. The full
-        // choreography remains the upper bound for a slow start.
-        Glib::signal_idle().connect_once(
-            [this, startTime]() {
-                startupExitAt_ = std::min(startupExitAt_,
-                                          std::max(STARTUP_MIN_SECONDS, startTime->elapsed()));
-            }, Glib::PRIORITY_LOW);
-
-        // Thumbnail streaming can keep that low-priority idle from running,
-        // which held the splash (and its whole-window repaints over the
-        // first thumbnails) to the full choreography. Leave at the minimum
-        // regardless once it has passed.
-        Glib::signal_timeout().connect_once(
-            [this, startTime]() {
-                startupExitAt_ = std::min(startupExitAt_,
-                                          std::max(STARTUP_MIN_SECONDS, startTime->elapsed()));
-            }, static_cast<unsigned int>(STARTUP_MIN_SECONDS * 1000.0));
-
-        // Driven by the frame clock, not a 16 ms timer: one draw per
-        // display refresh, so the motion never stutters against vsync.
+        // Start timing on the first frame, not during window construction.
+        // A drained main loop may reveal immediately. A busy thumbnail queue
+        // cannot keep the overlay alive past the short choreography.
+        startupExitAt_ = .42;
+        startupAnimConn_ = Glib::signal_idle().connect([this]() {
+            startupExitAt_ = std::min(startupExitAt_, startupAnimTime_);
+            return false;
+        }, Glib::PRIORITY_LOW);
         startupOverlay_->add_tick_callback(
-            [this, startTime](const Glib::RefPtr<Gdk::FrameClock>&) -> bool {
-                startupAnimTime_ = startTime->elapsed();
-
-                if (startupAnimTime_ > startupExitAt_ + STARTUP_EXIT_SECONDS) {
-                    startupAnimActive_ = false;
-                    startupOverlay_->hide ();
-                    startupOverlay_->set_no_show_all (true);
+            [this, start = gint64(0)](const Glib::RefPtr<Gdk::FrameClock>& clock) mutable {
+                if (!startupAnimActive_) {
                     return false;
                 }
-
-                startupOverlay_->queue_draw ();
+                const auto now = clock->get_frame_time();
+                if (!start) {
+                    start = now;
+                }
+                startupAnimTime_ = (now-start)*1e-6;
+                if (startupAnimTime_ >= startupExitAt_ + STARTUP_EXIT_SECONDS) {
+                    startupAnimActive_ = false;
+                    startupOverlay_->set_no_show_all(true);
+                    startupOverlay_->hide();
+                    return false;
+                }
+                if (startupAnimTime_ >= startupExitAt_) {
+                    startupOverlay_->queue_draw();
+                } else {
+                    const int w = startupOverlay_->get_allocated_width();
+                    const int h = startupOverlay_->get_allocated_height();
+                    startupOverlay_->queue_draw_area(w/2-200, h/2-200, 400, 400);
+                }
                 return true;
             });
     }
 
-    // Display release notes only if new major version.
     bool waitForSplash = false;
     auto& options = App::get().mut_options();
     if (options.is_new_version()) {
@@ -2455,15 +2204,18 @@ void RTWindow::showICCProfileCreator ()
     }
 }
 
-void RTWindow::showPreferences ()
+void RTWindow::showPreferences (PreferencesPage page)
 {
-    Preferences *pref = new Preferences (this);
+    const bool hidRejects = App::get().options().browserHideRejects;
+    Preferences *pref = new Preferences (this, page);
     pref->run ();
     delete pref;
 
     fpanel->optionsChanged ();
 
     const auto& options = App::get().options();
+
+    if (options.browserHideRejects != hidRejects) fpanel->fileCatalog->refreshRejectFilter();
 
     // Setting-row text size can also be changed from Preferences, so push it
     // into the live Adjusters the same way the right-click slider does.
@@ -2930,6 +2682,11 @@ void RTWindow::set_title_decorated (Glib::ustring fname)
 
     if (!fname.empty()) {
         title = Glib::path_get_basename(fname) + " — Steep";
+    }
+
+    const auto channel = steep::buildChannel();
+    if (channel != "release") {
+        title += " [" + Glib::path_get_basename(channel) + "]";
     }
 
     if (get_title() != title) {

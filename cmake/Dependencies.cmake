@@ -112,6 +112,9 @@ macro(rt_setup_dependencies)
 
     if(WITH_SIMDE)
         pkg_check_modules(SIMDE REQUIRED simde)
+        if(SIMDE_INCLUDE_DIRS)
+            include_directories(SYSTEM ${SIMDE_INCLUDE_DIRS})
+        endif()
         add_compile_definitions(RT_SIMDE)
         add_compile_definitions(SIMDE_ENABLE_NATIVE_ALIASES)
     endif()
@@ -216,7 +219,9 @@ function(rt_add_fftw3f_omp_support)
     endif()
 
     message(STATUS "Searching for library fftw3f_omp")
-    find_library(fftw3f_omp fftw3f_omp PATHS ${FFTW3F_LIBRARY_DIRS})
+    # Both backends export the same FFTW thread API. Prefer OpenMP,
+    # with the POSIX thread library as a fallback on Unix distributions.
+    find_library(fftw3f_omp NAMES fftw3f_omp fftw3f_threads PATHS ${FFTW3F_LIBRARY_DIRS})
     if(fftw3f_omp)
         message(STATUS "  Found ${fftw3f_omp}")
         target_link_libraries(PkgConfig::FFTW3F INTERFACE ${fftw3f_omp})

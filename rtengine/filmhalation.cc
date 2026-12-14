@@ -4,12 +4,17 @@
 #include "filmhalation.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
 
 #include <fftw3.h>
+#include "previewdct.h"
 
 #include "rtgui/threadutils.h"
 
@@ -175,14 +180,68 @@ float* allocPlane(size_t n)
     return static_cast<float*>(fftwf_malloc(n * sizeof(float)));
 }
 
+using previewdct::PreviewRows;
+using previewdct::slowRowLength;
+
+// The forward transforms depend on the recovered light planes and the
+// exit-pupil geometry. Radius and gain enter only in the inverse pass.
+// Keep at most two small sets under fftwMutex, one each for crop and
+// navigator. At 420k pixels per set the worst case is below 39 MiB.
+struct SourceSpectrum {
+    int width, height;
+    Construction construction;
+    float scale;
+    Obliquity axis;
+    std::vector<float> input[kChannels];
+    float* base[kChannels] = {};
+    float* x[kChannels] = {};
+    float* y[kChannels] = {};
+
+    SourceSpectrum(int w, int h, Construction c, float pitch, const Obliquity& ob)
+        : width(w), height(h), construction(c), scale(pitch), axis(ob) {}
+    SourceSpectrum(const SourceSpectrum&) = delete;
+    SourceSpectrum& operator=(const SourceSpectrum&) = delete;
+
+    ~SourceSpectrum()
+    {
+        for (int b = 0; b < kChannels; ++b) {
+            fftwf_free(base[b]);
+            fftwf_free(x[b]);
+            fftwf_free(y[b]);
+        }
+    }
+
+    bool matches(int w, int h, Construction c, float pitch, const Obliquity& ob,
+                 const bool* used, const bool* tilted, float** const* src) const
+    {
+        if (w != width || h != height || c != construction || scale != pitch
+                || ob.centreX != axis.centreX || ob.centreY != axis.centreY || ob.exitPupilMM != axis.exitPupilMM) {
+            return false;
+        }
+        for (int b = 0; b < kChannels; ++b) {
+            if (used[b] != bool(base[b]) || tilted[b] != bool(x[b])) {
+                return false;
+            }
+            if (used[b]) {
+                for (int j = 0; j < height; ++j) {
+                    if (std::memcmp(input[b].data() + size_t(j) * width, src[b][j], width * sizeof(float))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
 } // namespace
 
-void convolve(Construction construction, float** const src[kChannels], float** const dst[kChannels], int width, int height,
+bool convolve(Construction construction, float** const src[kChannels], float** const dst[kChannels], int width, int height,
               float pixelsPerMM, float sizeMultiplier, const float gain[kChannels][kChannels], bool multiThread,
-              bool subtractUniform, const Obliquity* obliquity)
+              bool subtractUniform, const Obliquity* obliquity, bool preview, const std::function<bool()>& superseded, bool cacheSettled)
 {
     if (width < 2 || height < 2 || !(pixelsPerMM > 0.f) || !(sizeMultiplier > 0.f)) {
-        return;
+        return true;
     }
 
     const HaloTable& table = filmhalation::table(construction);
@@ -200,7 +259,7 @@ void convolve(Construction construction, float** const src[kChannels], float** c
         }
     }
     if (!any) {
-        return;
+        return true;
     }
 
     // The off-axis lean only for the pairs that carry a visible share of the
@@ -221,13 +280,58 @@ void convolve(Construction construction, float** const src[kChannels], float** c
 
     const size_t n = static_cast<size_t>(width) * height;
 
+    using Clock = std::chrono::steady_clock;
+    static const bool trace = std::getenv("STEEP_HALATION_TRACE") != nullptr;
+    const auto timestamp = []() { return trace ? Clock::now() : Clock::time_point{}; };
+    const auto ms = [](Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); };
+    const auto requested = timestamp();
     MyMutex::MyLock lock(*fftwMutex);
+    const auto acquired = timestamp();
 #ifdef RT_FFTW3F_OMP
     if (multiThread) {
         fftwf_init_threads();
         fftwf_plan_with_nthreads(rtengine::fftwThreadCount(omp_get_max_threads()));
     }
 #endif
+
+    // Keep a full fit-view transform separate from the much smaller
+    // navigator and drag planes. All three are owned under fftwMutex.
+    static std::unique_ptr<SourceSpectrum> recent[2], settled;
+    const bool large = n > 420000;
+    const bool remember = preview && (!large || (cacheSettled && n <= 3000000))
+        && !std::getenv("STEEP_NO_HALO_SPECTRUM");
+    if (!cacheSettled) settled.reset();
+    const Obliquity axis = lean ? *obliquity : Obliquity{};
+    SourceSpectrum* hit = nullptr;
+    std::unique_ptr<SourceSpectrum> fresh;
+    if (remember) {
+        if (large) {
+            if (settled && settled->matches(width, height, construction, pixelsPerMM, axis, bandUsed, bandLean, src)) {
+                hit = settled.get();
+            } else {
+                settled.reset();
+            }
+        } else {
+            for (auto& slot : recent) {
+                if (slot && slot->matches(width, height, construction, pixelsPerMM, axis, bandUsed, bandLean, src)) {
+                    hit = slot.get();
+                    if (hit != recent[0].get()) std::swap(recent[0], recent[1]);
+                    break;
+                }
+            }
+        }
+        if (!hit) {
+            fresh.reset(new SourceSpectrum(width, height, construction, pixelsPerMM, axis));
+            for (int b = 0; b < kChannels; ++b) {
+                if (bandUsed[b]) {
+                    fresh->input[b].resize(n);
+                    for (int j = 0; j < height; ++j) {
+                        std::copy_n(src[b][j], width, fresh->input[b].data() + size_t(j) * width);
+                    }
+                }
+            }
+        }
+    }
 
     float* work = allocPlane(n);
     float* acc = allocPlane(n);
@@ -236,21 +340,67 @@ void convolve(Construction construction, float** const src[kChannels], float** c
     float* coefY[kChannels] = {};
     for (int b = 0; b < kChannels; ++b) {
         if (bandUsed[b]) {
-            coef[b] = allocPlane(n);
+            coef[b] = hit ? hit->base[b] : allocPlane(n);
         }
         if (bandLean[b]) {
-            coefX[b] = allocPlane(n);
-            coefY[b] = allocPlane(n);
+            coefX[b] = hit ? hit->x[b] : allocPlane(n);
+            coefY[b] = hit ? hit->y[b] : allocPlane(n);
         }
     }
 
     // DCT-II forward, DCT-III back: convolution under mirror-image edges.
-    const fftwf_plan forward = fftwf_plan_r2r_2d(height, width, work, acc, FFTW_REDFT10, FFTW_REDFT10, FFTW_ESTIMATE);
-    const fftwf_plan backward = fftwf_plan_r2r_2d(height, width, acc, work, FFTW_REDFT01, FFTW_REDFT01, FFTW_ESTIMATE);
+    const auto planning = timestamp();
+    std::unique_ptr<PreviewRows> rows;
+    if (preview && slowRowLength(width)) {
+        int team = 1;
+#ifdef _OPENMP
+        if (multiThread) {
+            team = rtengine::fftwThreadCount(omp_get_max_threads());
+        }
+#endif
+#ifdef RT_FFTW3F_OMP
+        if (multiThread) {
+            fftwf_plan_with_nthreads(1);
+        }
+#endif
+        rows.reset(new PreviewRows(width, team));
+        if (!rows->valid()) {
+            rows.reset();
+        }
+#ifdef RT_FFTW3F_OMP
+        if (multiThread) {
+            fftwf_plan_with_nthreads(team);
+        }
+#endif
+    }
+    const auto makePlan = [&](float* in, float* out, fftwf_r2r_kind kind) {
+        if (rows) {
+            return fftwf_plan_many_r2r(1, &height, width, in, nullptr, width, 1, out, nullptr, width, 1, &kind, FFTW_ESTIMATE);
+        }
+        return fftwf_plan_r2r_2d(height, width, in, out, kind, kind, FFTW_ESTIMATE);
+    };
+    const fftwf_plan forward = hit ? nullptr : makePlan(work, acc, FFTW_REDFT10);
+    const fftwf_plan backward = makePlan(acc, work, FFTW_REDFT01);
+
+    const auto planned = timestamp();
+    Clock::duration forwardTime{}, backwardTime{};
+    const auto execute = [&](fftwf_plan plan, float* input, float* output, Clock::duration& elapsed) {
+        const auto start = timestamp();
+        if (rows && plan == forward) {
+            rows->apply(input, height, false);
+        }
+        fftwf_execute_r2r(plan, input, output);
+        if (rows && plan == backward) {
+            rows->apply(output, height, true);
+        }
+        if (trace) {
+            elapsed += Clock::now() - start;
+        }
+    };
 
     // beta u: how hard, and which way, each point's halo leans.
     std::vector<float> leanX, leanY;
-    if (lean) {
+    if (lean && !hit) {
         leanX.resize(n);
         leanY.resize(n);
 #ifdef _OPENMP
@@ -274,7 +424,16 @@ void convolve(Construction construction, float** const src[kChannels], float** c
         }
     }
 
-    for (int b = 0; b < kChannels; ++b) {
+    // Only poll between transforms. All FFTW plans and working planes
+    // still go through the normal cleanup on cancellation.
+    bool stopped = false;
+    const auto stop = [&]() {
+        if (!stopped && superseded && superseded()) {
+            stopped = true;
+        }
+        return stopped;
+    };
+    for (int b = 0; !hit && b < kChannels && !stop(); ++b) {
         if (!bandUsed[b]) {
             continue;
         }
@@ -290,12 +449,15 @@ void convolve(Construction construction, float** const src[kChannels], float** c
             }
         };
         fill(nullptr);
-        fftwf_execute_r2r(forward, work, coef[b]);
-        if (bandLean[b]) {
+        execute(forward, work, coef[b], forwardTime);
+        if (bandLean[b] && !stop()) {
             fill(&leanX);
-            fftwf_execute_r2r(forward, work, coefX[b]);
+            execute(forward, work, coefX[b], forwardTime);
+            if (stop()) {
+                break;
+            }
             fill(&leanY);
-            fftwf_execute_r2r(forward, work, coefY[b]);
+            execute(forward, work, coefY[b], forwardTime);
         }
     }
 
@@ -335,12 +497,12 @@ void convolve(Construction construction, float** const src[kChannels], float** c
         }
     };
 
-    for (int k = 0; k < kChannels; ++k) {
+    for (int k = 0; k < kChannels && !stop(); ++k) {
         if (!layerUsed[k]) {
             continue;
         }
         multiply(k, false, coef, subtractUniform);
-        fftwf_execute_r2r(backward, acc, work);
+        execute(backward, acc, work, backwardTime);
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
@@ -356,9 +518,9 @@ void convolve(Construction construction, float** const src[kChannels], float** c
         // d/dx of G (x) (beta u_x src), then d/dy of G (x) (beta u_y src):
         // central differences, mirrored at the edges like the transform.
         const float dScale = norm * pixelsPerMM * 0.5f;
-        for (int axis = 0; axis < 2; ++axis) {
+        for (int axis = 0; axis < 2 && !stop(); ++axis) {
             multiply(k, true, axis == 0 ? coefX : coefY, false);
-            fftwf_execute_r2r(backward, acc, work);
+            execute(backward, acc, work, backwardTime);
 #ifdef _OPENMP
             #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
 #endif
@@ -374,17 +536,41 @@ void convolve(Construction construction, float** const src[kChannels], float** c
         }
     }
 
-    fftwf_destroy_plan(forward);
+    const bool splitRows = bool(rows);
+    rows.reset();
+    if (forward) {
+        fftwf_destroy_plan(forward);
+    }
     fftwf_destroy_plan(backward);
-    for (int b = 0; b < kChannels; ++b) {
-        for (float* c : {coef[b], coefX[b], coefY[b]}) {
-            if (c) {
-                fftwf_free(c);
-            }
+    if (fresh && !stopped) {
+        for (int b = 0; b < kChannels; ++b) {
+            fresh->base[b] = coef[b];
+            fresh->x[b] = coefX[b];
+            fresh->y[b] = coefY[b];
+        }
+        if (large) {
+            settled = std::move(fresh);
+        } else {
+            recent[1] = std::move(recent[0]);
+            recent[0] = std::move(fresh);
+        }
+    } else if (!hit) {
+        for (int b = 0; b < kChannels; ++b) {
+            fftwf_free(coef[b]);
+            fftwf_free(coefX[b]);
+            fftwf_free(coefY[b]);
         }
     }
     fftwf_free(acc);
     fftwf_free(work);
+    if (trace) {
+        const auto held = Clock::now() - acquired;
+        std::fprintf(stderr, "[halation] %dx%d lean=%d split=%d spectrum=%d wait=%.2fms plan=%.2fms forward=%.2fms inverse=%.2fms other=%.2fms held=%.2fms\n",
+                     width, height, int(lean), int(splitRows), int(hit != nullptr), ms(acquired - requested), ms(planned - planning),
+                     ms(forwardTime), ms(backwardTime), ms(held - (planned - planning) - forwardTime - backwardTime),
+                     ms(held));
+    }
+    return !stopped;
 }
 
 } // namespace filmhalation

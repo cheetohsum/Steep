@@ -17,6 +17,7 @@
  */
 
 #include "improcfun.h"
+#include "lenspreview.h"
 #include "array2D.h"
 #include "color.h"
 #include "gauss.h"
@@ -552,14 +553,13 @@ struct BlurLayer {
     bool last;
 };
 
-// Layer centres either side of focus: every pixel up to 3 px of radius, then
-// steps of 42%, which keeps the jump between neighbours below what the soft
-// membership hides.
-std::vector<float> layerRadii(float limit)
+// Behind focus a nearer occluder is drawn with a smaller disc than the
+// layer it occludes. Resolve that inner edge with closer radius samples.
+std::vector<float> layerRadii(float limit, float ratio)
 {
     std::vector<float> radii;
 
-    for (float r = 1.f; ; r = r < 3.f ? r + 1.f : r * 1.42f) {
+    for (float r = 1.f; ; r = r < 3.f ? r + 1.f : r * ratio) {
         if (r >= limit) {
             if (limit >= 0.5f) {
                 radii.push_back(limit);
@@ -573,6 +573,64 @@ std::vector<float> layerRadii(float limit)
 
     return radii;
 }
+
+// Only allocated for interactive depth previews. A reduced pixel spanning
+// a depth step carries two radiances and two signed radii, never a fictitious
+// in-focus average. The main image holds the farther component.
+struct NearSample {
+    float r, g, b, coc, fraction;
+};
+
+// Conservative occupancy in strips of source rows. Skip empty layers
+// before building any zoned lens kernels. Each gather band includes its
+// aperture margin and extra interpolation row when querying the strips.
+class RadiusSupport
+{
+public:
+    static constexpr int rows = 32;
+
+    RadiusSupport(const std::vector<float>& coc, const NearSample* second, int w, int h,
+                  float nearest, float farthest)
+        : origin(nearest), density(std::min(4.f, 4095.f / std::max(1.f, farthest-nearest))),
+          bins(1 + int((farthest-nearest)*density)), strips((h+rows-1)/rows),
+          occupied(size_t(strips)*bins, 0)
+    {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int y = 0; y < h; y += rows) {
+            auto* p = occupied.data() + size_t(y/rows)*bins;
+            const size_t end = size_t(std::min(y+rows,h))*w;
+            for (size_t i = size_t(y)*w; i < end; ++i) {
+                p[bin(coc[i])] = 1;
+                if (second && second[i].fraction > 0.f) {
+                    p[bin(second[i].coc)] = 1;
+                }
+            }
+        }
+    }
+
+    std::vector<int> prefix(const BlurLayer& layer) const
+    {
+        const int lo = layer.first ? 0 : bin(layer.below);
+        const int hi = layer.last ? bins : bin(layer.above)+1;
+        std::vector<int> sums(strips+1, 0);
+        for (int y = 0; y < strips; ++y) {
+            const auto* p = occupied.data() + size_t(y)*bins;
+            sums[y+1] = sums[y] + (std::find(p+lo, p+hi, 1) != p+hi);
+        }
+        return sums;
+    }
+
+private:
+    int bin(float c) const
+    {
+        return std::min(bins-1, std::max(0, int((c-origin)*density)));
+    }
+    float origin, density;
+    int bins, strips;
+    std::vector<unsigned char> occupied;
+};
 
 struct LayerFrame {
     const Imagefloat *src; // working-space linear RGB
@@ -588,6 +646,11 @@ struct LayerFrame {
     double scale;
     float boost;
     const lenscharacter::Traits *traits;
+    // Optional premultiplied foreground for the reduced interactive pass.
+    float *front = nullptr;
+    float backScale = 0.f;
+    const NearSample *nearSamples = nullptr;
+    const RadiusSupport* support = nullptr;
 };
 
 // Blurs one layer and lays it over what is in `out`. `whole`: the layer is
@@ -597,6 +660,13 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
     const int W = f.W;
     const int H = f.H;
     const float radius = std::fabs(layer.centre);
+    std::vector<int> active;
+    if (!whole && f.support) {
+        active = f.support->prefix(layer);
+        if (!active.back()) {
+            return;
+        }
+    }
     const bool back = layer.centre >= 0.f;
     // Cells across the disc's radius. The rim of a disc is as soft as one
     // cell, so a large disc on a fixed seven cells shows a blocky, woolly
@@ -657,7 +727,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
             offs.reserve(taps.size());
 
             for (const auto &t : taps) {
-                offs.push_back((static_cast<std::ptrdiff_t>(t.dy) * sw + t.dx) * 5);
+                offs.push_back((static_cast<std::ptrdiff_t>(t.dy) * sw + t.dx) * 6);
                 extent = std::max(extent, std::max(std::abs(t.dx), std::abs(t.dy)));
             }
         }
@@ -747,8 +817,16 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
             const int g0 = std::max(0, b0 - extent);
             const int g1 = std::min(sh, gatherEnd + extent);
 
-            // Cells: weighted R, G, B, the weight, and the mean cover.
-            grid.assign(static_cast<size_t>(g1 - g0) * sw * 5, 0.f);
+            if (!active.empty()) {
+                const int begin = g0 * factor / RadiusSupport::rows;
+                const int end = (std::min(H, g1 * factor) - 1) / RadiusSupport::rows + 1;
+                if (active[begin] == active[end]) {
+                    continue;
+                }
+            }
+
+            // Cells: weighted RGB, photometric weight, pupil coverage and membership.
+            grid.assign(static_cast<size_t>(g1 - g0) * sw * 6, 0.f);
             bool any = false;
 
             for (int gy = g0; gy < g1; ++gy) {
@@ -758,7 +836,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                 for (int gx = 0; gx < sw; ++gx) {
                     const int x0 = gx * factor;
                     const int x1 = std::min(W, x0 + factor);
-                    float sx = 0.f, sy = 0.f, sz = 0.f, wsum = 0.f, cover = 0.f;
+                    float sx = 0.f, sy = 0.f, sz = 0.f, wsum = 0.f, cover = 0.f, members = 0.f;
 
                     for (int y = y0; y < y1; ++y) {
                         const float *cocRow = f.coc + static_cast<size_t>(y) * W;
@@ -766,13 +844,11 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                         const float *gRow = f.src->g(y);
                         const float *bRow = f.src->b(y);
 
-                        for (int x = x0; x < x1; ++x) {
+                        const auto add = [&](float c, float R, float G, float B, float fraction) {
                             float member = 1.f;
                             float covers = 1.f;
 
                             if (!whole) {
-                                const float c = cocRow[x];
-
                                 if (c <= layer.centre) {
                                     member = layer.first ? 1.f : rtengine::LIM01((c - layer.below) * rampBelow);
                                 } else {
@@ -781,19 +857,28 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                                 }
 
                                 if (covers <= 0.f) {
-                                    continue;
+                                    return;
                                 }
                             }
 
-                            cover += covers;
+                            cover += covers * fraction;
 
                             if (member <= 0.f) {
-                                continue;
+                                return;
                             }
 
-                            const float R = rRow[x];
-                            const float G = gRow[x];
-                            const float B = bRow[x];
+                            member *= fraction;
+                            members += member;
+                            if (whole && f.backScale > 0.f) {
+                                // A blurred nearer object reveals hidden background even
+                                // when both objects are in front of focus. Bias the fallback
+                                // towards the farther surface, over a full foreground disc.
+                                // A smooth power avoids a depth threshold or an extra pass.
+                                const float t = 1.f + std::max(-.75f, std::min(0.f, c * f.backScale));
+                                const float t2 = t*t;
+                                const float t4 = t2*t2;
+                                member *= t4*t4;
+                            }
                             // Boost: what is within a stop of white weighs
                             // more in every disc it falls into. A clipped
                             // light was brighter than the file could say;
@@ -806,17 +891,28 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                             sy += w * G;
                             sz += w * B;
                             wsum += w;
+                        };
+                        const auto *nearRow = f.nearSamples ? f.nearSamples + size_t(y) * W : nullptr;
+                        for (int x = x0; x < x1; ++x) {
+                            const float fraction = nearRow ? nearRow[x].fraction : 0.f;
+                            if (fraction > 0.f) {
+                                const auto& a = nearRow[x];
+                                add(a.coc, a.r, a.g, a.b, fraction);
+                            }
+                            add(cocRow[x], rRow[x], gRow[x], bRow[x], 1.f - fraction);
                         }
                     }
 
                     if (cover > 0.f) {
-                        float *cell = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 5];
-                        cell[0] = sx;
-                        cell[1] = sy;
-                        cell[2] = sz;
-                        cell[3] = wsum;
-                        cell[4] = cover / ((y1 - y0) * (x1 - x0));
-                        any = true;
+                        float *cell = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 6];
+                        const float invArea = 1.f / ((y1 - y0) * (x1 - x0));
+                        cell[0] = sx * invArea;
+                        cell[1] = sy * invArea;
+                        cell[2] = sz * invArea;
+                        cell[3] = wsum * invArea;
+                        cell[4] = cover * invArea;
+                        cell[5] = members * invArea;
+                        any = any || wsum > 0.f;
                     }
                 }
             }
@@ -834,9 +930,9 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
 
                 for (int gx = 0; gx < sw; ++gx) {
                     const ZoneBlend &zc = zoneOfColumn[gx];
-                    const float *centre = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 5];
+                    const float *centre = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 6];
                     const bool inside = rowInside && gx >= extent && gx < sw - extent;
-                    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f, am = 0.f, tw = 0.f;
+                    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f, am = 0.f, visible = 0.f, tw = 0.f;
 
                     const auto gatherZone = [&](int zoneY, int zoneX, float weight) {
                         if (weight <= 0.f) {
@@ -845,7 +941,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
 
                         const size_t zone = static_cast<size_t>(zoneY) * zonesX + zoneX;
                         const auto &taps = kernels[zone];
-                        float bx = 0.f, by = 0.f, bz = 0.f, bw = 0.f, bm = 0.f, bt = 0.f;
+                        float bx = 0.f, by = 0.f, bz = 0.f, bw = 0.f, bm = 0.f, bv = 0.f, bt = 0.f;
 
                         if (inside) {
                             const auto &offs = offsets[zone];
@@ -859,6 +955,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                                 bz += wc * p[2];
                                 bw += w * p[3];
                                 bm += w * p[4];
+                                bv += w * p[5];
                                 bt += w;
                             }
                         } else {
@@ -872,12 +969,13 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                                     continue;
                                 }
 
-                                const float *p = &grid[(static_cast<size_t>(yy - g0) * sw + xx) * 5];
+                                const float *p = &grid[(static_cast<size_t>(yy - g0) * sw + xx) * 6];
                                 bx += t.wc * p[0];
                                 by += t.w * p[1];
                                 bz += t.wc * p[2];
                                 bw += t.w * p[3];
                                 bm += t.w * p[4];
+                                bv += t.w * p[5];
                                 bt += t.w;
                             }
                         }
@@ -887,6 +985,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                         az += weight * bz;
                         aw += weight * bw;
                         am += weight * bm;
+                        visible += weight * bv;
                         tw += weight * bt;
                     };
 
@@ -904,7 +1003,17 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                     // All three over green's weight: where red and blue
                     // reach less of a light than green does they are that
                     // much darker, not full strength or absent.
-                    const float cover = std::min(1.f, am / tw);
+                    // Integrate the fraction of the remaining pupil occupied by
+                    // this layer. The nearer samples in am are composited later.
+                    // Counting them as opaque here double-counts a surface split
+                    // across two blur radii. Keep highlight gain out of opacity.
+                    const float measured = std::min(tw, visible);
+                    const float remaining = measured + std::max(0.f, tw - am);
+                    const float opacity = measured / std::max(1e-12f, remaining);
+                    // Fade extrapolation alone as the last rays disappear.
+                    const float support = std::min(1.f, 32.f * measured / tw);
+                    const float cover = measured / tw + (opacity - measured / tw)
+                        * support * support * (3.f - 2.f * support);
                     float *o = &blurred[(static_cast<size_t>(gy - b0) * sw + gx) * 4];
                     o[0] = cover * ax / aw;
                     o[1] = cover * ay / aw;
@@ -952,6 +1061,10 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                     o[0] = o[0] * keep + px[0];
                     o[1] = o[1] * keep + px[1];
                     o[2] = o[2] * keep + px[2];
+                    if (f.front && !whole && !back) {
+                        float *front = f.front + (size_t(y) * W + x) * 4;
+                        for (int c = 0; c < 4; ++c) front[c] = front[c] * keep + px[c];
+                    }
                 }
             }
         }
@@ -1008,6 +1121,7 @@ public:
         // Buffer pixels per map cell: below this the map is as fine as the
         // buffer and there is nothing to put back.
         const double cell = 1.0 / std::max(1e-9, toCellX_ * scale);
+        checkEdges_ = refine;
         refine_ = refine && cell >= 1.5;
 
         if (!refine_) {
@@ -1083,11 +1197,27 @@ public:
     // whose colour is (r, g, b).
     float at(int x, int y, float r, float g, float b) const
     {
-        const float fx = static_cast<float>(originX_ + x * scale_);
-        const float fy = static_cast<float>(originY_ + y * scale_);
+        // PartnerDepth::sample subtracts half a map cell. Use the same
+        // pixel centres as the guide, or a one-pixel wire acquires a
+        // fictitious depth halfway between the wire and its background.
+        const float fx = static_cast<float>(originX_ + (x + .5) * scale_);
+        const float fy = static_cast<float>(originY_ + (y + .5) * scale_);
 
         if (!refine_) {
-            return depth_.sample(fx, fy);
+            const float d = depth_.sample(fx, fy);
+            if (!checkEdges_ || d < 0.f) {
+                return d;
+            }
+            const int i = cellOf(fx * toCellX_, depth_.width);
+            const int j = cellOf(fy * toCellY_, depth_.height);
+            const auto row = depth_.depth[j];
+            if ((i == 0 || std::fabs(row[i-1] - d) < kStep)
+                && (i+1 == depth_.width || std::fabs(row[i+1] - d) < kStep)
+                && (j == 0 || std::fabs(depth_.depth[j-1][i] - d) < kStep)
+                && (j+1 == depth_.height || std::fabs(depth_.depth[j+1][i] - d) < kStep)) {
+                return d;
+            }
+            return resolveStep(i, j, r, g, b, d);
         }
 
         const int dw = depth_.width;
@@ -1135,10 +1265,80 @@ public:
             }
         }
 
-        return weight > 1e-12f ? sum / weight : depth_.sample(fx, fy);
+        const float d = weight > 1e-12f ? sum / weight : depth_.sample(fx, fy);
+        return d < 0.f ? d : resolveStep(cx, cy, r, g, b, d);
     }
 
 private:
+    // A smeared depth step can put a thin strip of a defocused object
+    // exactly in focus. Look for a matching colour boundary before moving
+    // pixels off that ramp. Gradual changes in depth retain their own blur.
+    float resolveStep(int cx, int cy, float r, float g, float b, float d) const
+    {
+        float best = 0.f, target = d;
+        for (int axis = 0; axis < 2; ++axis) {
+            const int dx = axis == 0, dy = axis == 1;
+            const int pos = axis == 0 ? cx : cy;
+            const int last = (axis == 0 ? depth_.width : depth_.height) - 1;
+            const auto z = [&](int t) { return depth_.depth[cy+dy*t][cx+dx*t]; };
+            if (pos < 2 || pos + 2 > last || z(-2) < 0.f || z(2) < 0.f) {
+                continue;
+            }
+            const float step = z(2) - z(-2);
+            if (std::fabs(step) < .045f) continue;
+
+            // Find each end independently. A symmetric search can jump
+            // right across a twig before reaching the other plateau. Stop
+            // at a turning point if the two sides of a narrow object meet.
+            const auto endpoint = [&](int sign, int room) {
+                const int limit = std::min(room - 1, 10);
+                for (int i = 1; i <= limit; ++i) {
+                    const int t = sign*i;
+                    const float a = z(t), next = z(t+sign);
+                    if (a < 0.f || next < 0.f) return 0;
+                    if (std::fabs(a-next) < .022f || (next-a)*sign*step < 0.f) {
+                        return t;
+                    }
+                }
+                return 0;
+            };
+            const int left = endpoint(-1, pos), right = endpoint(1, last-pos);
+            if (!left || !right) continue;
+            const float a = z(left), c = z(right);
+            const float range = std::fabs(a-c);
+            if (range < .10f || (c-a)*step <= 0.f || std::fabs(step) < .18f*range
+                || d < std::min(a,c)-.025f || d > std::max(a,c)+.025f) {
+                continue;
+            }
+
+            // Average neighbouring colours to avoid classifying single
+            // noise samples as a different surface.
+            const auto distance = [&](int t) {
+                const int x = int(std::floor(((cx+dx*t+.5)/toCellX_-originX_)/scale_));
+                const int y = int(std::floor(((cy+dy*t+.5)/toCellY_-originY_)/scale_));
+                if (x < 0 || y < 0 || x >= src_.getWidth() || y >= src_.getHeight()) return -1.f;
+                const int sign = t < 0 ? -1 : 1;
+                const int x2 = std::max(0, std::min(src_.getWidth()-1, x + dx*sign));
+                const int y2 = std::max(0, std::min(src_.getHeight()-1, y + dy*sign));
+                const float dr = r - .5f * (src_.r(y)[x] + src_.r(y2)[x2]);
+                const float dg = g - .5f * (src_.g(y)[x] + src_.g(y2)[x2]);
+                const float db = b - .5f * (src_.b(y)[x] + src_.b(y2)[x2]);
+                return dr*dr + dg*dg + db*db;
+            };
+            const float da = distance(left), dc = distance(right);
+            const float close = std::min(da,dc), far = std::max(da,dc);
+            if (close < 0.f || far*invWhite_*invWhite_ < .00001f) continue;
+            const float confidence = rtengine::LIM01(1.35f - 5.f * close / far)
+                * rtengine::LIM01((range-.10f)*5.f);
+            if (confidence > best) {
+                best = confidence;
+                target = da < dc ? a : c;
+            }
+            if (best >= 1.f) return target;
+        }
+        return d + best * (target-d);
+    }
+
     static constexpr int kReach = 2;              // cells either side
     static constexpr float kStep = 0.01f;         // depth range that counts as a step
     static constexpr float kInvColour2 = 1.f / (0.045f * 0.045f);
@@ -1164,6 +1364,7 @@ private:
     double toCellX_;
     double toCellY_;
     float invWhite_;
+    bool checkEdges_ = false;
     bool refine_ = false;
     std::vector<float> guide_;
     std::vector<unsigned char> covered_;
@@ -1210,8 +1411,226 @@ void focusGlow(Imagefloat *img, float glow, double diagonal)
 }
 
 // `depth` may be null when the focus is a tilted plane.
+// A defocused foreground reveals rays from behind its silhouette. The
+// photograph has no samples there. Extend the already rendered far layers
+// under it with normalized, progressively wider gathers. Never sample
+// foreground colour to fill that hole. One grid sample per 4x4 block.
+void extendBackground(const LayerFrame& f, float radius)
+{
+    struct Sample {
+        float r = 0, g = 0, b = 0, w = 0;
+        void add(const Sample& a, float t) {
+            r += t * a.r; g += t * a.g; b += t * a.b; w += t * a.w;
+        }
+    };
+    struct Level {
+        int w, h;
+        std::vector<Sample> cells;
+        Level(int x, int y) : w(x), h(y), cells(size_t(w) * h) {}
+        Sample& at(int x, int y) { return cells[size_t(y) * w + x]; }
+        Sample sample(float x, float y) const {
+            x = std::max(0.f, std::min(float(w - 1), x));
+            y = std::max(0.f, std::min(float(h - 1), y));
+            const int i = int(x), j = int(y);
+            const int ii = std::min(i + 1, w - 1), jj = std::min(j + 1, h - 1);
+            const float a = x - i, b = y - j;
+            Sample s;
+            s.add(cells[size_t(j) * w + i], (1-a)*(1-b));
+            s.add(cells[size_t(j) * w + ii], a*(1-b));
+            s.add(cells[size_t(jj) * w + i], (1-a)*b);
+            s.add(cells[size_t(jj) * w + ii], a*b);
+            return s;
+        }
+    };
+    const int W = f.W, H = f.H;
+    std::vector<Level> pyramid;
+    pyramid.emplace_back((W+3)/4, (H+3)/4);
+    auto& base = pyramid.front();
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < H; y += 4) {
+        for (int j = y; j < std::min(y+4, H); ++j) {
+            for (int x = 0; x < W; ++x) {
+                const size_t i = size_t(j) * W + x;
+                if (f.coc[i] < -.5f) continue;
+                const float* colour = f.out + 3*i;
+                auto& a = base.at(x/4, y/4);
+                a.r += colour[0]; a.g += colour[1]; a.b += colour[2]; a.w += 1.f;
+            }
+        }
+    }
+    for (int pitch = 4; pitch < 2 * radius; pitch *= 2) {
+        const auto& prev = pyramid.back();
+        if (prev.w == 1 && prev.h == 1) break;
+        Level next((prev.w+1)/2, (prev.h+1)/2);
+        for (int y = 0; y < prev.h; ++y)
+            for (int x = 0; x < prev.w; ++x)
+                next.at(x/2, y/2).add(prev.cells[size_t(y)*prev.w+x], .25f);
+        pyramid.push_back(std::move(next));
+    }
+    // Pull reliable background colour down to the finer grid. Confidence
+    // rolls off continuously as visible background support disappears.
+    for (size_t level = pyramid.size() - 1; level > 0; --level) {
+        const auto& coarse = pyramid[level];
+        auto& fine = pyramid[level-1];
+        for (int y = 0; y < fine.h; ++y) {
+            for (int x = 0; x < fine.w; ++x) {
+                auto& cell = fine.at(x, y);
+                if (cell.w < 4.f) cell.add(coarse.sample(x*.5f-.25f, y*.5f-.25f), 1.f-cell.w*.25f);
+            }
+        }
+    }
+    const auto& filled = pyramid.front();
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = size_t(y)*W+x;
+            if (f.coc[i] >= -.5f) continue;
+            const auto a = filled.sample(x*.25f-.375f, y*.25f-.375f);
+            if (a.w <= 0.f) continue;
+            const float blend = std::min(1.f, -f.coc[i]-.5f) * std::min(1.f, 16.f*a.w);
+            float* out = f.out + i*3;
+            out[0] += blend * (a.r/a.w-out[0]);
+            out[1] += blend * (a.g/a.w-out[1]);
+            out[2] += blend * (a.b/a.w-out[2]);
+        }
+    }
+}
+
+bool compositeDepth(const Imagefloat* src, Imagefloat* dst, const LensBlurParams& params,
+                    const lenscharacter::Traits& traits, double fullW, double fullH,
+                    int originX, int originY, double s, const std::vector<float>& coc,
+                    float nearest, float farthest, const std::function<bool()>& superseded,
+                    float* frontPixels = nullptr, const NearSample* nearSamples = nullptr)
+{
+    const int W = src->getWidth(), H = src->getHeight();
+    const double diagonal = std::sqrt(fullW * fullW + fullH * fullH);
+    const float white = 65535.f;
+    if (farthest < 0.5f && nearest > -0.5f) {
+        if (traits.glow <= 0.01f) {
+            return false;
+        }
+
+        // Nothing out of focus, but the lens still veils.
+        if (dst != src) {
+            for (int y = 0; y < H; ++y) {
+                std::copy(src->r(y), src->r(y) + W, dst->r(y));
+                std::copy(src->g(y), src->g(y) + W, dst->g(y));
+                std::copy(src->b(y), src->b(y) + W, dst->b(y));
+            }
+        }
+
+        focusGlow(dst, traits.glow, diagonal / s);
+        return true;
+    }
+
+    // Signed centres, nearest first.
+    std::vector<float> centres;
+    const std::vector<float> front = layerRadii(-nearest, 1.42f);
+    const std::vector<float> behind = layerRadii(farthest, params.focusMode == 1 ? 1.42f : 1.26f);
+
+    for (auto it = front.rbegin(); it != front.rend(); ++it) {
+        centres.push_back(-*it);
+    }
+
+    centres.push_back(0.f);
+    centres.insert(centres.end(), behind.begin(), behind.end());
+
+    std::vector<float> out(static_cast<size_t>(W) * H * 3, 0.f);
+    LayerFrame frame;
+    frame.src = src;
+    frame.coc = coc.data();
+    frame.out = out.data();
+    frame.white = white;
+    frame.W = W;
+    frame.H = H;
+    frame.fullW = fullW;
+    frame.fullH = fullH;
+    frame.originX = originX;
+    frame.originY = originY;
+    frame.scale = s;
+    frame.boost = static_cast<float>(params.bokeh / 100.0) * 24.f;
+    frame.traits = &traits;
+    frame.front = frontPixels;
+    frame.nearSamples = nearSamples;
+    const RadiusSupport support(coc, nearSamples, W, H, nearest, farthest);
+    frame.support = &support;
+
+    // Under-painting: the whole picture, well blurred. It only shows where a
+    // blurred foreground thins out over something the layers behind it had
+    // no colour for, in place of that foreground's own sharp pixels.
+    {
+        BlurLayer under;
+        under.centre = 0.5f * std::max(farthest, -nearest);
+        if (params.focusMode != 1 && nearest < -3.f) {
+            frame.backScale = .75f / -nearest;
+            under.centre = std::max(under.centre, -nearest * 1.12f);
+        }
+        under.below = under.above = under.centre;
+        under.first = under.last = true;
+        compositeLayer(frame, under, true);
+    }
+
+    const int count = static_cast<int>(centres.size());
+
+    for (int k = count - 1; k >= 0; --k) {
+        if (superseded && superseded()) {
+            return false;
+        }
+        BlurLayer layer;
+        layer.centre = centres[k];
+        layer.first = k == 0;
+        layer.last = k == count - 1;
+        layer.below = layer.first ? layer.centre : centres[k - 1];
+        layer.above = layer.last ? layer.centre : centres[k + 1];
+        compositeLayer(frame, layer, false);
+        if (layer.centre == 0.f && nearest < -3.f && farthest >= -.5f && params.focusMode != 1) {
+            extendBackground(frame, -nearest);
+        }
+    }
+
+    // With nothing blurred in front of the focus plane, a pixel in focus is
+    // its own colour laid over everything behind it: it keeps its exact
+    // value.
+    const bool keepSharp = nearest > -0.5f;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (int y = 0; y < H; ++y) {
+        const float *o = &out[static_cast<size_t>(y) * W * 3];
+        const float *cocRow = &coc[static_cast<size_t>(y) * W];
+        const float *sr = src->r(y);
+        const float *sg = src->g(y);
+        const float *sb = src->b(y);
+        float *dr = dst->r(y);
+        float *dg = dst->g(y);
+        float *db = dst->b(y);
+
+        for (int x = 0; x < W; ++x, o += 3) {
+            if (keepSharp && cocRow[x] == 0.f) {
+                dr[x] = sr[x];
+                dg[x] = sg[x];
+                db[x] = sb[x];
+            } else {
+                dr[x] = o[0];
+                dg[x] = o[1];
+                db[x] = o[2];
+            }
+        }
+    }
+
+    focusGlow(dst, traits.glow, diagonal / s);
+    return true;
+}
+
 bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams &params, double expcomp,
-                   int fw, int fh, int originX, int originY, double scale, const PartnerDepth *depth)
+                   int fw, int fh, int originX, int originY, double scale, const PartnerDepth *depth,
+                   bool& provisional, const std::function<bool()>& superseded,
+                   std::vector<float>* field)
 {
     const int W = src->getWidth();
     const int H = src->getHeight();
@@ -1274,7 +1693,11 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
     }();
     std::unique_ptr<DepthReader> reader;
 
-    if (!plane) {
+    const bool reuse = field && field->size() == size_t(W) * H;
+    if (field && !reuse) {
+        field->resize(size_t(W) * H);
+    }
+    if (!plane && !reuse) {
         reader.reset(new DepthReader(*depth, *src, fullW, fullH, originX, originY, s, white, !noRefine));
     }
 
@@ -1300,12 +1723,17 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
                 const float offset = static_cast<float>(
                     ((originX + x * s - lineX) * planeSin - (originY + y * s - lineY) * planeCos) * planeScale);
                 c = maxRadius * lenscharacter::signedBlur(-offset, 0.f, tolerance);
+            } else if (reuse) {
+                c = maxRadius * (*field)[size_t(y) * W + x];
             } else {
                 const float d = reader->at(x, y, r[x], g[x], b[x]);
                 // What the estimator could not see stays as it is.
-                c = d < 0.f
-                    ? 0.f
-                    : maxRadius * lenscharacter::signedBlur(lenscharacter::inverseDistance(d, depth->farRatio), uFocus, tolerance);
+                const float defocus = d < 0.f ? 0.f
+                    : lenscharacter::signedBlur(lenscharacter::inverseDistance(d, depth->farRatio), uFocus, tolerance);
+                if (field) {
+                    (*field)[size_t(y) * W + x] = defocus;
+                }
+                c = maxRadius * defocus;
             }
 
             row[x] = c;
@@ -1314,107 +1742,112 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
         }
     }
 
-    if (farthest < 0.5f && nearest > -0.5f) {
-        if (traits.glow <= 0.01f) {
-            return false;
-        }
-
-        // Nothing out of focus, but the lens still veils.
-        if (dst != src) {
-            for (int y = 0; y < H; ++y) {
-                std::copy(src->r(y), src->r(y) + W, dst->r(y));
-                std::copy(src->g(y), src->g(y) + W, dst->g(y));
-                std::copy(src->b(y), src->b(y) + W, dst->b(y));
-            }
-        }
-
-        focusGlow(dst, traits.glow, diagonal / s);
-        return true;
+    // Keep the signed focus field at crop resolution. Bound only the
+    // multi-layer compositor, in scene-linear light, during fit-view edits.
+    const int step = provisional ? std::min(6, int(std::ceil(std::sqrt(double(W) * H / 320000.0)))) : 1;
+    provisional = step > 1;
+    if (!provisional) {
+        return compositeDepth(src, dst, params, traits, fullW, fullH, originX, originY, s,
+                              coc, nearest, farthest, superseded);
     }
-
-    // Signed centres, nearest first.
-    std::vector<float> centres;
-    const std::vector<float> front = layerRadii(-nearest);
-    const std::vector<float> behind = layerRadii(farthest);
-
-    for (auto it = front.rbegin(); it != front.rend(); ++it) {
-        centres.push_back(-*it);
+    const int w = (W + step - 1) / step, h = (H + step - 1) / step;
+    Imagefloat small(w, h), blurred(w, h);
+    std::vector<float> radii(size_t(w) * h);
+    std::vector<NearSample> nearSamples;
+    if (!plane && farthest - nearest > 1.5f * step) {
+        nearSamples.resize(size_t(w) * h);
     }
-
-    centres.push_back(0.f);
-    centres.insert(centres.end(), behind.begin(), behind.end());
-
-    std::vector<float> out(static_cast<size_t>(W) * H * 3, 0.f);
-    LayerFrame frame;
-    frame.src = src;
-    frame.coc = coc.data();
-    frame.out = out.data();
-    frame.white = white;
-    frame.W = W;
-    frame.H = H;
-    frame.fullW = fullW;
-    frame.fullH = fullH;
-    frame.originX = originX;
-    frame.originY = originY;
-    frame.scale = s;
-    frame.boost = static_cast<float>(params.bokeh / 100.0) * 24.f;
-    frame.traits = &traits;
-
-    // Under-painting: the whole picture, well blurred. It only shows where a
-    // blurred foreground thins out over something the layers behind it had
-    // no colour for, in place of that foreground's own sharp pixels.
-    {
-        BlurLayer under;
-        under.centre = 0.5f * std::max(farthest, -nearest);
-        under.below = under.above = under.centre;
-        under.first = under.last = true;
-        compositeLayer(frame, under, true);
-    }
-
-    const int count = static_cast<int>(centres.size());
-
-    for (int k = count - 1; k >= 0; --k) {
-        BlurLayer layer;
-        layer.centre = centres[k];
-        layer.first = k == 0;
-        layer.last = k == count - 1;
-        layer.below = layer.first ? layer.centre : centres[k - 1];
-        layer.above = layer.last ? layer.centre : centres[k + 1];
-        compositeLayer(frame, layer, false);
-    }
-
-    // With nothing blurred in front of the focus plane, a pixel in focus is
-    // its own colour laid over everything behind it: it keeps its exact
-    // value.
-    const bool keepSharp = nearest > -0.5f;
-
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 16)
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float r = 0, g = 0, b = 0, c = 0;
+            float lo = farthest, hi = nearest;
+            const int endY = std::min(H, (y + 1) * step), endX = std::min(W, (x + 1) * step);
+            for (int v = y * step; v < endY; ++v) {
+                for (int u = x * step; u < endX; ++u) {
+                    r += src->r(v)[u];
+                    g += src->g(v)[u];
+                    b += src->b(v)[u];
+                    const float z = coc[size_t(v) * W + u];
+                    c += z;
+                    lo = std::min(lo, z);
+                    hi = std::max(hi, z);
+                }
+            }
+            int count = (endY - y * step) * (endX - x * step);
+            if (!nearSamples.empty() && hi - lo > 1.5f * step) {
+                // Only visit mixed cells twice. Each surface receives its
+                // actual fraction of the cell, including at partial borders.
+                NearSample a{};
+                int n = 0;
+                for (int v = y * step; v < endY; ++v) {
+                    for (int u = x * step; u < endX; ++u) {
+                        const float z = coc[size_t(v) * W + u];
+                        if (z < .5f * (lo + hi)) {
+                            a.r += src->r(v)[u];
+                            a.g += src->g(v)[u];
+                            a.b += src->b(v)[u];
+                            a.coc += z;
+                            ++n;
+                        }
+                    }
+                }
+                r -= a.r;
+                g -= a.g;
+                b -= a.b;
+                c -= a.coc;
+                nearSamples[size_t(y) * w + x] = {a.r/n, a.g/n, a.b/n, a.coc/(step*n), float(n)/count};
+                count -= n;
+            }
+            const float inv = 1.f / count;
+            small.r(y)[x] = r * inv;
+            small.g(y)[x] = g * inv;
+            small.b(y)[x] = b * inv;
+            radii[size_t(y) * w + x] = c * inv / step;
+        }
+    }
+    // A sharp background pixel can still receive light from a defocused
+    // foreground. Keep that contribution separate for guided upsampling.
+    std::vector<float> front;
+    if (!plane && nearest < -.5f * step && farthest >= -.5f)
+        front.resize(size_t(w) * h * 4, 0.f);
+    if (!compositeDepth(&small, &blurred, params, traits, fullW, fullH, originX, originY,
+                        s * step, radii, nearest / step, farthest / step, superseded,
+                        front.empty() ? nullptr : front.data(), nearSamples.empty() ? nullptr : nearSamples.data())) {
+        return false;
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
 #endif
     for (int y = 0; y < H; ++y) {
-        const float *o = &out[static_cast<size_t>(y) * W * 3];
-        const float *cocRow = &coc[static_cast<size_t>(y) * W];
-        const float *sr = src->r(y);
-        const float *sg = src->g(y);
-        const float *sb = src->b(y);
-        float *dr = dst->r(y);
-        float *dg = dst->g(y);
-        float *db = dst->b(y);
-
-        for (int x = 0; x < W; ++x, o += 3) {
-            if (keepSharp && cocRow[x] == 0.f) {
-                dr[x] = sr[x];
-                dg[x] = sg[x];
-                db[x] = sb[x];
-            } else {
-                dr[x] = o[0];
-                dg[x] = o[1];
-                db[x] = o[2];
+        const float v = std::max(0.f, (y + 0.5f) / step - 0.5f);
+        const int y0 = int(v), y1 = std::min(y0 + 1, h - 1);
+        for (int x = 0; x < W; ++x) {
+            const float u = std::max(0.f, (x + 0.5f) / step - 0.5f);
+            const int x0 = int(u), x1 = std::min(x0 + 1, w - 1);
+            const float mix = std::min(1.f, std::abs(coc[size_t(y) * W + x]) / step);
+            float spill[4] = {};
+            if (!front.empty() && mix < 1.f) {
+                const auto cell = [&](int i, int j) { return &front[(size_t(j)*w+i)*4]; };
+                for (int k = 0; k < 4; ++k) {
+                    const float top = cell(x0,y0)[k] + (u-x0)*(cell(x1,y0)[k]-cell(x0,y0)[k]);
+                    const float bottom = cell(x0,y1)[k] + (u-x0)*(cell(x1,y1)[k]-cell(x0,y1)[k]);
+                    spill[k] = top + (v-y0)*(bottom-top);
+                }
             }
+            const auto sample = [&](float sharp, const float* a, const float* b, int channel) {
+                sharp += spill[channel] - sharp * spill[3];
+                const float top = a[x0] + (u - x0) * (a[x1] - a[x0]);
+                const float bottom = b[x0] + (u - x0) * (b[x1] - b[x0]);
+                return sharp + mix * (top + (v - y0) * (bottom - top) - sharp);
+            };
+            dst->r(y)[x] = sample(src->r(y)[x], blurred.r(y0), blurred.r(y1), 0);
+            dst->g(y)[x] = sample(src->g(y)[x], blurred.g(y0), blurred.g(y1), 1);
+            dst->b(y)[x] = sample(src->b(y)[x], blurred.b(y0), blurred.b(y1), 2);
         }
     }
-
-    focusGlow(dst, traits.glow, diagonal / s);
     return true;
 }
 
@@ -1526,7 +1959,16 @@ bool ImProcFunctions::lensBlurScene(const Imagefloat *src, Imagefloat *dst, cons
                                     double expcomp, int fw, int fh, int originX, int originY, double scale,
                                     const PartnerDepth *depth)
 {
-    if (!src || !dst || !lensBlurSceneActive(params)
+    bool provisional = false;
+    return renderLensPreview(src, dst, params, expcomp, fw, fh, originX, originY, scale, depth, provisional, {});
+}
+
+bool rtengine::renderLensPreview(const Imagefloat* src, Imagefloat* dst, const LensBlurParams& params,
+                                 double expcomp, int fw, int fh, int originX, int originY, double scale,
+                                 const PartnerDepth* depth, bool& provisional, const std::function<bool()>& superseded,
+                                 std::vector<float>* field)
+{
+    if (!src || !dst || !ImProcFunctions::lensBlurSceneActive(params)
             || src->getWidth() != dst->getWidth() || src->getHeight() != dst->getHeight()) {
         return false;
     }
@@ -1538,13 +1980,16 @@ bool ImProcFunctions::lensBlurScene(const Imagefloat *src, Imagefloat *dst, cons
 
     if (probe) {
         depth = probe.get();
+        // Allow the CLI probe to exercise the same reduced pass as a drag.
+        const char* preview = std::getenv("STEEP_LENSBLUR_PROBE_PREVIEW");
+        provisional = provisional || (preview && preview[0] == '1');
     }
 
     // No map (yet): the picture is left alone. Brightness is not distance.
     // A tilted plane needs none.
-    if (lensBlurSceneNeedsDepth(params) && (!depth || !depth->valid())) {
+    if (ImProcFunctions::lensBlurSceneNeedsDepth(params) && (!depth || !depth->valid())) {
         return false;
     }
 
-    return depthLensBlur(src, dst, params, expcomp, fw, fh, originX, originY, scale, depth);
+    return depthLensBlur(src, dst, params, expcomp, fw, fh, originX, originY, scale, depth, provisional, superseded, field);
 }

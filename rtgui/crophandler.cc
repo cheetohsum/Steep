@@ -17,6 +17,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "crophandler.h"
+#include "cropframescale.h"
 
 #include <cstring>
 #include "guiutils.h"
@@ -30,6 +31,14 @@
 #include "rtengine/rt_math.h"
 
 using namespace rtengine;
+
+struct CropHandler::PreparedFrame {
+    PendingUpdate view;
+    steep::cropframe::Pixels display, data;
+    procparams::CropParams crop;
+    procparams::ColorManagementParams color;
+    unsigned long long serial = 0, newest = 0;
+};
 
 CropHandler::CropHandler() :
     cropParams(new procparams::CropParams),
@@ -46,8 +55,6 @@ CropHandler::CropHandler() :
     cropW(0),
     cropH(0),
     enabled(false),
-    cropimg_width(0),
-    cropimg_height(0),
     deviceScale(1),
     isLowUpdatePriority(false),
     ipc(nullptr),
@@ -60,6 +67,9 @@ CropHandler::CropHandler() :
 
 CropHandler::~CropHandler ()
 {
+    if (crop) {
+        crop->detachListener();
+    }
     idle_register.destroy();
 
     if (ipc) {
@@ -93,7 +103,7 @@ void CropHandler::disconnectCrop ()
     }
 
     idle_register.destroy();
-    redraw_needed = false;
+    resetFrames();
     cropPixbuf.clear();
     heldPixbuf.clear();
     cropPixbuftrue.clear();
@@ -119,7 +129,7 @@ void CropHandler::newImage (StagedImageProcessor* ipc_, bool isDetailWindow)
     // Cancel any pending idle callbacks from the previous IPC's processing
     // to prevent stale callbacks from firing after the image has changed.
     idle_register.destroy();
-    redraw_needed = false;
+    resetFrames();
     cropPixbuf.clear();
     heldPixbuf.clear();
     cropPixbuftrue.clear();
@@ -332,15 +342,12 @@ void CropHandler::setDeviceScale(int scale) {
     update();
 }
 
-bool CropHandler::acceptUpdate(const PendingUpdate& pending) const
+void CropHandler::resetFrames()
 {
-    bool accept =
-        pending.x == cropX &&
-        pending.y == cropY &&
-        pending.width == cropW &&
-        pending.height == cropH &&
-        pending.scale == (zoom >= 1000 ? 1 : zoom / 10);
-    return accept;
+    std::lock_guard<std::mutex> lock(frameMutex_);
+    ++viewport_.revision;
+    pendingFrame_.reset();
+    redraw_needed = false;
 }
 
 void CropHandler::setDetailedCrop(
@@ -355,171 +362,111 @@ void CropHandler::setDetailedCrop(
     int askip
 )
 {
-    if (!enabled) {
+    if (!enabled || !im) {
+        return;
+    }
+    auto frame = std::make_unique<PreparedFrame>();
+    {
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        frame->view = viewport_;
+    }
+    const auto& v = frame->view;
+    if (v.x != ax || v.y != ay || v.width != aw || v.height != ah || v.scale != askip || v.zoom <= 0) {
         return;
     }
 
-    cimg.lock ();
+    frame->serial = edittrace::lastPublishedSerial();
+    frame->newest = edittrace::lastPublishedNewestSerial();
+    frame->crop = cp;
+    frame->color = cmp;
+    const float scale = v.zoom >= 1000 ? v.zoom / 1000.f : float((v.zoom / 10) * 10) / v.zoom;
+    const auto prepare = [&](IImage8* src) {
+        return steep::cropframe::prepare(src->getData(), src->getWidth(), src->getHeight(),
+                                         v.limitWidth, v.limitHeight, scale);
+    };
 
-    // A null "true" image means the engine skipped the output-profile
-    // conversion because nothing was reading it (see wantsTrueImage). The
-    // previously converted buffer is kept so an overlay or readout that
-    // becomes active mid-drag still has pixels to work with; it is replaced
-    // on the next pass that produces one.
-    const bool haveTrueImage = imtrue != nullptr;
-
-    PendingUpdate received = {};
-    received.x = ax;
-    received.y = ay;
-    received.width = aw;
-    received.height = ah;
-    received.scale = askip;
-
-    bool accepted = acceptUpdate(received);
-    if (accepted) {
-        *cropParams = cp;
-        *colorParams = cmp;
-        // A late render for an old zoom must not erase an accepted frame
-        // that is still waiting for the GUI idle callback.
-        cropimgtrue.clear();
-        cropimg_width = im->getWidth ();
-        cropimg_height = im->getHeight ();
-        const std::size_t cropimg_size = 3 * cropimg_width * cropimg_height;
-        cropimg.assign(im->getData(), im->getData() + cropimg_size);
-
-        if (haveTrueImage) {
-            cropimgtrue.assign(imtrue->getData(), imtrue->getData() + cropimg_size);
+    // The render thread owns both sources until this callback returns.
+    // Neither the GTK drawing lock nor the mailbox is held while scaling.
+    const bool trace = edittrace::enabled();
+    const auto start = trace ? edittrace::nowUs() : 0;
+    frame->display = prepare(im);
+    const auto displayDone = trace ? edittrace::nowUs() : 0;
+    if (!frame->display) {
+        return;
+    }
+    if (imtrue && imtrue->getWidth() == im->getWidth() && imtrue->getHeight() == im->getHeight()) {
+        frame->data = prepare(imtrue);
+    }
+    if (trace) {
+        edittrace::logf("cropPrepare serial=%llu displayMs=%.2f trueMs=%.2f scale=%.4f",
+                        frame->serial, (displayDone - start) / 1000.,
+                        (edittrace::nowUs() - displayDone) / 1000., scale);
+    }
+    {
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        if (!enabled || v.revision != viewport_.revision) {
+            return;
         }
-        pendingUpdate = received;
-
-        bool expected = false;
-
-        if (redraw_needed.compare_exchange_strong(expected, true)) {
-            idle_register.add(
-                [this]() -> bool
-                {
-                    const long long idleStartUs = rtengine::edittrace::enabled()
-                        ? rtengine::edittrace::nowUs() : 0;
-                    long long scaleDoneUs = idleStartUs;
-
-                    cimg.lock ();
-
-                    if (redraw_needed.exchange(false)) {
-                        if (!enabled) {
-                            cropPixbuf.clear ();
-                            heldPixbuf.clear ();
-                            cropimg.clear();
-                            cropimgtrue.clear();
-                            cimg.unlock ();
-                            return false;
-                        }
-
-                        if (!cropimg.empty()) {
-                            if (acceptUpdate(pendingUpdate)) {
-                                // calculate final image size
-                                float czoom = zoom >= 1000 ?
-                                    zoom / 1000.f :
-                                    float((zoom/10) * 10) / float(zoom);
-
-                                int imw = cropimg_width * czoom;
-                                int imh = cropimg_height * czoom;
-
-                                hidpi::DeviceSize window = getDeviceWSize();
-                                if (imw > window.width) {
-                                    imw = window.width;
-                                }
-                                if (imh > window.height) {
-                                    imh = window.height;
-                                }
-
-                                Glib::RefPtr<Gdk::Pixbuf> tmpPixbuf = Gdk::Pixbuf::create_from_data (cropimg.data(), Gdk::COLORSPACE_RGB, false, 8, cropimg_width, cropimg_height, 3 * cropimg_width);
-                                cropPixbuf = Gdk::Pixbuf::create (Gdk::COLORSPACE_RGB, false, 8, imw, imh);
-                                tmpPixbuf->scale (cropPixbuf, 0, 0, imw, imh, 0, 0, czoom, czoom, Gdk::INTERP_TILES);
-                                tmpPixbuf.clear ();
-
-                                const ImageSize fullSize = getFullImageSize();
-                                cropPixbufGeometry.x = pendingUpdate.x;
-                                cropPixbufGeometry.y = pendingUpdate.y;
-                                cropPixbufGeometry.zoom = getZoomFactor();
-                                cropPixbufGeometry.fullWidth = fullSize.width;
-                                cropPixbufGeometry.fullHeight = fullSize.height;
-                                // The frame that matches the window is back.
-                                heldPixbuf.clear ();
-
-                                if (!cropimgtrue.empty()) {
-                                    Glib::RefPtr<Gdk::Pixbuf> tmpPixbuftrue = Gdk::Pixbuf::create_from_data (cropimgtrue.data(), Gdk::COLORSPACE_RGB, false, 8, cropimg_width, cropimg_height, 3 * cropimg_width);
-                                    cropPixbuftrue = Gdk::Pixbuf::create (Gdk::COLORSPACE_RGB, false, 8, imw, imh);
-                                    tmpPixbuftrue->scale (cropPixbuftrue, 0, 0, imw, imh, 0, 0, czoom, czoom, Gdk::INTERP_TILES);
-                                    tmpPixbuftrue.clear ();
-                                    trueImagePresent.store(true, std::memory_order_release);
-                                } else if (cropPixbuftrue
-                                           && (cropPixbuftrue->get_width() != imw
-                                               || cropPixbuftrue->get_height() != imh)) {
-                                    // Geometry moved under the kept buffer:
-                                    // consumers index it by its own size, but
-                                    // pixels from a different framing would be
-                                    // silently wrong. Drop it instead; every
-                                    // reader null-checks.
-                                    cropPixbuftrue.clear ();
-                                    trueImagePresent.store(false, std::memory_order_release);
-                                }
-                            }
-
-                            cropimg.clear();
-                            cropimgtrue.clear();
-                        }
-
-                        cimg.unlock ();
-
-                        if (idleStartUs) {
-                            scaleDoneUs = rtengine::edittrace::nowUs();
-                        }
-
-                        if (displayHandler) {
-                            displayHandler->cropImageUpdated ();
-
-                            if (initial.exchange(false)) {
-                                displayHandler->initialImageArrived ();
-                            }
-
-                            // End of the line for one slider tick: engine
-                            // publish -> GUI idle -> pixbuf scale -> redraw.
-                            const unsigned long long serial =
-                                rtengine::edittrace::lastPublishedSerial();
-
-                            if (serial != 0) {
-                                // newestLag is what the user perceives: how
-                                // far behind the slider the picture is.
-                                const unsigned long long newest =
-                                    rtengine::edittrace::lastPublishedNewestSerial();
-                                rtengine::edittrace::logf(
-                                    "cropPainted serial=%llu totalLatency=%.1fms newest=%llu newestLag=%.1fms scaleMs=%.1f drawMs=%.1f",
-                                    serial, rtengine::edittrace::ageMs(serial),
-                                    newest, rtengine::edittrace::ageMs(newest),
-                                    (scaleDoneUs - idleStartUs) / 1000.0,
-                                    (rtengine::edittrace::nowUs() - scaleDoneUs) / 1000.0);
-                            }
-                        }
-                    } else {
-                        cimg.unlock();
-                    }
-
-                    return false;
-                }
-            );
+        pendingFrame_ = std::move(frame);
+        if (redraw_needed.exchange(true)) {
+            return;
         }
     }
+    idle_register.add([this]() {
+        publishFrame();
+        return false;
+    });
+}
 
-    cimg.unlock ();
+void CropHandler::publishFrame()
+{
+    const auto start = edittrace::enabled() ? edittrace::nowUs() : 0;
+    std::unique_ptr<PreparedFrame> frame;
+    {
+        MyMutex::MyLock drawing(cimg);
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        redraw_needed = false;
+        frame = std::move(pendingFrame_);
+        if (!enabled || !frame || frame->view.revision != viewport_.revision) {
+            return;
+        }
+        const auto& v = frame->view;
+        *cropParams = frame->crop;
+        *colorParams = frame->color;
+        cropPixbuf = Glib::wrap(frame->display.get(), true);
+        cropPixbufGeometry = {v.x, v.y, v.zoom >= 1000 ? v.zoom / 1000.f : 10.f / v.zoom, v.fullWidth, v.fullHeight};
+        heldPixbuf.clear();
+        if (frame->data) {
+            cropPixbuftrue = Glib::wrap(frame->data.get(), true);
+            trueRevision_ = v.revision;
+        } else if (trueRevision_ != v.revision || (cropPixbuftrue &&
+                   (cropPixbuftrue->get_width() != cropPixbuf->get_width()
+                    || cropPixbuftrue->get_height() != cropPixbuf->get_height()))) {
+            cropPixbuftrue.clear();
+        }
+        trueImagePresent.store(bool(cropPixbuftrue), std::memory_order_release);
+    }
+    const auto installed = start ? edittrace::nowUs() : 0;
+    if (displayHandler) {
+        displayHandler->cropImageUpdated();
+        if (initial.exchange(false)) {
+            displayHandler->initialImageArrived();
+        }
+    }
+    if (frame->serial && start) {
+        edittrace::logf("cropPainted serial=%llu totalLatency=%.1fms newest=%llu newestLag=%.1fms installMs=%.2f drawMs=%.2f",
+                        frame->serial, edittrace::ageMs(frame->serial), frame->newest, edittrace::ageMs(frame->newest),
+                        (installed - start) / 1000., (edittrace::nowUs() - installed) / 1000.);
+    }
 }
 
 void CropHandler::getWindow(int& cwx, int& cwy, int& cww, int& cwh, int& cskip)
 {
-    cwx = cropX;
-    cwy = cropY;
-    // These values already accounted for HiDPI scaling.
-    cww = cropW;
-    cwh = cropH;
+    std::lock_guard<std::mutex> lock(frameMutex_);
+    cwx = viewport_.x;
+    cwy = viewport_.y;
+    cww = viewport_.width;
+    cwh = viewport_.height;
 
     // hack: if called before first size allocation the size will be 0
     if (cww == 0) {
@@ -530,7 +477,7 @@ void CropHandler::getWindow(int& cwx, int& cwy, int& cww, int& cwh, int& cskip)
         cwh = 32;
     }
 
-    cskip = zoom >= 1000 ? 1 : zoom/10;
+    cskip = viewport_.scale;
 }
 
 void CropHandler::update ()
@@ -560,8 +507,9 @@ void CropHandler::setEnabled (bool e)
         }
 
         cimg.lock();
-        cropimg.clear();
-        cropimgtrue.clear();
+        resetFrames();
+        cropPixbuftrue.clear();
+        trueImagePresent.store(false, std::memory_order_release);
         cropPixbuf.clear();
         heldPixbuf.clear();
         cimg.unlock();
@@ -746,6 +694,17 @@ void CropHandler::compDim()
     }
     if (cropH > fullH) {
         cropH = fullH;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(frameMutex_);
+        const auto& v = viewport_;
+        if (v.x != cropX || v.y != cropY || v.width != cropW || v.height != cropH || v.zoom != zoom
+            || v.limitWidth != output.width || v.limitHeight != output.height
+            || v.fullWidth != fullW || v.fullHeight != fullH) {
+            viewport_ = {cropX, cropY, cropW, cropH, zoom >= 1000 ? 1 : zoom / 10,
+                         zoom, output.width, output.height, fullW, fullH, v.revision + 1};
+        }
     }
 
     // Update display position

@@ -37,11 +37,15 @@
 #include "rtengine/rtengine.h"
 #ifdef RT_AI_MASKING
 #include "rtengine/aisubjectmodel.h"
+#include "rtengine/samselector.h"
+#include <thread>
+#include <chrono>
 #endif
 #include "options.h"
 #include "soundman.h"
 #include "rtimage.h"
 #include "version.h"
+#include "buildidentity.h"
 #include "extprog.h"
 #include "pathutils.h"
 
@@ -65,6 +69,26 @@ namespace
 {
 
 bool fast_export = false;
+
+// Explicit diagnostics only. Never map or launch the GUI during normal CLI runs.
+void printBinaryInfo(const char* label, const Glib::ustring& path)
+{
+    std::cout << label << ": " << path.raw() << "\n";
+    GMappedFile* file = g_mapped_file_new(path.c_str(), false, nullptr);
+    if (!file) {
+        std::cout << "  Unavailable\n";
+        return;
+    }
+    const auto bytes = g_mapped_file_get_contents(file);
+    const auto length = g_mapped_file_get_length(file);
+    auto sum = g_compute_checksum_for_data(G_CHECKSUM_SHA256, reinterpret_cast<const guchar*>(bytes), length);
+    std::cout << "  SHA256: " << sum << "\n";
+    g_free(sum);
+    const auto revision = steep::buildRevision().raw();
+    const bool found = std::search(bytes, bytes + length, revision.begin(), revision.end()) != bytes + length;
+    std::cout << "  CLI revision present: " << (found ? "yes" : "no") << "\n";
+    g_mapped_file_unref(file);
+}
 
 }
 
@@ -136,6 +160,21 @@ int main (int argc, char **argv)
     app.setCreditsPath(CREDITS_SEARCH_PATH);
     app.setLicensePath(LICENCE_SEARCH_PATH);
 #endif // BUILD_BUNDLE
+
+    if (argc == 2 && std::string(argv[1]) == "--build-info") {
+        std::cout << steep::buildDiagnostics(app.argv0()).raw();
+        const auto executable = steep::executablePath();
+        if (!executable.empty()) {
+            printBinaryInfo("CLI", executable);
+#ifdef _WIN32
+            const auto gui = "steep.exe";
+#else
+            const auto gui = "steep";
+#endif
+            printBinaryInfo("GUI", Glib::build_filename(Glib::path_get_dirname(executable), gui));
+        }
+        return 0;
+    }
 
     Options& options = app.mut_options();
     Glib::ustring lensfunDbPath = LENSFUN_DB_PATH;
@@ -850,6 +889,13 @@ int processLineParams ( int argc, char **argv )
         }
 #endif
 
+#ifdef RT_AI_MASKING
+        // Simulate the lead between arming Remove Object and the first click.
+        if (const auto* lead = std::getenv("STEEP_CLI_SAM_LEAD_MS")) {
+            rtengine::SamSelector::getInstance().warmUp();
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(10000, std::max(0, std::atoi(lead)))));
+        }
+#endif
         job = rtengine::ProcessingJob::create (ii, currentParams, fast_export);
 
         if ( !job ) {
@@ -865,7 +911,7 @@ int processLineParams ( int argc, char **argv )
         if ( !resultImage ) {
             errors++;
             std::cerr << "Error processing: " << inputFile << std::endl;
-            rtengine::ProcessingJob::destroy ( job );
+            ii->decreaseRef(); // processImage has already consumed job
             continue;
         }
 

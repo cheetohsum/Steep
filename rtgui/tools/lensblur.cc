@@ -24,6 +24,9 @@
 #include "rtimage.h"
 
 #include "rtengine/lenscharacter.h"
+#ifdef RT_AI_MASKING
+#include "rtengine/aimaskinput.h"
+#endif
 #include "rtengine/procparams.h"
 
 using namespace rtengine;
@@ -220,7 +223,7 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     focusHeader->setOnToggled([this](bool) { toggleFocus(); });
     summaryBox->pack_start(*focusHeader, Gtk::PACK_SHRINK);
 
-    // Focus content (hidden by default)
+    // Focus controls open directly beneath the tool heading.
     focusContent = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
     focusContent->set_no_show_all(true);
 
@@ -231,7 +234,7 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     focusMode->set_active_id("0");
     focusMode->set_tooltip_text(M("TP_LENSBLUR_FOCUSMODE_TOOLTIP"));
     focusModeConn = focusMode->signal_changed().connect(sigc::mem_fun(*this, &LensBlur::focusModeChanged));
-    focusContent->pack_start(*focusMode, Gtk::PACK_SHRINK);
+    focusMode->set_hexpand(true);
 
     // Focus point: click or drag on the photo while the button is down.
     auto *pickRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
@@ -240,10 +243,13 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     pickFocus->set_always_show_image(true);
     pickFocus->set_tooltip_text(M("TP_LENSBLUR_PICKFOCUS_TOOLTIP"));
     pickConn = pickFocus->signal_toggled().connect(sigc::mem_fun(*this, &LensBlur::pickToggled));
-    clearFocus = Gtk::manage(new Gtk::Button(M("TP_LENSBLUR_CLEARFOCUS")));
+    clearFocus = Gtk::manage(new Gtk::Button());
+    clearFocus->set_image(*Gtk::manage(new RTImage("group-reset", Gtk::ICON_SIZE_BUTTON)));
+    clearFocus->get_accessible()->set_name(M("TP_LENSBLUR_CLEARFOCUS"));
     clearFocus->set_tooltip_text(M("TP_LENSBLUR_CLEARFOCUS_TOOLTIP"));
     clearFocus->signal_clicked().connect(sigc::mem_fun(*this, &LensBlur::clearFocusPoint));
-    pickRow->pack_start(*pickFocus, Gtk::PACK_EXPAND_WIDGET);
+    pickRow->pack_start(*focusMode, Gtk::PACK_EXPAND_WIDGET);
+    pickRow->pack_start(*pickFocus, Gtk::PACK_SHRINK);
     pickRow->pack_start(*clearFocus, Gtk::PACK_SHRINK);
     focusContent->pack_start(*pickRow, Gtk::PACK_SHRINK);
 
@@ -265,11 +271,11 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     farLabel->get_style_context()->add_class("dim-label");
     nearFarBox->pack_start(*nearLabel, Gtk::PACK_EXPAND_WIDGET);
     nearFarBox->pack_end(*farLabel, Gtk::PACK_EXPAND_WIDGET);
-    nearFarBox->set_margin_top(-2);
     focusContent->pack_start(*nearFarBox, Gtk::PACK_SHRINK);
 
     range = Gtk::manage(new Adjuster(M("TP_LENSBLUR_RANGE"), 0., 100., 1., 30.));
     range->setAdjusterListener(this);
+    range->set_tooltip_text(M("TP_LENSBLUR_RANGE_TOOLTIP"));
     focusContent->pack_start(*range);
 
     planeAngle = Gtk::manage(new Adjuster(M("TP_LENSBLUR_PLANEANGLE"), -90., 90., 1., 0.));
@@ -278,8 +284,10 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     focusContent->pack_start(*planeAngle);
 
     summaryBox->pack_start(*focusContent, Gtk::PACK_SHRINK);
-
+    summaryBox->reorder_child(*focusHeader, 0);
+    summaryBox->reorder_child(*focusContent, 1);
     summaryBox->show_all();
+    toggleFocus();
 
     // On the photo: a ring where focus was placed, and the whole frame as
     // the place to click.
@@ -306,7 +314,40 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     frame->datum = Geometry::IMAGE;
     frame->filled = true;
     EditSubscriber::mouseOverGeometry.push_back(frame);
+    for (int side = 0; side < 2; ++side) {
+        auto* grip = new Circle();
+        grip->datum = Geometry::IMAGE;
+        grip->radiusInImageSpace = false;
+        grip->radius = 6;
+        grip->innerLineWidth = 2;
+        grip->filled = true;
+        grip->setVisible(false);
+        visibleGeometry.push_back(grip);
+        auto* hit = new Circle();
+        hit->datum = Geometry::IMAGE;
+        hit->radiusInImageSpace = false;
+        hit->radius = 13;
+        hit->filled = true;
+        hit->setHoverable(false);
+        mouseOverGeometry.push_back(hit);
+    }
+    for (int side = 0; side < 2; ++side) {
+        auto* arm = new Line();
+        arm->datum = Geometry::IMAGE;
+        arm->innerLineWidth = 10;
+        arm->setHoverable(false);
+        mouseOverGeometry.push_back(arm);
+    }
 
+#ifdef RT_AI_MASKING
+    // Opening the depth controls gives session construction a head start
+    // without starting any analysis on unrelated photos.
+    amount->signal_map().connect([this]() {
+        if (!batchMode && getExpanded() && !planeMode()) {
+            warmSceneDepthModel();
+        }
+    });
+#endif
     updateSensitivity();
 }
 
@@ -327,6 +368,11 @@ bool LensBlur::planeMode() const
 
 void LensBlur::focusModeChanged()
 {
+#ifdef RT_AI_MASKING
+    if (!batchMode && !planeMode()) {
+        warmSceneDepthModel();
+    }
+#endif
     updateSensitivity();
     updateGeometry();
     model = 2;
@@ -366,11 +412,11 @@ void LensBlur::updateSensitivity()
     cateye->set_sensitive(custom);
     glow->set_sensitive(custom);
     clearFocus->set_sensitive(focusX >= 0.0 && focusY >= 0.0);
-    // A tilted plane has an angle and no focus distance.
+    // Show only the controls that affect the current focus mode.
     const bool plane = planeMode();
-    depth->set_sensitive(!plane);
-    nearFarBox->set_sensitive(!plane);
-    planeAngle->set_sensitive(plane);
+    depth->set_visible(!plane);
+    nearFarBox->set_visible(!plane);
+    planeAngle->set_visible(plane);
 }
 
 void LensBlur::setEditProvider(EditDataProvider *provider)
@@ -380,6 +426,7 @@ void LensBlur::setEditProvider(EditDataProvider *provider)
 
 void LensBlur::pickToggled()
 {
+    rotatingPlane = false;
     if (pickFocus->get_active()) {
         subscribe();
         updateGeometry();
@@ -391,6 +438,7 @@ void LensBlur::pickToggled()
 
 void LensBlur::switchOffEditMode()
 {
+    rotatingPlane = false;
     if (pickFocus->get_active()) {
         const bool wasBlocked = pickConn.block(true);
         pickFocus->set_active(false);
@@ -415,10 +463,11 @@ void LensBlur::updateGeometry()
     }
 
     const bool placed = focusX >= 0.0 && focusY >= 0.0;
-    const rtengine::Coord centre(static_cast<int>(focusX * imW), static_cast<int>(focusY * imH));
+    const rtengine::Coord centre(static_cast<int>((placed ? focusX : .5) * imW),
+                                 static_cast<int>((placed ? focusY : .5) * imH));
     for (int i = 0; i < 2; ++i) {
         static_cast<Circle*>(visibleGeometry.at(i))->center = centre;
-        visibleGeometry.at(i)->setVisible(placed);
+        visibleGeometry.at(i)->setVisible(placed || planeMode());
     }
     {
         // Through the focus point, or the middle of the frame, across it.
@@ -430,6 +479,27 @@ void LensBlur::updateGeometry()
         focusLine->begin = rtengine::Coord(static_cast<int>(cx - reach * std::cos(a)), static_cast<int>(cy - reach * std::sin(a)));
         focusLine->end = rtengine::Coord(static_cast<int>(cx + reach * std::cos(a)), static_cast<int>(cy + reach * std::sin(a)));
         focusLine->setVisible(planeMode());
+        // Intersect each ray with the frame. Keep a grip reachable even
+        // when focus is off-centre or the line is nearly vertical.
+        for (int side = 0; side < 2; ++side) {
+            const double dx = (side ? 1 : -1) * std::cos(a);
+            const double dy = (side ? 1 : -1) * std::sin(a);
+            double span = reach;
+            if (std::abs(dx) > 1e-8) span = std::min(span, (dx < 0. ? -cx : imW - cx) / dx);
+            if (std::abs(dy) > 1e-8) span = std::min(span, (dy < 0. ? -cy : imH - cy) / dy);
+            const double r = std::min(.28 * reach, .75 * span);
+            const rtengine::Coord point(int(cx + r * dx), int(cy + r * dy));
+            auto* grip = static_cast<Circle*>(visibleGeometry.at(3 + side));
+            auto* hit = static_cast<Circle*>(mouseOverGeometry.at(1 + side));
+            const bool show = planeMode() && r > .035 * reach;
+            grip->center = hit->center = point;
+            grip->setVisible(show);
+            hit->setHoverable(show);
+            auto* arm = static_cast<Line*>(mouseOverGeometry.at(3 + side));
+            arm->begin = rtengine::Coord(int(cx + .45 * r * dx), int(cy + .45 * r * dy));
+            arm->end = rtengine::Coord(int(cx + span * dx), int(cy + span * dy));
+            arm->setHoverable(show);
+        }
     }
     static_cast<EditRectangle*>(mouseOverGeometry.at(0))->setXYWH(0, 0, imW, imH);
 }
@@ -463,7 +533,7 @@ void LensBlur::clearFocusPoint()
 
 CursorShape LensBlur::getCursor(int objectID, int xPos, int yPos) const
 {
-    return CSCrosshair;
+    return planeMode() && objectID > 0 ? CSMoveRotate : CSCrosshair;
 }
 
 bool LensBlur::button1Pressed(int modifierKey)
@@ -479,8 +549,13 @@ bool LensBlur::button1Pressed(int modifierKey)
         return false;
     }
 
-    setFocusPoint(std::max(0.0, double(provider->posImage.x) / imW),
-                  std::max(0.0, double(provider->posImage.y) / imH), true);
+    rotatingPlane = planeMode() && provider->getObject() > 0;
+    if (rotatingPlane) {
+        startPlaneAngle = planeAngle->getValue();
+    } else {
+        setFocusPoint(std::max(0.0, double(provider->posImage.x) / imW),
+                      std::max(0.0, double(provider->posImage.y) / imH), true);
+    }
     EditSubscriber::action = EditSubscriber::Action::DRAGGING;
     return true;
 }
@@ -498,6 +573,25 @@ bool LensBlur::drag1(int modifierKey)
         return false;
     }
 
+    if (rotatingPlane) {
+        const bool placed = focusX >= 0. && focusY >= 0.;
+        const double x = provider->posImage.x - (placed ? focusX : .5) * imW;
+        const double y = provider->posImage.y - (placed ? focusY : .5) * imH;
+        const double u = x + provider->deltaImage.x;
+        const double v = y + provider->deltaImage.y;
+        if (u*u + v*v < 4.) return true;
+        // Angle from the original pointer vector keeps either handle
+        // anchored without snapping to the centre of its hit target.
+        double angle = startPlaneAngle + std::atan2(x*v - y*u, x*u + y*v) * 180. / rtengine::RT_PI;
+        while (angle > 90.) angle -= 180.;
+        while (angle < -90.) angle += 180.;
+        angle = std::round(angle);
+        if (angle != planeAngle->getValue()) {
+            planeAngle->setValue(angle);
+            adjusterChanged(planeAngle, angle);
+        }
+        return true;
+    }
     // From where the button went down, not from the last motion.
     setFocusPoint(std::max(0.0, double(provider->posImage.x + provider->deltaImage.x) / imW),
                   std::max(0.0, double(provider->posImage.y + provider->deltaImage.y) / imH), true);
@@ -506,6 +600,7 @@ bool LensBlur::drag1(int modifierKey)
 
 bool LensBlur::button1Released()
 {
+    rotatingPlane = false;
     EditSubscriber::action = EditSubscriber::Action::NONE;
     return true;
 }
@@ -735,7 +830,9 @@ void LensBlur::toggleFocus()
         focusContent->set_no_show_all(false);
         focusContent->show_all();
         focusContent->set_no_show_all(true);
+        updateSensitivity();
     } else {
+        pickFocus->set_active(false);
         focusHeader->setExpanded(false);
         focusContent->hide();
     }

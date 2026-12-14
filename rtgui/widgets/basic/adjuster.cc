@@ -17,6 +17,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "adjuster.h"
+#include "editgesture.h"
 
 #include "rtengine/edittrace.h"
 
@@ -35,6 +36,14 @@
 #include "rtengine/rt_math.h"
 
 namespace {
+
+// A windowless slider's allocation may be relative to an ancestor.
+// Drawing, the popover and number hit testing all use the adjuster's origin.
+int sliderOffset(Gtk::Widget& slider, Gtk::Widget& adjuster)
+{
+    int x = 0, y = 0;
+    return slider.translate_coordinates(adjuster, 0, 0, x, y) ? x : 0;
+}
 
 constexpr int MIN_RESET_BUTTON_HEIGHT = 12;
 
@@ -239,7 +248,7 @@ Adjuster::Adjuster(
             // seeking the slider, so an exact value can be entered.
             if (event->type == GDK_BUTTON_PRESS && event->button == 1
                     && valueTextRect_.get_width() > 0) {
-                const double adjusterX = event->x + slider->get_allocation().get_x();
+                const double adjusterX = event->x + sliderOffset(*slider, *this);
 
                 if (adjusterX >= valueTextRect_.get_x()
                         && adjusterX <= valueTextRect_.get_x() + valueTextRect_.get_width()) {
@@ -248,9 +257,23 @@ Adjuster::Adjuster(
                 }
             }
 
+            if (event->button == 1 && event->type == GDK_BUTTON_PRESS) {
+                ++sliderGesture();
+            }
+            if (event->button == 1 && event->type == GDK_BUTTON_PRESS && !buttonReleaseSlider.connected()) {
+                sliderChange.beginGesture();
+            }
             slider->grab_focus();
             return false; // propagate to default handler
         }, false); // before default handler
+
+    slider->signal_button_release_event().connect(
+        [this](GdkEventButton* event) -> bool {
+            if (event->button == 1 && !buttonReleaseSlider.connected()) {
+                sliderChange.finishGesture();
+            }
+            return false;
+        }, false);
 
     // The focus ring on the pill is for keyboard users. GTK3 reports focus as
     // "visible" after a click too, which would leave a ring on whichever
@@ -390,9 +413,10 @@ Adjuster::Adjuster(
     slider->add_events(Gdk::ENTER_NOTIFY_MASK);
     slider->signal_motion_notify_event().connect(
     [this](GdkEventMotion* event) -> bool {
+        const double x = event->x + sliderOffset(*slider, *this);
         const bool over = valueTextRect_.get_width() > 0
-                          && event->x + slider->get_allocation().get_x() >= valueTextRect_.get_x()
-                          && event->x + slider->get_allocation().get_x()
+                          && x >= valueTextRect_.get_x()
+                          && x
                           <= valueTextRect_.get_x() + valueTextRect_.get_width();
 
         if (over != valueHover_ || !rowHover_) {
@@ -1294,6 +1318,7 @@ void Adjuster::commitValueEdit()
 
 bool Adjuster::on_draw(const Cairo::RefPtr<Cairo::Context>& cr)
 {
+    const int sliderX = sliderOffset(*slider, *this);
     if (!adjustmentName.empty() && slider->get_visible()) {
         // Pill covers only the slider area — right edge stops where spin begins
         const Gtk::Allocation sAlloc = slider->get_allocation();
@@ -1303,7 +1328,7 @@ bool Adjuster::on_draw(const Cairo::RefPtr<Cairo::Context>& cr)
         }
 
         AdjusterPillSpec spec;
-        spec.x = sAlloc.get_x();
+        spec.x = sliderX;
         spec.y = 0;
         spec.w = sAlloc.get_width();
         spec.h = get_allocated_height();
@@ -1366,7 +1391,7 @@ bool Adjuster::on_draw(const Cairo::RefPtr<Cairo::Context>& cr)
         layout->get_pixel_extents(inkRect, logRect);
 
         // Name and value sit the same distance in from their ends.
-        const int textX = sAlloc.get_x() + 12;
+        const int textX = sliderX + 12;
 
         // A disabled slider keeps its place but drops to 45% ink.
         const double inkScale = slider->is_sensitive() ? 1.0 : 0.45;
@@ -1391,7 +1416,7 @@ bool Adjuster::on_draw(const Cairo::RefPtr<Cairo::Context>& cr)
         steepui::useTabularNumerals(valLayout);
         Pango::Rectangle vInk, vLog;
         valLayout->get_pixel_extents(vInk, vLog);
-        const int valX = sAlloc.get_x() + sAlloc.get_width() - vLog.get_width() - 12;
+        const int valX = sliderX + sAlloc.get_width() - vLog.get_width() - 12;
         const int valY = pillY + (pillH - vLog.get_height()) / 2;
         // Under the pointer the number gets a well to sit in and its full
         // strength, so "you can type here" is visible before the click.

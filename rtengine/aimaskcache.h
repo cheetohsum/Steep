@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <string>
@@ -53,11 +54,16 @@ class AIMaskCache
 public:
     static AIMaskCache& getInstance();
 
+    // Share immutable source maps with one export. Its derived masks are
+    // private so switching photos in the editor cannot replace its inputs.
+    std::shared_ptr<AIMaskCache> pinForExport(const std::string& imageId, std::uint64_t inputKey,
+                                              const std::string& workingProfile, bool needDepth) const;
+
     void computeMasks(const std::string& imageId,
                       float* const* rRows, float* const* gRows, float* const* bRows,
                       int width, int height, int fullW, int fullH,
                       const std::string& workingProfile, bool multiThread,
-                      std::uint64_t inputKey = 0);
+                      std::uint64_t inputKey = 0, bool prepareDepth = false);
 
     float getMaskValue(AISegClass cls, int y, int x) const;
 
@@ -273,7 +279,7 @@ private:
     int cachedHeight_;
     int fullW_;
     int fullH_;
-    std::uint64_t generation_ = 0;
+    std::atomic<std::uint64_t> generation_{0};
     std::uint64_t requestGeneration_ = 0;
 
     // Model output of the last few images left behind, so stepping A -> B -> A

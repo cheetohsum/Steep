@@ -19,8 +19,11 @@
 #pragma once
 
 #include <gtkmm.h>
+#include <memory>
+#include "rtengine/procparams.h"
 
 #include "paramsedited.h"
+#include "editstate.h"
 #include "pparamschangelistener.h"
 #include "profilechangelistener.h"
 
@@ -30,6 +33,7 @@ class HistoryBeforeLineListener
 {
 public:
     virtual ~HistoryBeforeLineListener() = default;
+    virtual bool wantsBeforeUpdates() const { return true; }
     virtual void historyBeforeLineChanged(const rtengine::procparams::ProcParams& params) = 0;
 };
 
@@ -38,21 +42,21 @@ class History : public Gtk::Box, public PParamsChangeListener
 
 public:
 
+    using Snapshot = steep::HistorySnapshot<rtengine::procparams::ProcParams, ParamsEdited>;
+
     class HistoryColumns : public Gtk::TreeModel::ColumnRecord
     {
     public:
         Gtk::TreeModelColumn<Glib::ustring>  text;
         Gtk::TreeModelColumn<Glib::ustring>  value;
-        Gtk::TreeModelColumn<rtengine::procparams::ProcParams>     params;
+        Gtk::TreeModelColumn<std::shared_ptr<Snapshot>> params;
         Gtk::TreeModelColumn<rtengine::ProcEvent>    chev;
-        Gtk::TreeModelColumn<ParamsEdited>     paramsEdited;
         HistoryColumns()
         {
             add(text);
             add(value);
             add(chev);
             add(params);
-            add(paramsEdited);
         }
     };
     HistoryColumns historyColumns;
@@ -90,6 +94,10 @@ protected:
     ProfileChangeListener* tpc;
     ParamsEdited defParamsEdited;
     int bmnum;
+    unsigned long long lastGesture_ = 0;
+    std::unique_ptr<rtengine::procparams::ProcParams> pinned_;
+    Gtk::Button* pinStatus_ = nullptr;
+    Glib::ustring pinnedName_;
 
     bool on_query_tooltip(int x, int y, bool keyboard_tooltip, const Glib::RefPtr<Gtk::Tooltip>& tooltip);
 
@@ -118,6 +126,8 @@ public:
     void historySelectionChanged ();
     void bookmarkSelectionChanged ();
     void initHistory ();
+    void clearBeforePin();
+    Glib::ustring beforeSource() const;
 
     bool getBeforeLineParams (rtengine::procparams::ProcParams& params);
 

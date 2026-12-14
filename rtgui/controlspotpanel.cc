@@ -359,6 +359,7 @@ ControlSpotPanel::ControlSpotPanel():
                             *this, &ControlSpotPanel::controlspotChanged));
     treeview_->set_grid_lines(Gtk::TREE_VIEW_GRID_LINES_NONE);
     treeview_->set_headers_visible(false);
+    treeview_->set_tooltip_text(M("TP_MASK_FAST_PEEK"));
 
     // Disable search to prevent hijacking keyboard shortcuts #5265
     treeview_->set_enable_search(false);
@@ -1233,28 +1234,17 @@ void ControlSpotPanel::clearSidebarHoverGeometry()
 {
     const int onlySpot = sidebarHoverSpot_;
     sidebarHoverSpot_ = -1;
-    int index = -1;
-
-    for (auto& row : treemodel_->children()) {
-        ++index;
-        if (onlySpot >= 0 && index != onlySpot) {
-            continue;
-        }
-        updateControlSpotCurve(row);
-        const int curveId = row[spots_.curveid];
-        if (curveId <= 0) {
-            continue;
-        }
-
-        const int base = (curveId - 1) * GEOM_PER_SPOT;
-        if (base < 0 || base + GEOM_PER_SPOT > static_cast<int>(visibleGeometry.size())) {
-            continue;
-        }
+    auto children = treemodel_->children();
+    if (onlySpot < 0 || onlySpot >= int(children.size())) return;
+    auto row = children[onlySpot];
+    updateControlSpotCurve(row);
+    const int curveId = row[spots_.curveid];
+    const int base = (curveId - 1) * GEOM_PER_SPOT;
+    if (curveId > 0 && base + GEOM_PER_SPOT <= static_cast<int>(visibleGeometry.size())) {
         for (int i = 0; i < GEOM_PER_SPOT; ++i) {
             visibleGeometry.at(base + i)->state = Geometry::NORMAL;
         }
     }
-
     const auto selection = treeview_->get_selection();
     if (selection->count_selected_rows()) {
         updateCurveOpacity(*selection->get_selected());
@@ -1405,22 +1395,18 @@ bool ControlSpotPanel::onTreeviewMotion(GdkEventMotion* event)
         treeview_->get_path_at_pos(static_cast<int>(event->x), static_cast<int>(event->y),
                                    path, column, cellX, cellY);
     // Only the little mask thumbnail arms the preview ON THE PHOTO. The row
-    // highlight still follows the whole row, but the pointer crosses these
-    // rows on its way to every control below the list, and each arming costs
-    // a full pipeline pass.
+    // highlight still follows the whole row. Passing across names on
+    // the way to a slider should not flash a mask over the image.
     const bool overPreview = overRow && column == treeview_->get_column(1);
     const int row = (overRow && !path.empty()) ? path[0] : -1;
 
     // Row highlight: follows the pointer anywhere in the list.
     if (row != hoveredSpotIndex_) {
+        auto children = treemodel_->children();
+        if (hoveredSpotIndex_ >= 0 && hoveredSpotIndex_ < int(children.size()))
+            children[hoveredSpotIndex_][spots_.mouseover] = false;
         hoveredSpotIndex_ = row;
-        int index = 0;
-
-        for (auto& r : treemodel_->children()) {
-            r[spots_.mouseover] = index++ == row;
-        }
-
-        treeview_->queue_draw();
+        if (row >= 0) children[row][spots_.mouseover] = true;
     }
 
     if (!overPreview) {
@@ -1436,7 +1422,10 @@ bool ControlSpotPanel::onTreeviewMotion(GdkEventMotion* event)
         return false;
     }
 
-    if (row >= 0 && !sidebarHoverActive_) {
+    const auto modifiers = unsigned(event->state) & (GDK_CONTROL_MASK | GDK_SHIFT_MASK | GDK_MOD1_MASK);
+    const bool styleChanged = sidebarHoverModifiers_ != modifiers;
+    sidebarHoverModifiers_ = modifiers;
+    if (row >= 0 && (!sidebarHoverActive_ || sidebarHoverSpot_ != row || styleChanged)) {
         sidebarHoverActive_ = true;
         setSidebarHoverGeometry(row);
 
@@ -1450,11 +1439,11 @@ bool ControlSpotPanel::onTreeviewMotion(GdkEventMotion* event)
 
 bool ControlSpotPanel::onTreeviewLeave(GdkEventCrossing* /*event*/)
 {
+    if (eyePinned_) return false;
+    auto children = treemodel_->children();
+    if (hoveredSpotIndex_ >= 0 && hoveredSpotIndex_ < int(children.size()))
+        children[hoveredSpotIndex_][spots_.mouseover] = false;
     hoveredSpotIndex_ = -1;
-    for (auto& row : treemodel_->children()) {
-        row[spots_.mouseover] = false;
-    }
-    treeview_->queue_draw();
     clearSidebarHoverGeometry();
     // Only hide overlay on leave if not eye-pinned
     if (!eyePinned_ && sidebarHoverActive_) {
@@ -1472,7 +1461,7 @@ bool ControlSpotPanel::isPointerOverTreeview() const
     // within the treeview's screen allocation. This avoids bin_window
     // coordinate issues on Windows where get_device_position can return
     // stale values during redraws.
-    if (depthPreviewActive_) {
+    if (eyePinned_ || depthPreviewActive_) {
         // A depth slider holds the overlay on from outside the list.
         return true;
     }
@@ -1501,6 +1490,7 @@ bool ControlSpotPanel::isPointerOverTreeview() const
 
 void ControlSpotPanel::resetSidebarHover()
 {
+    eyePinned_ = false;
     clearSidebarHoverGeometry();
     sidebarHoverActive_ = false;
     hoveredSpotIndex_ = -1;
@@ -1604,6 +1594,23 @@ void ControlSpotPanel::render_preview(
     const double swatchFit = std::min(28.0 / swatchImW, 18.0 / swatchImH);
     const int W = std::max(8, static_cast<int>(std::lround(swatchImW * swatchFit)));
     const int H = std::max(8, static_cast<int>(std::lround(swatchImH * swatchFit)));
+    const int slot = row[spots_.curveid];
+    if (swatches_.size() > 100) swatches_.clear();
+    auto& saved = swatches_[slot];
+    double generation = 0;
+#ifdef RT_AI_MASKING
+    if (maskT == 1) generation = double(AIMaskCache::getInstance().getGeneration());
+#endif
+    const Glib::ustring range = row[spots_.aiMaskDepthRange];
+    std::vector<double> key{double(shp), double(maskT), double(cls), aiThreshold, rX, rXL, rY, rYT,
+        cxOff, cyOff, feather, angle, double(gradTypeShown), double(gradProfileShown), transitShown,
+        transweakShown, polyFeather, double(bool(row[spots_.gradInvert])), double(swatchImW), double(swatchImH), generation};
+    if (saved.image && saved.values == key && saved.polygon == polyPts && saved.range == range) {
+        cp->property_pixbuf() = saved.image;
+        applyRowHover(cell, row);
+        return;
+    }
+    bool cacheable = true;
     auto pixbuf = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, true, 8, W, H);
     pixbuf->fill(0x00000000);
     guint8* pixels = pixbuf->get_pixels();
@@ -1698,6 +1705,7 @@ void ControlSpotPanel::render_preview(
             aiRendered = true;
         }
         if (!aiRendered) {
+            cacheable = false;
             // No cached AI mask yet or lock busy — dim class-colored placeholder
             for (int py = 1; py < H - 1; py++) {
                 for (int px = 1; px < W - 1; px++) {
@@ -1917,6 +1925,7 @@ void ControlSpotPanel::render_preview(
         }
     }
 
+    if (cacheable) saved = {std::move(key), polyPts, range, pixbuf};
     cp->property_pixbuf() = pixbuf;
     applyRowHover(cell, row);
 }
@@ -2267,6 +2276,21 @@ bool ControlSpotPanel::blockTreeviewSearch(GdkEventKey* event)
 
 bool ControlSpotPanel::onSpotSelectionEvent(GdkEventButton* event)
 {
+    if (event->button == 2 && controlPanelListener) {
+        Gtk::TreeModel::Path path;
+        Gtk::TreeViewColumn* col = nullptr;
+        int tx, ty;
+        if (treeview_->get_path_at_pos(int(event->x), int(event->y), path, col, tx, ty)
+                && !path.empty() && col == treeview_->get_column(1)) {
+            const int index = path[0];
+            eyePinned_ = !(eyePinned_ && sidebarHoverSpot_ == index);
+            sidebarHoverActive_ = eyePinned_;
+            if (eyePinned_) setSidebarHoverGeometry(index);
+            else clearSidebarHoverGeometry();
+            controlPanelListener->spotHovered(eyePinned_, eyePinned_, index);
+            return true;
+        }
+    }
     if (event->state & Gdk::CONTROL_MASK) { // Ctrl
         // No action is performed to avoid a situation where no spot is selected
         return true;
@@ -2522,10 +2546,21 @@ void ControlSpotPanel::controlspotChanged()
     // Reset hover so overlay re-triggers for newly selected spot
     sidebarHoverActive_ = false;
 
-    // Both the spot that lost the selection and the one that gained it have
-    // to redraw, so every row is asked again rather than just the new one.
+    // Geometry is kept up to date by edits and viewport changes. Selection
+    // only requires deactivating the old handles and showing the new ones.
+    const auto current = treeview_->get_selection()->get_selected();
     for (auto& row : treemodel_->children()) {
-        updateControlSpotCurve(row);
+        const int curve = row[spots_.curveid];
+        if (current && *current == row) {
+            updateControlSpotCurve(row);
+        } else if (curve > 0 && curve <= int(visibleGeometry.size() / GEOM_PER_SPOT)
+                   && curve <= int(mouseOverGeometry.size() / GEOM_PER_SPOT)) {
+            const int base = (curve - 1) * GEOM_PER_SPOT;
+            for (int i = 0; i < GEOM_PER_SPOT; ++i) {
+                visibleGeometry.at(base + i)->setActive(false);
+                mouseOverGeometry.at(base + i)->setActive(false);
+            }
+        }
     }
 
     queueCanvasRedraw();
@@ -4951,7 +4986,7 @@ bool ControlSpotPanel::mouseOver(int modifierKey)
 
             // Notify listener that mouse left spot area
             canvasSpotHovered_ = false;
-            if (controlPanelListener) {
+            if (controlPanelListener && !eyePinned_) {
                 controlPanelListener->spotHovered(false, false, -1);
             }
 
@@ -4964,7 +4999,7 @@ bool ControlSpotPanel::mouseOver(int modifierKey)
         const int rem = object_ % GEOM_PER_SPOT;
 
         // Notify listener that mouse entered a spot (selected spot only)
-        if (controlPanelListener) {
+        if (controlPanelListener && !eyePinned_) {
             const bool isSelectedSpot = (selRow[spots_.curveid] == curveId_);
             canvasSpotHovered_ = isSelectedSpot;
             controlPanelListener->spotHovered(
@@ -5664,18 +5699,9 @@ int ControlSpotPanel::getSelectedSpot()
 
     const auto selRow = s->get_selected();
 
-    // Get selected spot index
-    int index = -1;
-
-    for (auto i : treemodel_->children()) {
-        index++;
-
-        if (selRow == i) {
-            return index;
-        }
-    }
-
-    return -1;
+    // This is a flat ListStore. The path is already the spot index.
+    const auto path = treemodel_->get_path(selRow);
+    return path.empty() ? -1 : path[0];
 }
 
 bool ControlSpotPanel::setSelectedSpot(const int index)

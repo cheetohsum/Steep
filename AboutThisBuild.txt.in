@@ -1,6 +1,6 @@
 Version: ${GIT_DESCRIBE}
 Branch: ${GIT_BRANCH}
-Commit: ${GIT_COMMIT}
+Commit: ${STEEP_REVISION}
 Commit date: ${GIT_COMMIT_DATE}
 Compiler: ${COMPILER_INFO}
 Processor: ${PROC_LABEL}

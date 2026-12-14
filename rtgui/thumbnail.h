@@ -19,6 +19,7 @@
 #pragma once
 
 #include <functional>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -76,10 +77,12 @@ class Thumbnail
     const std::unique_ptr<rtengine::procparams::ProcParams>      pparams;
     bool            pparamsValid;
     // RAM params are ahead of the sidecar/cache on disk. Set by
-    // setProcParams(..., updateCacheNow=false), cleared by any updateCache
+    // setProcParams(..., updateCacheNow=false), cleared by a successful profile update
     // write. The editor syncs edited params into the thumbnail RAM-only after
     // every render, so "params match" alone must never be read as "disk is
     // up to date".
+    std::atomic<int> profileErrors_{0};
+    unsigned long long paramsRevision_ = 0, sidecarRevision_ = 0, cacheRevision_ = 0;
     bool            pendingParamsFlush_ = false;
     // For unedited files getProcParamsU() materializes the default profile
     // into *pparams. That full ProcParams copy (+ WB lookup) used to run on
@@ -122,6 +125,8 @@ class Thumbnail
     // look on disk and `pp` is that look; nullptr otherwise. Mutex held.
     rtengine::IImage8* loadPersistedRenderLocked (const rtengine::procparams::ProcParams& pp, int h, double& scale);
     Glib::RefPtr<Gdk::Pixbuf> loadPersistedRenderPixbufLocked (const rtengine::procparams::ProcParams& pp, int& fullW, int& fullH);
+    Glib::RefPtr<Gdk::Pixbuf> loadCachedPreviewLocked(int h, double& scale, bool usePersisted);
+    double editorScaleLocked(const Glib::RefPtr<Gdk::Pixbuf>& pixbuf, double fallback) const;
     Glib::ustring   profileFileOfRecord () const;
 
     bool            initial_;
@@ -216,6 +221,7 @@ public:
     // Completes a setProcParams(..., updateCacheNow=false) from a worker
     // thread: takes the params mutex and writes sidecar/cache/XMP. Lets the
     // GUI thread hand the (possibly slow) disk I/O to a background thread.
+    int profileErrors() const { return profileErrors_.load(); }
     void              flushProcParamsToDisk ();
     // True while the RAM params carry changes the sidecar/cache have not
     // seen yet (a RAM-only setProcParams without a later updateCache).
@@ -237,7 +243,11 @@ public:
     // Worker thread: the persisted editor render at its stored size (up to
     // 1280 px) as a sharp switch placeholder, when it still matches the look
     // on disk. scale = full-size pixels per pixbuf pixel. Not cached in RAM.
-    Glib::RefPtr<Gdk::Pixbuf> loadPersistedRenderPixbuf (double& scale);
+    // A positive fallback height allows a browser tile on a cache miss.
+    // stillWanted reads only the request's atomics, including under the lock.
+    Glib::RefPtr<Gdk::Pixbuf> loadEditorPreview(double& scale, int fallbackHeight,
+                                               const std::function<bool()>& stillWanted);
+    double tryEditorScale(const Glib::RefPtr<Gdk::Pixbuf>& pixbuf, double fallback);
     // GUI thread. Re-reads the sidecar after it changed on disk (another
     // program, another instance) and notifies listeners when the result
     // differs. Never overrides RAM edits that are still owed a flush, and

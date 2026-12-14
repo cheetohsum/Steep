@@ -1,0 +1,53 @@
+#pragma once
+
+#include <glibmm/ustring.h>
+#include "version.h"
+#ifdef _WIN32
+#include "rtengine/leanwindows.h"
+#endif
+
+namespace steep {
+inline Glib::ustring buildChannel()
+{
+    return "@STEEP_CHANNEL@";
+}
+
+inline Glib::ustring buildRevision()
+{
+    return "@STEEP_REVISION@";
+}
+
+inline Glib::ustring executablePath()
+{
+#ifdef _WIN32
+    WCHAR path[32768];
+    const DWORD size = GetModuleFileNameW(nullptr, path, G_N_ELEMENTS(path));
+    if (size && size < G_N_ELEMENTS(path)) {
+        auto utf8 = g_utf16_to_utf8(reinterpret_cast<const gunichar2*>(path), size, nullptr, nullptr, nullptr);
+        if (utf8) {
+            const Glib::ustring result(utf8);
+            g_free(utf8);
+            return result;
+        }
+    }
+#elif defined(__linux__)
+    if (auto link = g_file_read_link("/proc/self/exe", nullptr)) {
+        const Glib::ustring result(link);
+        g_free(link);
+        return result;
+    }
+#endif
+    return {};
+}
+
+inline Glib::ustring buildDiagnostics(const Glib::ustring& assets)
+{
+    Glib::ustring text = "Steep " RTVERSION "\n";
+    text += "Branch: " + buildChannel() + "\nCommit: " + buildRevision() + "\n";
+    const auto path = executablePath();
+    if (!path.empty()) {
+        text += "Executable: " + path + "\n";
+    }
+    return text + "Assets: " + assets + "\n";
+}
+} // namespace steep

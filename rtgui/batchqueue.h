@@ -104,14 +104,17 @@ private:
     // write is in flight: a new image waits for it first, so output names
     // (made unique against files on disk) and memory stay as before.
     std::future<void> pendingWrite_;
-    std::shared_ptr<std::string> pendingWriteError_;
-    void finishPendingWrite_();
+    BatchQueueEntry* writing_ = nullptr; // remains in fd until publication
+    Glib::ustring writtenPath_;
+    Glib::ustring writeError_;
+    Glib::ustring finishPendingWrite_();
+    void restoreEntry_(BatchQueueEntry* entry);
+    void beginEntry_(BatchQueueEntry* entry);
     int getMaxThumbnailHeight() const override;
     void saveThumbnailHeight (int height) override;
     int  getThumbnailHeight () override;
 
-    Glib::ustring autoCompleteFileName (const Glib::ustring& fileName, const Glib::ustring& format);
-    Glib::ustring getTempFilenameForParams( const Glib::ustring &filename );
+    Glib::ustring getTempFilenameForParams();
     bool saveBatchQueue ();
     void notifyListener ();
 

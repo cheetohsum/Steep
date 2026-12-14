@@ -36,12 +36,11 @@
 
 #include "guiutils.h"
 #include "rawloadactivity.h"
+#include "editactivity.h"
 #include "threadutils.h"
 #include "thumbnail.h"
 
-#ifdef _WIN32
-#include "rtengine/leanwindows.h"
-#endif
+#include "workerpriority.h"
 
 #include "rtengine/myfile.h"
 #include "rtengine/procparams.h"
@@ -52,15 +51,6 @@
 
 #define DEBUG(format,args...)
 //#define DEBUG(format,args...) printf("ThumbImageUpdate::%s: " format "\n", __FUNCTION__, ## args)
-
-static void setThumbnailWorkerThreadPriority(bool foreground)
-{
-#ifdef _WIN32
-    SetThreadPriority(
-        GetCurrentThread(),
-        foreground ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
-#endif
-}
 
 static bool isJpegThumbnailJob(const ThumbBrowserEntryBase* entry)
 {
@@ -282,7 +272,9 @@ public:
             return UpgradeGate::Paused;
         }
 
-        return isRawLoadForegroundQuietForMs(kUpgradeForegroundQuietMs)
+        // Defer speculative full-file upgrades, preserving quick visible
+        // jobs. The existing NotQuiet timer also wakes after an edit ends.
+        return !steep::editActivity().active() && isRawLoadForegroundQuietForMs(kUpgradeForegroundQuietMs)
             ? UpgradeGate::Open
             : UpgradeGate::NotQuiet;
     }
@@ -800,7 +792,7 @@ public:
     void
     processQueuedJobs_()
     {
-        setThumbnailWorkerThreadPriority(false);
+        steep::setWorkerPriority(steep::WorkerPriority::Background);
 #ifdef _OPENMP
         // Thumbnail concurrency comes from this pool; nested OpenMP teams
         // oversubscribe the CPU and remain allocated for the whole session.
@@ -858,7 +850,8 @@ public:
                 }
             }
 
-            setThumbnailWorkerThreadPriority(j.foreground_);
+            steep::setWorkerPriority(j.foreground_ ? steep::WorkerPriority::Normal
+                                                    : steep::WorkerPriority::Background);
 
             // Process using copied data; no more access to j.tbe_.
             double scale = 1.0;

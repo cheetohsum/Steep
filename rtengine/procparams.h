@@ -1251,7 +1251,9 @@ struct SpotEntry {
     // 1: per-view fill. 2: one full-resolution repair, model at 512 px.
     // 3: the model runs at up to 1024 px when its export allows, small
     //    regions are given real surroundings instead of repeated edges.
-    enum { currentRepairVersion = 3 };
+    // 4: texture-aware local repair and explicit selection review.
+    enum { currentRepairVersion = 4 };
+    bool selectionOnly = false; // draft object selection, never applied to the photo
     std::vector<Coord> strokePoints;  // non-empty = stroke-based spot
 
     // Remove Object by picking: clicks on the thing to remove (include) or on
@@ -1262,7 +1264,8 @@ struct SpotEntry {
         int x = 0;
         int y = 0;
         bool include = true;
-        bool operator ==(const ObjectPoint& o) const { return x == o.x && y == o.y && include == o.include; }
+        int brush = 0; // positive radius for painted corrections, zero for a SAM prompt
+        bool operator ==(const ObjectPoint& o) const { return x == o.x && y == o.y && include == o.include && brush == o.brush; }
     };
     std::vector<ObjectPoint> objectPoints;
     float objectGrow = 1.5f;     // outward growth, percent of the object's size

@@ -201,11 +201,12 @@ public:
         parent = l;
     }
 
-    void updateBackBuffer ();
+    void updateBackBuffer (const Glib::RefPtr<Gdk::Pixbuf>& look = {});
     // Drop the cell surface and any retained per-size previews for an entry
     // that is far outside the viewport. The decoded preview is kept, so
     // redrawing needs no thumbnail work.
     void releaseOffscreenBuffers ();
+    void requestVisibleLook();
     void resize (int h);
     virtual void draw (Cairo::RefPtr<Cairo::Context> cc);
 

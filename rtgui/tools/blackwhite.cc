@@ -439,7 +439,6 @@ void BlackWhite::read (const ProcParams* pp, const ParamsEdited* pedited)
     beforeCurve->setCurve (pp->blackwhite.beforeCurve);
     beforeCurveMode->set_active(toUnderlying(pp->blackwhite.beforeCurveMode));
     afterCurve->setCurve (pp->blackwhite.afterCurve);
-//  afterCurveMode->set_active(pp->blackwhite.afterCurveMode);
 
     autoch->set_active (pp->blackwhite.autoc);
     lastAuto = pp->blackwhite.autoc;
@@ -484,9 +483,6 @@ void BlackWhite::read (const ProcParams* pp, const ParamsEdited* pedited)
             beforeCurveMode->set_active(4); // "Unchanged"
         }
 
-//      if (!pedited->blackwhite.afterCurveMode) {
-//          afterCurveMode->set_active(1); // "Unchanged"
-//      }
     }
 
     methodconn.block(false);
@@ -535,9 +531,6 @@ void BlackWhite::write (ProcParams* pp, ParamsEdited* pedited)
         pp->blackwhite.beforeCurveMode = BlackWhiteParams::TcMode::SATANDVALBLENDING_BW;
     }
 
-//  tcMode = afterCurveMode->get_active_row_number();
-//  if      (tcMode == 0) pp->blackwhite.afterCurveMode = BlackWhiteParams::TCMode::STD_BW;
-    //  else if (tcMode == 1) pp->blackwhite.afterCurveMode = BlackWhiteParams::TCMode::WEIGHTEDSTD;
 
     if (pedited) {
         pedited->blackwhite.enabled = true;
@@ -566,7 +559,6 @@ void BlackWhite::write (ProcParams* pp, ParamsEdited* pedited)
         pedited->blackwhite.afterCurve = !afterCurve->isUnChanged ();
         pedited->blackwhite.algo          = algo->get_active_text() != M("GENERAL_UNCHANGED");
 
-//      pedited->blackwhite.afterCurveMode = afterCurveMode->get_active_row_number() != 1;
     }
 
     if (method->get_active_row_number() == 1) {
@@ -630,15 +622,7 @@ bool BlackWhite::curveMode1Changed_ ()
 
     return false;
 }
-/*
-void BlackWhite::curveMode1Changed2 () {
-    if (listener)  Glib::signal_idle().connect (sigc::mem_fun(*this, &BlackWhite::curveMode1Changed2_));
-}
-bool BlackWhite::curveMode1Changed2_ () {
-    if (listener) listener->panelChanged (EvBWAfterCurveMode, escapeHtmlChars(afterCurveMode->get_active_text()));
-    return false;
-}
-*/
+
 void BlackWhite::colorForValue (double valX, double valY, enum ColorCaller::ElemType elemType, int callerId, ColorCaller* caller)
 {
 
@@ -1325,7 +1309,7 @@ Glib::ustring BlackWhite::getFilterString()
 void BlackWhite::setMaskMode(bool maskMode, const Glib::ustring& why)
 {
     for (Gtk::Widget* w : std::initializer_list<Gtk::Widget*>{
-             method, algo, autoch, beforeCurveMode, afterCurveMode}) {
+             method, algo, autoch, beforeCurveMode}) {
         if (w) {
             w->set_sensitive(!maskMode);
             w->set_tooltip_text(why);

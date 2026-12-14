@@ -18,6 +18,7 @@
 // %USERPROFILE%\steep-fileSel.log.
 
 #include "autoedit.h"
+#include "autolookpreview.h"
 
 #include <algorithm>
 #include <array>
@@ -28,6 +29,13 @@
 #include <memory>
 #include <vector>
 
+#include <gtkmm.h>
+#include <sigc++/adaptors/track_obj.h>
+#include <glibmm/fileutils.h>
+#include <glibmm/keyfile.h>
+
+#include "multilangmgr.h"
+#include "options.h"
 #include "cachemanager.h"
 #include "steepperflog.h"
 #include "thumbnail.h"
@@ -37,6 +45,220 @@
 #include "rtengine/iimage.h"
 #include "rtengine/imagefloat.h"
 #include "rtengine/procparams.h"
+
+namespace {
+
+Glib::ustring lookPath()
+{
+    return Glib::build_filename(Options::rtdir, "auto-edit.ini");
+}
+
+sigc::signal<void>& gradeDefaultsChanged()
+{
+    static sigc::signal<void> changed;
+    return changed;
+}
+
+using Style = SteepAutoLook::Style;
+enum Page { Tone, Grade, Film };
+
+struct AutoControl {
+    Page page;
+    const char* key;
+    const char* label;
+    int SteepAutoLook::*field;
+    int minimum = 0;
+    int maximum = 100;
+};
+
+constexpr AutoControl controls[] = {
+    {Tone, "Midtones", "QUICKEDIT_MIDTONES", &SteepAutoLook::midtones, -100},
+    {Tone, "WhiteBalance", "QUICKEDIT_WB", &SteepAutoLook::whiteBalance},
+    {Tone, "Shadows", "QUICKEDIT_SHADOWS", &SteepAutoLook::shadows, 0, 150},
+    {Tone, "Highlights", "QUICKEDIT_HIGHLIGHTS", &SteepAutoLook::highlights, 0, 150},
+    {Tone, "Curve", "QUICKEDIT_CURVE", &SteepAutoLook::curve},
+    {Grade, "Grade", "QUICKEDIT_GRADE_AMOUNT", &SteepAutoLook::grade},
+    {Grade, "Separation", "QUICKEDIT_SPLIT", &SteepAutoLook::separation, 0, 150},
+    {Grade, "Skin", "QUICKEDIT_SKIN", &SteepAutoLook::skin},
+    {Film, "Film", "QUICKEDIT_FILM_AMOUNT", &SteepAutoLook::film},
+    {Film, "Halation", "QUICKEDIT_HALATION", &SteepAutoLook::halation}
+};
+
+SteepAutoLook& currentLook()
+{
+    static SteepAutoLook look = [] {
+        SteepAutoLook value;
+        Glib::KeyFile file;
+        try {
+            file.load_from_file(lookPath());
+        } catch (const Glib::Error&) {
+            return value;
+        }
+        auto read = [&](const char* key, int fallback, int low, int high) {
+            try {
+                if (file.has_key("Auto", key)) {
+                    return std::max(low, std::min(high, file.get_integer("Auto", key)));
+                }
+            } catch (const Glib::Error&) {
+                // Older or malformed entries should not discard other preferences.
+            }
+            return fallback;
+        };
+        value.light = static_cast<SteepAutoLook::Lighting>(read("Light", 0, 0, 2));
+        value.strength = read("Strength", value.strength, 0, 100);
+        value.style = static_cast<Style>(read("GradeStyle", 0, 0, int(Style::Count) - 1));
+        for (const auto& control : controls) {
+            value.*control.field = read(control.key, value.*control.field, control.minimum, control.maximum);
+        }
+        return value;
+    }();
+    return look;
+}
+
+} // namespace
+
+const char* steepAutoStyleKey(SteepAutoLook::Style style)
+{
+    static constexpr const char* labels[] = {
+        "QUICKEDIT_ADAPTIVE", "QUICKEDIT_NATURAL", "QUICKEDIT_PORTRAIT",
+        "QUICKEDIT_GOLDEN", "QUICKEDIT_LANDSCAPE", "QUICKEDIT_NIGHT", "QUICKEDIT_URBAN"
+    };
+    static_assert(sizeof(labels) / sizeof(*labels) == int(Style::Count), "Missing grade style");
+    return labels[static_cast<unsigned>(style) < int(Style::Count) ? int(style) : 0];
+}
+
+SteepAutoLook steepAutoLook()
+{
+    return currentLook();
+}
+
+void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Gtk::Scale& amount)
+{
+    for (int i = 0; i < int(Style::Count); ++i) {
+        style.append(M(steepAutoStyleKey(static_cast<Style>(i))));
+    }
+    amount.set_range(0, 100);
+    amount.set_increments(1, 10);
+    amount.set_digits(0);
+    const auto sync = [&style, &amount]() {
+        style.set_active(int(currentLook().style));
+        amount.set_value(currentLook().grade);
+    };
+    sync();
+    gradeDefaultsChanged().connect(sigc::track_obj(sync, style, amount));
+}
+
+void configureSteepAutoLook(Gtk::Widget& owner)
+{
+    auto look = currentLook();
+    Gtk::Dialog dialog(M("QUICKEDIT_SETTINGS"), true);
+    if (auto* window = dynamic_cast<Gtk::Window*>(owner.get_toplevel())) {
+        dialog.set_transient_for(*window);
+    }
+    auto* content = dialog.get_content_area();
+    content->set_border_width(16);
+    content->set_spacing(8);
+    Gtk::Label strengthLabel(M("QUICKEDIT_LOOK_STRENGTH"), Gtk::ALIGN_START);
+    Gtk::Scale strength(Gtk::ORIENTATION_HORIZONTAL);
+    strength.set_range(0, 100);
+    strength.set_digits(0);
+    strength.set_increments(1, 10);
+    content->pack_start(strengthLabel, Gtk::PACK_SHRINK);
+    content->pack_start(strength, Gtk::PACK_SHRINK);
+
+    Gtk::Notebook tabs;
+    Gtk::Grid pages[3];
+    int pageIndex = 0;
+    for (const char* title : {"QUICKEDIT_TONE", "QUICKEDIT_AUTOGRADE", "QUICKEDIT_FILMLAB"}) {
+        auto& page = pages[pageIndex++];
+        page.set_border_width(12);
+        page.set_column_spacing(12);
+        page.set_row_spacing(6);
+        tabs.append_page(page, M(title));
+    }
+    Gtk::ComboBoxText light, style;
+    for (const char* key : {"QUICKEDIT_AUTO_LIGHT", "QUICKEDIT_OPEN_LIGHT", "QUICKEDIT_DEEP_LIGHT"}) {
+        light.append(M(key));
+    }
+    for (int i = 0; i < int(Style::Count); ++i) {
+        style.append(M(steepAutoStyleKey(static_cast<Style>(i))));
+    }
+    pages[Tone].attach(*Gtk::manage(new Gtk::Label(M("QUICKEDIT_LIGHT"), Gtk::ALIGN_START)), 0, 0, 1, 1);
+    pages[Tone].attach(light, 1, 0, 1, 1);
+    pages[Grade].attach(*Gtk::manage(new Gtk::Label(M("QUICKEDIT_STYLE"), Gtk::ALIGN_START)), 0, 0, 1, 1);
+    pages[Grade].attach(style, 1, 0, 1, 1);
+
+    int rows[] = {1, 1, 0};
+    std::vector<Gtk::Scale*> sliders;
+    for (const auto& control : controls) {
+        auto* slider = Gtk::manage(new Gtk::Scale(Gtk::ORIENTATION_HORIZONTAL));
+        slider->set_range(control.minimum, control.maximum);
+        slider->set_increments(1, 10);
+        slider->set_digits(0);
+        slider->set_value_pos(Gtk::POS_RIGHT);
+        slider->set_size_request(220, -1);
+        slider->set_hexpand(true);
+        auto* label = Gtk::manage(new Gtk::Label(M(control.label), Gtk::ALIGN_START));
+        auto& grid = pages[control.page];
+        const int row = rows[control.page]++;
+        grid.attach(*label, 0, row, 1, 1);
+        grid.attach(*slider, 1, row, 1, 1);
+        sliders.push_back(slider);
+    }
+    auto populate = [&](const SteepAutoLook& settings) {
+        light.set_active(int(settings.light));
+        style.set_active(int(settings.style));
+        strength.set_value(settings.strength);
+        for (size_t i = 0; i < sliders.size(); ++i) {
+            sliders[i]->set_value(settings.*controls[i].field);
+        }
+    };
+    populate(look);
+    content->pack_start(tabs, Gtk::PACK_SHRINK);
+    Gtk::Label hint(M("QUICKEDIT_SETTINGS_HINT"), Gtk::ALIGN_START);
+    hint.set_max_width_chars(46);
+    hint.set_line_wrap(true);
+    content->pack_start(hint, Gtk::PACK_SHRINK);
+    dialog.add_button(M("GENERAL_RESET_TO_DEFAULT"), Gtk::RESPONSE_APPLY);
+    dialog.add_button(M("GENERAL_CANCEL"), Gtk::RESPONSE_CANCEL);
+    dialog.add_button(M("GENERAL_OK"), Gtk::RESPONSE_OK);
+    dialog.set_default_response(Gtk::RESPONSE_OK);
+    dialog.show_all();
+    int response;
+    while ((response = dialog.run()) == Gtk::RESPONSE_APPLY) {
+        populate(SteepAutoLook{});
+    }
+    if (response != Gtk::RESPONSE_OK) {
+        return;
+    }
+    look.light = static_cast<SteepAutoLook::Lighting>(light.get_active_row_number());
+    look.style = static_cast<Style>(style.get_active_row_number());
+    look.strength = int(std::round(strength.get_value()));
+    try {
+        Glib::KeyFile file;
+        if (Glib::file_test(lookPath(), Glib::FILE_TEST_EXISTS)) {
+            file.load_from_file(lookPath());
+        }
+        file.set_integer("Auto", "Light", int(look.light));
+        file.set_integer("Auto", "Strength", look.strength);
+        file.set_integer("Auto", "GradeStyle", int(look.style));
+        for (size_t i = 0; i < sliders.size(); ++i) {
+            look.*controls[i].field = int(std::round(sliders[i]->get_value()));
+            file.set_integer("Auto", controls[i].key, look.*controls[i].field);
+        }
+        Glib::file_set_contents(lookPath(), file.to_data());
+        const bool updateGrade = currentLook().grade != look.grade || currentLook().style != look.style;
+        currentLook() = look;
+        steep::autolook::settingsChanged();
+        if (updateGrade) {
+            gradeDefaultsChanged().emit();
+        }
+    } catch (const Glib::Error& e) {
+        Gtk::MessageDialog warning(dialog, M("QUICKEDIT_SETTINGS_SAVE_ERROR"), false, Gtk::MESSAGE_WARNING);
+        warning.set_secondary_text(e.what());
+        warning.run();
+    }
+}
 
 const char* autoGradeSceneName(AutoGradeScene scene)
 {
@@ -246,18 +468,15 @@ double brightWarmFractionAtGain(const AutoGradeFeatures& features, double gain)
     return fraction;
 }
 
-// Also used by auto-cull, which judges a frame on the same statistics.
-AutoGradeFeatures analyzeSteepAutoGrade(Thumbnail& thumbnail)
+static AutoGradeFeatures analyzeProfile(Thumbnail& thumbnail, const rtengine::procparams::ProcParams& profile)
 {
     AutoGradeFeatures features;
     if (const auto* cache = thumbnail.getCacheImageData()) {
         features.iso = std::max(cache->iso, 1u);
     }
 
-    rtengine::procparams::ProcParams neutral;
-    neutral.setDefaults();
     double scale = 1.0;
-    std::unique_ptr<rtengine::IImage8> image(thumbnail.processFullThumbImage(neutral, 224, scale));
+    std::unique_ptr<rtengine::IImage8> image(thumbnail.processFullThumbImage(profile, 224, scale, false));
     if (!image || !image->getData() || image->getWidth() < 8 || image->getHeight() < 8) {
         return features;
     }
@@ -414,6 +633,13 @@ AutoGradeFeatures analyzeSteepAutoGrade(Thumbnail& thumbnail)
     features.scene = dominantScene(features.scores);
 
     return features;
+}
+
+AutoGradeFeatures analyzeSteepAutoGrade(Thumbnail& thumbnail)
+{
+    rtengine::procparams::ProcParams neutral;
+    neutral.setDefaults();
+    return analyzeProfile(thumbnail, neutral);
 }
 
 namespace
@@ -887,7 +1113,8 @@ void applySteepAutoEdit(
     Thumbnail& thumbnail,
     const AutoGradeFeatures& features,
     rtengine::procparams::ProcParams& params,
-    AutoEditRender& render)
+    AutoEditRender& render,
+    double intent, const SteepAutoLook& look)
 {
     params.setDefaults();
     render = AutoEditRender();
@@ -975,6 +1202,8 @@ void applySteepAutoEdit(
                     (autoGreen - camGreen) * 0.60));
             }
 
+            wbMiredMove *= look.whiteBalance / 100.0;
+            wbGreenMove *= look.whiteBalance / 100.0;
             if (std::abs(wbMiredMove) > 0.5 || std::abs(wbGreenMove) > 0.002) {
                 params.wb.method = "Custom";
                 params.wb.temperature = 1e6 / std::max(1.0, camMired + wbMiredMove);
@@ -1269,6 +1498,7 @@ void applySteepAutoEdit(
             + std::max(0.0, tone.expcomp - 0.40) * 12.0))));
     }
 
+    highlightRecovery = std::min(28, int(std::round(highlightRecovery * look.highlights / 100.0)));
     auto& shadowsHighlights = params.sh;
     shadowsHighlights.enabled = highlightRecovery != 0;
     shadowsHighlights.highlights = highlightRecovery;
@@ -1370,7 +1600,16 @@ void applySteepAutoEdit(
     // renders its darkest material: frames with a source median of 0.008-0.023
     // come out at 0.016-0.132 on every path that is working. The ones landing
     // at 0.20 were the outliers, and they are the ones that read as lifted.
-    const double midTarget = 0.42 - 0.28 * darkFrameScore;
+    // Keep the scene's key. Light yields to noise and highlight pressure,
+    // while Dark protects faces. The same target feeds final verification.
+    const double bias = intent > 0.0
+        ? intent * 0.034 * (1.0 - 0.60 * noiseRisk) * (1.0 - 0.75 * protection)
+        : intent * 0.033 * (1.0 - 0.55 * features.scores.portrait);
+    // Bias the measured target, leaving the exposure ceiling and clipping checks in charge.
+    const double userBias = look.midtones * 0.0005 * (look.midtones > 0
+        ? (1.0 - 0.75 * protection) * (1.0 - 0.60 * noiseRisk)
+        : 1.0 - 0.55 * features.scores.portrait);
+    const double midTarget = (0.42 - 0.28 * darkFrameScore) + (bias + userBias) * (1.0 - 0.65 * darkFrameScore);
 
     double predictedP10 = shot.chanP10;
     double predictedMid = shot.chanMid;
@@ -1602,7 +1841,7 @@ void applySteepAutoEdit(
         // that are genuinely blocked AND carry a wide range — the deep end of
         // an ordinary photograph should stay deep, and the curve's toe, not
         // this control, decides how the darks read.
-        double lift = 14.0 * blocked * depth;
+        double lift = (14.0 + 4.0 * intent) * blocked * depth * (look.shadows / 100.0);
 
         // Opening the shadows of a noisy frame opens its noise with them.
         lift *= 1.0 - 0.60 * noiseRisk;
@@ -1831,6 +2070,7 @@ void applySteepAutoEdit(
         (1.0 - 0.30 * darkness) * (1.0 - 0.20 * portraitness);
 
     double toeStrength = contrastIntent * (0.72 + 0.22 * shadowRoom) * sceneRestraint;
+    toeStrength *= 1.0 - 0.19 * intent * (intent > 0.0 ? 1.0 - 0.65 * noiseRisk : shadowRoom);
     toeStrength = std::max(0.0, std::min(0.75, toeStrength));
 
     double liftStrength = contrastIntent * (0.78 + 0.22 * liftPermission) * sceneRestraint;
@@ -1951,6 +2191,13 @@ void applySteepAutoEdit(
     auto& curves = params.rgbCurves;
     curves.enabled = true;
     curves.lumamode = false;
+    // Interpolate every station, including the black and white points. A
+    // convex blend with identity preserves the protected ordering and slopes.
+    if (look.curve < 100) {
+        for (size_t i = 2; i < master.size(); i += 2) {
+            master[i] = master[i - 1] + (master[i] - master[i - 1]) * (look.curve / 100.0);
+        }
+    }
     curves.mastercurve = std::move(master);
     curves.rcurve = {DCT_Spline, 0.0, 0.0, 1.0, 1.0};
     curves.gcurve = {DCT_Spline, 0.0, 0.0, 1.0, 1.0};
@@ -2106,28 +2353,26 @@ struct WheelSum {
     double sat() const { return std::sqrt(x * x + y * y); }
 };
 
+// Refine the look only after measuring the edited picture. A warm cast
+// across the shadows is weaker evidence of sunset than warm highlights
+// against cool shade. Leave the neutral analysis used by auto-cull alone.
+void refineSteepLook(AutoGradeFeatures& features)
+{
+    features.scores.lowSun *= 1.0 - 0.70 * ramp(features.warmShadowShare, 0.35, 0.65);
+    features.scene = dominantScene(features.scores);
+}
+
 void applySteepAutoGrade(
     const AutoGradeFeatures& features,
     const AutoEditRender& render,
-    rtengine::procparams::ProcParams& params)
+    rtengine::procparams::ProcParams& params,
+    const SteepAutoLook& look, double amount, bool wheelsOnly = false)
 {
-    // Weights are the scores themselves, with neutral taking up whatever slack
-    // is left. A frame that is 0.8 portrait and 0.5 dark gets both, in
-    // proportion -- where the switch this replaces would have picked one and
-    // discarded the other entirely.
-    const AutoSceneScores& scores = features.scores;
-    const double claimed = scores.portrait + scores.lowSun + scores.open
-                         + scores.dark + scores.urban;
-    const double neutralWeight = std::max(0.0, 1.0 - claimed);
-    const double total = std::max(1e-6, claimed + neutralWeight);
-
+    const auto weights = steep::autograde::weights(features.scores, look.style);
     const struct { const GradeRecipe* recipe; double weight; } mix[] = {
-        {&kGradeNeutral,  neutralWeight / total},
-        {&kGradePortrait, scores.portrait / total},
-        {&kGradeLowSun,   scores.lowSun / total},
-        {&kGradeOpen,     scores.open / total},
-        {&kGradeDark,     scores.dark / total},
-        {&kGradeUrban,    scores.urban / total},
+        {&kGradeNeutral, weights[0]}, {&kGradePortrait, weights[1]},
+        {&kGradeLowSun, weights[2]}, {&kGradeOpen, weights[3]},
+        {&kGradeDark, weights[4]}, {&kGradeUrban, weights[5]}
     };
 
     WheelSum shadows;
@@ -2167,20 +2412,27 @@ void applySteepAutoGrade(
         highlightSplit += r.highlightSplit * w;
     }
 
+    const double shadowShare = render.valid ? render.shadowFraction : features.shadowFraction;
+    const double highlightShare = render.valid ? render.highlightFraction : features.highlightFraction;
+    const auto limits = steep::autograde::colorLimits(look, features.saturation, features.scores.portrait,
+        render.valid ? render.clippedFraction : features.clippedFraction, highlightShare);
     auto& grade = params.colorGrading;
     grade = rtengine::procparams::ColorGradingParams();
     grade.enabled = true;
     grade.shadowsHue = shadows.hue();
-    grade.shadowsSat = shadows.sat();
-    grade.shadowsLum = shadowsLum;
+    grade.shadowsSat = shadows.sat() * limits.shadows * amount;
+    grade.shadowsLum = shadowsLum * amount;
     grade.midtonesHue = midtones.hue();
-    grade.midtonesSat = midtones.sat();
-    grade.midtonesLum = midtonesLum;
+    grade.midtonesSat = midtones.sat() * limits.midtones * amount;
+    grade.midtonesLum = midtonesLum * amount;
     grade.highlightsHue = highlights.hue();
-    grade.highlightsSat = highlights.sat();
-    grade.highlightsLum = highlightsLum;
+    grade.highlightsSat = highlights.sat() * limits.highlights * amount;
+    grade.highlightsLum = highlightsLum * amount;
     grade.blending = blending;
     grade.balance = balance;
+    if (wheelsOnly) {
+        return;
+    }
 
     // A grade should be visibly distinct from the technical correction while
     // preserving skin and already-saturated colors. The RGB curves create a
@@ -2189,8 +2441,8 @@ void applySteepAutoGrade(
     auto& vibrance = params.vibrance;
     vibrance = rtengine::procparams::VibranceParams();
     vibrance.enabled = true;
-    vibrance.pastels = static_cast<int>(std::round(pastels));
-    vibrance.saturated = static_cast<int>(std::round(saturated));
+    vibrance.pastels = static_cast<int>(std::round(pastels * amount * limits.chroma));
+    vibrance.saturated = static_cast<int>(std::round(saturated * amount * (saturated > 0 ? limits.chroma : 1.0)));
     vibrance.protectskins = true;
     vibrance.avoidcolorshift = true;
     vibrance.pastsattog = true;
@@ -2204,8 +2456,10 @@ void applySteepAutoGrade(
     // multiplier could only make the same shape louder, so a night frame and a
     // sunset frame were given the same curve at different volumes; a night
     // frame wants its separation low down and a sunset wants it up top.
-    const double shadowEnd = splitDepth * shadowSplit;
-    const double highlightEnd = splitDepth * highlightSplit;
+    splitDepth *= amount * look.separation / 100.0;
+    const double shadowEnd = splitDepth * shadowSplit * limits.shadows;
+    const double highlightEnd = splitDepth * highlightSplit * limits.highlights;
+    splitDepth *= limits.midtones;
 
     curves.rcurve = {
         DCT_Spline,
@@ -2233,18 +2487,16 @@ void applySteepAutoGrade(
     };
 
     params.toneCurve.contrast = std::min(45,
-        params.toneCurve.contrast + static_cast<int>(std::round(gradeContrast)));
-    params.sh.highlights = std::min(45, params.sh.highlights + 3);
+        params.toneCurve.contrast + static_cast<int>(std::round(gradeContrast * amount)));
+    params.sh.highlights = std::min(45, params.sh.highlights + int(std::round(3 * amount * look.highlights / 100.0)));
 
     // Judged on the rendered frame: on the neutral render this test read
     // shadowFraction > 0.34 as true on 80% of frames and highlightFraction
     // < 0.16 as true on all of them, so it was not a condition.
-    const double shadowShare = render.valid ? render.shadowFraction : features.shadowFraction;
-    const double highlightShare = render.valid ? render.highlightFraction : features.highlightFraction;
-
     if ((render.valid || features.valid) && shadowShare > 0.34 && highlightShare < 0.16) {
-        params.sh.shadows = std::min(30, params.sh.shadows + 1);
+        params.sh.shadows = std::min(30, params.sh.shadows + int(std::round(amount * look.shadows / 100.0)));
     }
+    params.sh.enabled = params.sh.highlights != 0 || params.sh.shadows != 0;
 
     fileBrowserPerfLog(
         "[autoGrade] weights neutral=%.2f portrait=%.2f lowSun=%.2f open=%.2f dark=%.2f urban=%.2f\n"
@@ -2265,8 +2517,12 @@ void applySteepAutoGrade(
 void applySteepAutoFilm(
     const AutoGradeFeatures& features,
     const AutoEditRender& render,
-    rtengine::procparams::ProcParams& params)
+    rtengine::procparams::ProcParams& params,
+    const SteepAutoLook& look, double amount)
 {
+    const double originalExposure = params.toneCurve.expcomp;
+    const int originalContrast = params.toneCurve.contrast;
+    const int originalCompression = params.toneCurve.hlcompr;
     // The negative going into the film stage is the frame Auto Edit rendered,
     // not the neutral one. Measured over a real library, the neutral render
     // reports a highlight fraction of 0.000 at the median and never above
@@ -2352,7 +2608,10 @@ void applySteepAutoFilm(
     const double baseContrast = film.contrast;
     const double baseExposure = film.exposure;
 
-    const bool chrome = features.saturation > 0.35 && frameHighlights < 0.13;
+    const bool slide = steep::autograde::allowSlide(
+        measured ? render.clippedFraction : features.clippedFraction,
+        frameHighlights, features.scores.portrait);
+    const bool chrome = slide && features.saturation > 0.35;
 
     const FilmHandling handling[] = {
         // neutral
@@ -2378,22 +2637,12 @@ void applySteepAutoFilm(
     };
 
     const AutoSceneScores& scores = features.scores;
-    const double claimed = scores.portrait + scores.lowSun + scores.open
-                         + scores.dark + scores.urban;
-    const double neutralWeight = std::max(0.0, 1.0 - claimed);
-    const double total = std::max(1e-6, claimed + neutralWeight);
-    const double weights[] = {
-        neutralWeight / total,
-        scores.portrait / total,
-        scores.lowSun / total,
-        scores.open / total,
-        scores.dark / total,
-        scores.urban / total,
-    };
+    // A requested grade style never forces an unrelated film stock.
+    const auto weights = steep::autograde::weights(scores, Style::Adaptive);
 
     FilmHandling mixed{};
 
-    for (size_t i = 0; i < sizeof(weights) / sizeof(weights[0]); ++i) {
+    for (size_t i = 0; i < weights.size(); ++i) {
         const FilmHandling& h = handling[i];
         const double w = weights[i];
         mixed.strength += h.strength * w;
@@ -2413,7 +2662,7 @@ void applySteepAutoFilm(
         return static_cast<int>(std::round(value));
     };
 
-    film.strength = toInt(mixed.strength);
+    film.strength = std::max(1, toInt(mixed.strength * amount));
     film.contrast = toInt(mixed.contrast);
     film.fade = toInt(mixed.fade);
     film.rolloff = toInt(mixed.rolloff);
@@ -2421,7 +2670,7 @@ void applySteepAutoFilm(
     film.warmth = toInt(mixed.warmth);
     film.skinProtection = toInt(mixed.skinProtection);
     film.outputSoftness = toInt(mixed.softness);
-    film.halation = toInt(mixed.halation);
+    film.halation = toInt(mixed.halation * look.halation / 100.0);
     film.vibrance = toInt(mixed.vibrance);
     film.exposure = mixed.exposure;
 
@@ -2451,7 +2700,7 @@ void applySteepAutoFilm(
             film.output = "ra4";
             break;
         case AutoGradeScene::GoldenHour:
-            if (scores.open > 0.35 && features.saturation > 0.38) {
+            if (slide && scores.open > 0.35 && features.saturation > 0.38) {
                 // A saturated warm landscape is what the warm slide is for.
                 film.preset = "desert_chrome";
                 film.process = "e6";
@@ -2471,7 +2720,7 @@ void applySteepAutoFilm(
         case AutoGradeScene::Landscape:
             // Saturation is a colour reading and stays on the source; the
             // highlight share is a tonal one and comes off the render.
-            if (coolDominant && features.saturation > 0.24) {
+            if (slide && coolDominant && features.saturation > 0.24) {
                 // Blue hour, snow, open water: a cool slide, not a warm one.
                 film.preset = "arctic";
                 film.process = "e6";
@@ -2659,10 +2908,15 @@ void applySteepAutoFilm(
     // now, film keeps 75% of the slider and 80% of the curve.
     params.toneCurve.contrast = static_cast<int>(std::round(params.toneCurve.contrast * 0.75));
 
+    // Fade film's changes to the technical correction with the stock itself.
+    auto& tone = params.toneCurve;
+    tone.expcomp = originalExposure + amount * (tone.expcomp - originalExposure);
+    tone.contrast = toInt(originalContrast + amount * (tone.contrast - originalContrast));
+    tone.hlcompr = toInt(originalCompression + amount * (tone.hlcompr - originalCompression));
     auto& master = params.rgbCurves.mastercurve;
     if (master.size() > 5 && static_cast<int>(master[0]) == DCT_Spline) {
         for (size_t i = 1; i + 1 < master.size(); i += 2) {
-            master[i + 1] = master[i] + (master[i + 1] - master[i]) * 0.80;
+            master[i + 1] = master[i] + (master[i + 1] - master[i]) * (1.0 - 0.20 * amount);
         }
     }
 }
@@ -2673,18 +2927,17 @@ void applySteepAutoFilm(
 // Left untamed, both tone shadows cool and highlights warm, doubling the
 // cast into mud — so the film's own split tinting steps back, the grade
 // blends a little lighter, and chroma is not added twice.
-void harmonizeSteepGradeWithFilm(rtengine::procparams::ProcParams& params)
+void harmonizeSteepGradeWithFilm(rtengine::procparams::ProcParams& params, double gradeAmount, double filmAmount)
 {
     auto& film = params.filmPresets;
-    film.shadowTint = (film.shadowTint + 1) / 2;
-    film.highlightTint = (film.highlightTint + 1) / 2;
-    film.saturation = std::max(-100, film.saturation - 2);
+    film.shadowTint = int(std::round(film.shadowTint * (1.0 - 0.5 * gradeAmount)));
+    film.highlightTint = int(std::round(film.highlightTint * (1.0 - 0.5 * gradeAmount)));
+    film.saturation = std::max(-100, film.saturation - int(std::round(2.0 * gradeAmount)));
 
     auto& grade = params.colorGrading;
-    grade.blending = std::max(50.0, grade.blending - 8.0);
-
+    grade.blending = std::max(50.0, grade.blending - 8.0 * filmAmount);
     auto& vibrance = params.vibrance;
-    vibrance.pastels = std::max(8, vibrance.pastels - 3);
+    vibrance.pastels = std::max(0, vibrance.pastels - int(std::round(3.0 * gradeAmount * filmAmount)));
 }
 
 // --- Verification -------------------------------------------------------
@@ -2897,13 +3150,28 @@ AutoGradeFeatures buildSteepAutoEditParamsInternal(
     Thumbnail& thumbnail,
     AutoEditMode mode,
     const rtengine::procparams::ProcParams& source,
-    rtengine::procparams::ProcParams& result)
+    rtengine::procparams::ProcParams& result, SteepAutoLook look, SteepAutoPreview* preview)
 {
-    // One cache load for the 3-5 small renders below instead of one each.
     Thumbnail::BaseHold keepLoaded(&thumbnail);
-    AutoGradeFeatures features = analyzeSteepAutoGrade(thumbnail);
+    const double amount = look.creativeAmount();
+    const double intent = look.light == SteepAutoLook::Lighting::Light ? amount
+        : look.light == SteepAutoLook::Lighting::Dark ? -amount : 0.0;
+    AutoGradeFeatures features;
     AutoEditRender render;
-    applySteepAutoEdit(thumbnail, features, result, render);
+    if (preview && preview->render.valid && preview->look.sameTone(look)) {
+        features = preview->features;
+        render = preview->render;
+        result = preview->tonal;
+    } else {
+        features = analyzeSteepAutoGrade(thumbnail);
+        applySteepAutoEdit(thumbnail, features, result, render, intent, look);
+        if (preview && features.valid && render.valid) {
+            preview->tonal = result;
+            preview->features = features;
+            preview->look = look;
+            preview->render = render;
+        }
+    }
     restoreSteepAutoEditGeometry(source, result);
 
     // Now that the frame has been rendered, ask what it is a second time.
@@ -2923,8 +3191,8 @@ AutoGradeFeatures buildSteepAutoEditParamsInternal(
             render.shadowFraction,
             render.range,
             brightWarmFractionAtGain(features, render.gain));
-        features.scene = dominantScene(features.scores);
     }
+    refineSteepLook(features);
 
     fileBrowserPerfLog(
         "[autoScene] %s provisional=%s final=%s renderValid=%d "
@@ -2941,26 +3209,31 @@ AutoGradeFeatures buildSteepAutoEditParamsInternal(
         features.medianLuma, features.dynamicRange,
         features.shadowFraction, features.highlightFraction);
 
-    const auto tonalBase = result;
-    if (mode == AutoEditMode::Grade) {
-        applySteepAutoGrade(features, render, result);
-    } else if (mode == AutoEditMode::GradeFilm) {
-        applySteepAutoFilm(features, render, result);
-    } else if (mode == AutoEditMode::GradedFilm) {
-        // Order matters: the grade disables filmPresets (it is a look of its
-        // own), so the film stage runs after and re-enables its pipeline.
-        // Film's exposure/contrast lanes and print curve legitimately win.
-        applySteepAutoGrade(features, render, result);
-        applySteepAutoFilm(features, render, result);
-        harmonizeSteepGradeWithFilm(result);
+    const double gradeAmount = look.gradeAmount(mode);
+    const double filmAmount = look.filmAmount(mode);
+    if (gradeAmount == 0.0 && filmAmount == 0.0) {
+        return features;
     }
+    // Only film verification needs the ungraded version. Avoid a deep copy
+    // of the whole profile for grade-only jobs.
+    if (filmAmount > 0.0) {
+        const auto tonalBase = result;
+        if (gradeAmount > 0.0) {
+            applySteepAutoGrade(features, render, result, look, gradeAmount);
+        }
+        applySteepAutoFilm(features, render, result, look, filmAmount);
+        if (gradeAmount > 0.0) {
+            harmonizeSteepGradeWithFilm(result, gradeAmount, filmAmount);
+        }
+        verifySteepAutoFilm(thumbnail, tonalBase, result);
+        return features;
+    }
+    applySteepAutoGrade(features, render, result, look, gradeAmount);
 
     // Last word, on the finished profile — see verifySteepAutoEditExposure.
     // The Neutral mode has no look stage, so the picture it was measured on
     // is already the picture that ships and there is nothing left to check.
-    if (result.filmPresets.enabled && result.filmPresets.modelVersion >= 5) {
-        verifySteepAutoFilm(thumbnail, tonalBase, result);
-    } else if (mode != AutoEditMode::Neutral && exposureNeedsVerifying(render)) {
+    if (exposureNeedsVerifying(render)) {
         verifySteepAutoEditExposure(thumbnail, features, result, render);
     } else if (render.valid) {
         fileBrowserPerfLog(
@@ -2976,22 +3249,42 @@ AutoGradeFeatures buildSteepAutoEditParamsInternal(
 
 }
 
+bool buildSteepAutoWheels(Thumbnail& thumbnail, rtengine::procparams::ProcParams& source,
+                          const SteepAutoLook& look)
+{
+    if (look.grade <= 0) {
+        return false;
+    }
+    // Analyze a single thumbnail of the current edit. Never grade a previous
+    // wheel choice into the next one when auditioning different styles.
+    const auto previous = source.colorGrading;
+    source.colorGrading.enabled = false;
+    auto features = analyzeProfile(thumbnail, source);
+    source.colorGrading = previous;
+    if (!features.valid) {
+        return false;
+    }
+    refineSteepLook(features);
+    applySteepAutoGrade(features, {}, source, look, look.grade / 100.0, true);
+    return true;
+}
+
 AutoGradeFeatures buildSteepAutoEditParamsFeatures(
     Thumbnail& thumbnail,
     SteepAutoEditMode mode,
     const rtengine::procparams::ProcParams& source,
-    rtengine::procparams::ProcParams& result)
+    rtengine::procparams::ProcParams& result, SteepAutoLook look)
 {
-    return buildSteepAutoEditParamsInternal(thumbnail, mode, source, result);
+    return buildSteepAutoEditParamsInternal(thumbnail, mode, source, result, look, nullptr);
 }
 
 void buildSteepAutoEditParams(
     Thumbnail& thumbnail,
     SteepAutoEditMode mode,
     const rtengine::procparams::ProcParams& source,
-    rtengine::procparams::ProcParams& result)
+    rtengine::procparams::ProcParams& result, SteepAutoLook look, SteepAutoPreview* preview)
 {
-    buildSteepAutoEditParamsInternal(thumbnail, mode, source, result);
+    buildSteepAutoEditParamsInternal(thumbnail, mode, source, result, look, preview);
 }
 
 // --- Self test ----------------------------------------------------------

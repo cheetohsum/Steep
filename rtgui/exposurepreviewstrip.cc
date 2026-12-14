@@ -135,8 +135,11 @@ void PreviewStrip::setCurrentParams(std::shared_ptr<const rtengine::procparams::
     }
 
     currentParams_ = std::move(params);
-    scrubberPos_ = 0.0;
-    queue_draw();
+    // Until the replacement frames arrive only the handle can change.
+    if (scrubberPos_ != 0.0) {
+        scrubberPos_ = 0.0;
+        queue_draw();
+    }
     regenerateThumbnails();
 }
 
@@ -166,6 +169,16 @@ void PreviewStrip::on_map()
     if (stale_) {
         regenerateThumbnails();
     }
+}
+
+void PreviewStrip::on_unmap()
+{
+    // A strip can disappear while its six frames are still queued.
+    if (debounceConn_.connected() || cancelToken_) {
+        cancelThumbnailGeneration();
+        stale_ = true;
+    }
+    Gtk::DrawingArea::on_unmap();
 }
 
 bool PreviewStrip::wantsThumbnails() const
@@ -277,6 +290,13 @@ void PreviewStrip::generateThumbnailsAsync()
             thm->processFullThumbBatch(frames, STRIP_HEIGHT, cancelled);
         thm->decreaseRef();
 
+        if (cancelled() || images.size() != static_cast<size_t>(NUM_THUMBS)) {
+            for (auto* image : images) {
+                delete image;
+            }
+            return;
+        }
+
         auto results = std::make_shared<std::vector<Glib::RefPtr<Gdk::Pixbuf>>>();
         results->reserve(NUM_THUMBS);
 
@@ -294,8 +314,7 @@ void PreviewStrip::generateThumbnailsAsync()
             delete img;
         }
 
-        // A short batch was cancelled part-way, or had no base to render from.
-        if (cancelled() || results->size() < static_cast<size_t>(NUM_THUMBS)) {
+        if (cancelled()) {
             return;
         }
 
@@ -304,7 +323,8 @@ void PreviewStrip::generateThumbnailsAsync()
                 || !alive->load(std::memory_order_acquire)) {
                 return;
             }
-            self->thumbnails_ = *results;
+            self->cancelToken_.reset();
+            self->thumbnails_ = std::move(*results);
             self->queue_draw();
         });
     });
@@ -314,6 +334,7 @@ void PreviewStrip::cancelThumbnailGeneration()
 {
     if (cancelToken_) {
         cancelToken_->store(true, std::memory_order_release);
+        cancelToken_.reset();
     }
     if (debounceConn_.connected()) {
         debounceConn_.disconnect();

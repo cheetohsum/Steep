@@ -17,6 +17,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "history.h"
+#include "editgesture.h"
 
 #include "eventmapper.h"
 #include "guiutils.h"
@@ -119,6 +120,16 @@ History::History (bool bookmarkSupport) : historyVPaned (nullptr), blistener (nu
     bmFrame->set_name ("Snapshots");
     Gtk::Box* bmBox = Gtk::manage (new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
     bmFrame->add (*bmBox);
+    pinStatus_ = Gtk::manage(new Gtk::Button());
+    pinStatus_->set_no_show_all(true);
+    pinStatus_->signal_clicked().connect([this]() {
+        clearBeforePin();
+        ProcParams params;
+        if (getBeforeLineParams(params)) {
+            blistener->historyBeforeLineChanged(params);
+        }
+    });
+    bmBox->pack_start(*pinStatus_, Gtk::PACK_SHRINK);
     bmBox->pack_start (*bscrollw, Gtk::PACK_EXPAND_WIDGET, 4);
     bmBox->pack_end (*ahbox, Gtk::PACK_SHRINK, 4);
     bmBox->set_size_request (-1, 60);
@@ -141,6 +152,31 @@ History::History (bool bookmarkSupport) : historyVPaned (nullptr), blistener (nu
     bTreeView->set_headers_visible (false);
     bTreeView->append_column_editable (M ("HISTORY_SNAPSHOTS"), bookmarkColumns.text);
 
+    // Intercept the pin column before the tree changes selection. Applying
+    // a snapshot to the edit and comparing against it are independent.
+    auto* pinColumn = Gtk::manage(new Gtk::TreeViewColumn());
+    bTreeView->append_column(*pinColumn);
+    auto pinCell = Gtk::manage(new Gtk::CellRendererText());
+    pinCell->property_text() = M("HISTORY_PIN");
+    pinColumn->pack_start(*pinCell, false);
+    bTreeView->signal_button_press_event().connect([this, pinColumn](GdkEventButton* e) {
+        Gtk::TreeModel::Path path;
+        Gtk::TreeViewColumn* column = nullptr;
+        int x, y;
+        if (e->button != 1 || !bTreeView->get_path_at_pos(int(e->x), int(e->y), path, column, x, y)
+                || column != pinColumn) {
+            return false;
+        }
+        const auto it = bookmarkModel->get_iter(path);
+        if (it && blistener) {
+            pinned_.reset(new ProcParams(it->get_value(bookmarkColumns.params)));
+            pinnedName_ = it->get_value(bookmarkColumns.text);
+            pinStatus_->set_label(Glib::ustring::compose(M("HISTORY_UNPIN"), pinnedName_));
+            pinStatus_->show();
+            blistener->historyBeforeLineChanged(*pinned_);
+        }
+        return true;
+    }, false);
     selchangebm = bTreeView->get_selection()->signal_changed().connect (sigc::mem_fun (*this, &History::bookmarkSelectionChanged));
 
     addBookmark->signal_clicked().connect ( sigc::mem_fun (*this, &History::addBookmarkPressed) );
@@ -156,8 +192,23 @@ History::History (bool bookmarkSupport) : historyVPaned (nullptr), blistener (nu
     show_all_children ();
 }
 
+Glib::ustring History::beforeSource() const
+{
+    if (pinned_) {
+        return Glib::ustring::compose(M("HISTORY_PINNED"), pinnedName_);
+    }
+    return M(blistenerLock ? "HISTORY_PREVIOUS" : "HISTORY_ORIGINAL");
+}
+
+void History::clearBeforePin()
+{
+    pinned_.reset();
+    pinStatus_->hide();
+}
+
 void History::initHistory ()
 {
+    clearBeforePin();
 
     ConnectionBlocker selBlocker (selchangehist);
     historyModel->clear ();
@@ -178,16 +229,17 @@ void History::historySelectionChanged ()
         }
 
         if (row && tpc) {
-            ProcParams pparams = row[historyColumns.params];
+            const auto snapshot = row.get_value(historyColumns.params);
+            ProcParams pparams = snapshot->params;
             ParamsEdited pe (true);
             pe.locallab.spots.resize(pparams.locallab.spots.size(), LocallabParamsEdited::LocallabSpotEdited(true));
             PartialProfile pp (&pparams, &pe);
-            ParamsEdited paramsEdited = row[historyColumns.paramsEdited];
+            ParamsEdited paramsEdited = snapshot->maskOr(defParamsEdited);
 
             tpc->profileChange (&pp, EvHistoryBrowsed, row[historyColumns.text], &paramsEdited);
         }
 
-        if (blistener) {
+        if (blistener && !pinned_ && blistener->wantsBeforeUpdates()) {
             if (!blistenerLock) {
                 // Unlocked: always show the truly unedited photo (neutral processing)
                 blistener->historyBeforeLineChanged (ProcParams());
@@ -199,7 +251,7 @@ void History::historySelectionChanged ()
 
                 if (prevIter) {
                     blistener->historyBeforeLineChanged (
-                        prevIter->get_value (historyColumns.params));
+                        prevIter->get_value(historyColumns.params)->params);
                 }
             }
         }
@@ -274,21 +326,22 @@ void History::procParamsChanged(
     bool rowAlreadyCurrent = false;
 
     // if there is no last item or its chev!=ev, create a new one
-    if (size == 0 || !row || row[historyColumns.chev] != ev || ev == EvProfileChanged
+    const bool newGesture = lastGesture_ != sliderGesture();
+    lastGesture_ = sliderGesture();
+    if (newGesture || size == 0 || !row || row[historyColumns.chev] != ev || ev == EvProfileChanged
             || ev == EvLocallabSpotCreated || ev == EvLocallabSpotDeleted) { // Special cases: If Locallab spot is created , deleted or duplicated several times in a row, a new history row is used
         Gtk::TreeModel::Row newrow = * (historyModel->append());
         newrow[historyColumns.text] = ProcEventMapper::getInstance()->getHistoryMsg(ev);
         // Glib::Markup::escape_text frees its buffer; the raw g_markup call leaked one per edit.
         newrow[historyColumns.value] = Glib::Markup::escape_text(descr);
         newrow[historyColumns.chev] = ev;
-        newrow[historyColumns.params] = *params;
-        newrow[historyColumns.paramsEdited] = paramsEdited ? *paramsEdited : defParamsEdited;
+        newrow[historyColumns.params] = std::make_shared<Snapshot>(*params, paramsEdited);
 
         if (ev != EvBookmarkSelected) {
             selection->select(newrow);
         }
 
-        if (blistener) {
+        if (blistener && !pinned_ && blistener->wantsBeforeUpdates()) {
             if (!blistenerLock) {
                 // Unlocked: always show the truly unedited photo (neutral processing)
                 blistener->historyBeforeLineChanged(ProcParams());
@@ -297,14 +350,18 @@ void History::procParamsChanged(
                 const int newSize = historyModel->children().size();
                 if (newSize >= 2) {
                     blistener->historyBeforeLineChanged(
-                        historyModel->children()[newSize - 2][historyColumns.params]);
+                        historyModel->children()[newSize - 2].get_value(historyColumns.params)->params);
                 }
             }
         }
     } else { // else just update it
-        row[historyColumns.value] = Glib::Markup::escape_text(descr);
-        row[historyColumns.params] = *params;
-        row[historyColumns.paramsEdited] = paramsEdited ? *paramsEdited : defParamsEdited;
+        // Keep the exact values for undo even when consecutive ticks round
+        // to the same displayed number. Only notify GTK when that text changes.
+        row.get_value(historyColumns.params)->update(*params, paramsEdited);
+        const auto value = Glib::Markup::escape_text(descr);
+        if (row.get_value(historyColumns.value).raw() != value.raw()) {
+            row[historyColumns.value] = value;
+        }
 
         // A slider drag lands here on every tick. When the row is already the
         // selected one, reselecting and scrolling to it only redraws the tree.
@@ -349,10 +406,9 @@ void History::addBookmarkWithText (Glib::ustring text)
     // append new row to bookmarks
     Gtk::TreeModel::Row newrow = * (bookmarkModel->append());
     newrow[bookmarkColumns.text] = text;
-    ProcParams params = row[historyColumns.params];
-    newrow[bookmarkColumns.params] = params;
-    ParamsEdited paramsEdited = row[historyColumns.paramsEdited];
-    newrow[bookmarkColumns.paramsEdited] = paramsEdited;
+    const auto snapshot = row.get_value(historyColumns.params);
+    newrow[bookmarkColumns.params] = snapshot->params;
+    newrow[bookmarkColumns.paramsEdited] = snapshot->maskOr(defParamsEdited);
 }
 
 void History::addBookmarkPressed ()
@@ -434,9 +490,11 @@ bool History::getBeforeLineParams (rtengine::procparams::ProcParams& params)
         return false;
     }
 
-    if (blistenerLock && size >= 2) {
+    if (pinned_) {
+        params = *pinned_;
+    } else if (blistenerLock && size >= 2) {
         // Locked: show state before the most recent edit
-        params = historyModel->children()[size - 2][historyColumns.params];
+        params = historyModel->children()[size - 2].get_value(historyColumns.params)->params;
     } else {
         // Unlocked: show the truly unedited photo (neutral processing)
         params = ProcParams();

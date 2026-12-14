@@ -180,6 +180,14 @@ sigc::signal<void>& DirCleanupWindow::filesMoved ()
     return sig;
 }
 
+void DirCleanupWindow::preferencesChanged ()
+{
+    if (instance) {
+        instance->refreshDupDisplay();
+        instance->updateSummary();
+    }
+}
+
 void DirCleanupWindow::open (Gtk::Window* parent)
 {
     if (!instance) {

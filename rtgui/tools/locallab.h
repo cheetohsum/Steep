@@ -132,6 +132,8 @@ public:
         expsettings->setEditedFilePath(path);
     }
 
+    bool isPlainSelection(const rtengine::procparams::ProcParams& params);
+
     void setThumbProvider(std::function<aimaskthumb::Tile(int, float)> provider)
     {
         expsettings->setThumbProvider(std::move(provider));

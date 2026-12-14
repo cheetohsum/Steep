@@ -73,6 +73,8 @@ Glib::ustring getToolTitleKey(Tool tool)
             return "TP_TONE_EQUALIZER_LABEL";
         case Tool::IMPULSE_DENOISE:
             return "TP_IMPULSEDENOISE_LABEL";
+        case Tool::LENS_BLUR:
+            return "TP_LENSBLUR_LABEL";
         case Tool::AI_DENOISE:
             return "TP_AIDENOISE_LABEL";
         case Tool::DEFRINGE_TOOL:

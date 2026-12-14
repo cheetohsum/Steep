@@ -28,6 +28,8 @@ public:
     // cached image encoding are dropped, and the next selection loads anew.
     void setModelDirectory(const Glib::ustring& directory);
     bool available() const;
+    // Nonblocking. Prepare sessions only, without reading an image.
+    void warmUp();
     // Identifies the model in use, for caches of what it selected.
     std::string modelTag() const;
 

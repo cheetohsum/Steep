@@ -234,6 +234,28 @@ public:
     {
     }
 
+    ~DelayedConnection()
+    {
+        cancel();
+        signal.disconnect();
+    }
+
+    // A slow previous render should pace sustained motion, without adding
+    // that entire delay to the first or last value of a fresh gesture.
+    void beginGesture()
+    {
+        firstChange = true;
+    }
+
+    void finishGesture()
+    {
+        firstChange = false;
+        if (min_timeout.connected() || max_timeout.connected()) {
+            cancel();
+            delayed_helper::apply(slot, params);
+        }
+    }
+
     void connect(Glib::SignalProxy<void, Ts...> signal, const sigc::slot<void, Ts...>& slot, const sigc::slot<void, Ts...>& immediate_slot = {})
     {
         this->slot = slot;
@@ -292,24 +314,30 @@ private:
         delayed_helper::noteInteractive();
         params = std::make_tuple(ts...);
 
+        const bool paced = engine_paced && !firstChange;
+        if (firstChange) {
+            firstChange = false;
+            max_timeout.disconnect();
+        }
         min_timeout.disconnect();
-        min_timeout = Glib::signal_timeout().connect(sigc::mem_fun(*this, &DelayedConnection::onMinTimeout), engine_paced ? effectiveMinDelayMs(min_delay_ms) : min_delay_ms);
+        min_timeout = Glib::signal_timeout().connect(sigc::mem_fun(*this, &DelayedConnection::onMinTimeout),
+                                                      paced ? effectiveMinDelayMs(min_delay_ms) : min_delay_ms);
 
         if (max_delay_ms && !max_timeout.connected()) {
-            max_timeout = Glib::signal_timeout().connect(sigc::mem_fun(*this, &DelayedConnection::onMaxTimeout), engine_paced ? effectiveMaxDelayMs(max_delay_ms) : max_delay_ms);
+            max_timeout = Glib::signal_timeout().connect(sigc::mem_fun(*this, &DelayedConnection::onMaxTimeout), paced ? effectiveMaxDelayMs(max_delay_ms) : max_delay_ms);
         }
     }
 
     bool onMinTimeout()
     {
-        max_timeout.disconnect();
+        cancel();
         delayed_helper::apply(slot, params);
         return false;
     }
 
     bool onMaxTimeout()
     {
-        min_timeout.disconnect();
+        cancel();
         delayed_helper::apply(slot, params);
         return false;
     }
@@ -317,6 +345,7 @@ private:
     unsigned int min_delay_ms;
     unsigned int max_delay_ms;
     bool engine_paced = false;
+    bool firstChange = false;
 
     sigc::connection signal;
     sigc::connection min_timeout;

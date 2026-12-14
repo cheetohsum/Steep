@@ -15,6 +15,7 @@ the depth model promises:
   9. colour fringe is a graded tint, not a hard ring;
  10. a tilted focus plane blurs by distance from a line, with no depth map;
  11. focus glow lays a halo around a light in focus and keeps its energy.
+ 12. noisy depth ramps do not leave sharp flecks in defocused silhouettes.
 
 Run after ANY change to rtengine/iplensblur.cc, rtengine/lenscharacter.h or
 the pp3 load/save of [Lens Blur].
@@ -77,12 +78,15 @@ def blur_pp3(name, amount=50, lens="", depth=0, rng=0, bokeh=0, aperture=1.4, ex
         % (amount, bokeh, depth, rng, lens, aperture, extra)))
 
 
-def render(pp3, image, out, depth=None, cli=None, far=None, refine=True):
+def render(pp3, image, out, depth=None, cli=None, far=None, refine=True, preview=False):
     outp = os.path.join(WORK, out)
     for candidate in (outp, outp + ".tif"):
         if os.path.exists(candidate):
             os.remove(candidate)
     env = dict(os.environ)
+    env.pop("STEEP_LENSBLUR_PROBE_PREVIEW", None)
+    if preview:
+        env["STEEP_LENSBLUR_PROBE_PREVIEW"] = "1"
     env.pop("STEEP_LENSBLUR_DEPTH", None)
     env.pop("STEEP_LENSBLUR_FAR", None)
     if depth:
@@ -179,9 +183,103 @@ check("a blurred foreground spreads over the sharp background",
       "6 px past the edge: %.0f over a background of %.0f" % (row[W // 2 + 6], dark))
 check("...and thins out inside its own edge", row[W // 2 - 6] < bright - 0.15 * (bright - dark),
       "%.0f of %.0f" % (row[W // 2 - 6], bright))
+# For a straight step and a circular pupil the linear edge profile is
+# continuous, with maximum slope 2/(pi*r). Allow for coarse-grid sampling.
+strip = linear(blurred)[H//2, :, 1]
+span = strip[20] - strip[-20]
+jump = np.max(np.abs(np.diff(strip[W//2-8:W//2+8]))) / span
+check("no hard seam at a defocused silhouette", jump < 1.2 / reach,
+      "largest one-pixel step %.4f of the linear-light edge" % jump)
+both = render(blur_pp3("edge_both.pp3", amount=100, depth=75), edge_png, "edge_both", fore_pgm)
+profile = linear(both)[H//2, :, 1]
+slope = np.diff(profile[W//2-20:W//2+21]) / (profile[20] - profile[-20])
+check("two blurred depths meet without a second silhouette",
+      -slope.min() < 1.2 / (.75 * MAX_RADIUS) and slope.max() < .002,
+      "largest step %.4f" % -slope.min())
 far_side = int(W // 2 + reach + 12)
 check("...and stops where its disc ends", abs(row[far_side] - dark) < 0.01 * (bright - dark) + 2,
       "%.0f vs %.0f at +%d px" % (row[far_side], dark, far_side - W // 2))
+
+# --- 4a: compare with an analytic thin lens, not just a smooth edge ---------
+# For a flat occluder against constant radiance, visibility is the area of
+# the pupil cut by a chord. A narrow bar is the difference of two such areas.
+def pupil_coverage(x, radius):
+    t = np.clip(x / radius, -1., 1.)
+    return .5 + (np.arcsin(t) + t * np.sqrt(1. - t*t)) / np.pi
+
+
+def pupil_test(name, focus, near, far, limit, width=0, cells=1, ramp=0, preview=False,
+               dark_subject=False, boost=0):
+    h, w = (512, 800) if preview else (H, W)
+    radius = .045 * math.hypot(w, h) * abs(focus / 100. - near)
+    x = np.arange(w) + .5 - w//2
+    z = (np.arange(w//cells) + .5) * cells - w//2
+    silhouette = x < 0
+    foreground = z < 0
+    expected = pupil_coverage(-x, radius)
+    if width:
+        silhouette &= x >= -width
+        foreground &= z >= -width
+        expected -= pupil_coverage(-x-width, radius)
+    image = np.full((h, w, 3), 230 if dark_subject else BG, dtype=np.uint8)
+    image[:, silhouette] = BG if dark_subject else 230
+    fraction = np.clip(.5 + z/ramp, 0., 1.) if ramp else (~foreground).astype(float)
+    depths = np.tile(near + (far-near)*fraction, (h//cells, 1))
+    pp = blur_pp3(name+".pp3", amount=100, depth=focus, bokeh=boost)
+    result = render(pp, write_png(name+".png", image), name+"_on",
+                    write_pgm(name+".pgm", depths), preview=preview)
+    profile = linear(result[h//2, :, 1])
+    lo, hi = linear(np.array([dark, bright]))
+    measured = (profile - lo) / (hi - lo)
+    if dark_subject:
+        measured = 1. - measured
+    error = np.max(np.abs(measured - expected))
+    jump = np.max(np.abs(np.diff(measured)))
+    check("circular pupil coverage, " + name, error < limit,
+          "max error %.4f, largest step %.4f" % (error, jump))
+
+
+pupil_test("two_pixel_wire", 50, 0., 1., .012, width=2)
+pupil_test("dark_branch", 100, 0., 1., .012, width=5, dark_subject=True)
+pupil_test("two_near_surfaces", 100, 0., .65, .022)
+pupil_test("two_far_surfaces", 0, .5, 1., .045)
+pupil_test("coarse_estimator_ramp", 50, 0., 1., .025, cells=8, ramp=16)
+pupil_test("fine_estimator_ramp", 50, 0., 1., .025, ramp=6)
+pupil_test("boosted_edge", 0, .5, 1., .045, boost=50)
+pupil_test("preview_one_pixel_wire", 50, 0., 1., .015, width=1, preview=True)
+pupil_test("preview_narrow_branch", 100, 0., 1., .02, width=5, preview=True)
+
+# A noisy, diagonal depth ramp between two defocused surfaces crosses
+# the focus plane. The image itself has no sharp surface on that ramp.
+def noisy_silhouette(preview, width=0):
+    h, w = 512, 800   # enough pixels to exercise the reduced preview
+    y, x = np.mgrid[:h, :w]
+    edge = x - 240 - .54*y
+    if width:
+        edge = np.abs(edge) - width/2
+    rng = np.random.default_rng(113)
+    image = np.where(edge < 0, 14., 124.) + rng.normal(0, 4, edge.shape)
+    image = np.repeat(np.clip(image, 0, 255)[..., None], 3, axis=-1)
+    depths = .07 + .85*np.clip(.5 + edge/9, 0, 1) + rng.normal(0, .006, edge.shape)
+    name = "noisy_edge_%d_%d" % (width, preview)
+    pp = blur_pp3(name+".pp3", amount=33, aperture=1.4, depth=50, rng=30)
+    result = render(pp, write_png(name+".png", image), name+"_on",
+                    write_pgm(name+".pgm", depths), preview=preview)
+    # Measure adjacent display values on an 8-bit scale. A spike produces
+    # a large jump or a reversal, even when the mean edge looks plausible.
+    steps = np.diff(result[20:-20, :, 1] / 257., axis=1)
+    jump = np.abs(steps).max()
+    # The leading edge of a dark branch falls and its trailing edge rises.
+    if width:
+        steps = np.where(x[20:-20, :-1]+.5 < 240 + .54*y[20:-20, :-1], -steps, steps)
+    reverse = -steps.min()
+    check("no sharp flecks at 33, f/1.4, " + name, jump < 26 and reverse < 4,
+          "largest step %.2f, reversal %.2f" % (jump, reverse))
+
+
+for fast in (False, True):
+    noisy_silhouette(fast)
+    noisy_silhouette(fast, width=16)
 
 # --- 5: lens signatures on one far light ------------------------------------
 scene = np.full((H, W, 3), BG, np.float64)
@@ -352,6 +450,10 @@ turned = render(blur_pp3("plane90.pp3", amount=60, rng=10, extra="FocusMode=1" +
                 plane_png, "plane90")
 check("...and the line turns with the angle", np.array_equal(turned[20:H - 20, W // 2 - 1:W // 2 + 2], plane_off[20:H - 20, W // 2 - 1:W // 2 + 2])
       and (linear(turned)[H // 2, 10:60, 1].max() - linear(turned)[H // 2, 10:60, 1].min()) < 0.3 * c_full)
+
+wide_focus = render(blur_pp3("plane-wide.pp3", amount=90, rng=100, extra=plane_extra),
+                    plane_png, "plane_wide")
+check("maximum depth of field covers a centered tilted plane", np.array_equal(wide_focus, plane_off))
 
 # --- 11: focus glow: a veil around what is bright and in focus ---------------
 # One light, everything at the focus distance: nothing is out of focus, so a

@@ -17,6 +17,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "filepanel.h"
+#include "../rtengine/opentrace.h"
 #include "dircleanupwindow.h"
 
 #include <algorithm>
@@ -54,6 +55,7 @@
 #include "rawloadactivity.h"
 #include "thumbimageupdater.h"
 #include "thumbnail.h"
+#include "autolookpreview.h"
 #include "cachemanager.h"
 #include "windows/rtwindow.h"
 #include "rtengine/imagesource.h"
@@ -65,29 +67,21 @@
 #include <omp.h>
 #endif
 
-#ifdef _WIN32
-#include "rtengine/leanwindows.h"
-#endif // _WIN32
+#include "workerpriority.h"
 
 static void lowerBackgroundPreloadThreadPriority()
 {
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
+    steep::setWorkerPriority(steep::WorkerPriority::Background);
 }
 
 static void setBackgroundPreloadThreadPriority(bool hotCandidate)
 {
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), hotCandidate ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL);
-#endif
+    steep::setWorkerPriority(hotCandidate ? steep::WorkerPriority::Normal : steep::WorkerPriority::Background);
 }
 
 static void raiseForegroundLoadThreadPriority()
 {
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-#endif
+    steep::setWorkerPriority(steep::WorkerPriority::Foreground);
 }
 
 class BackgroundPreloadOpenMPGuard
@@ -113,33 +107,6 @@ private:
     int previousThreads_ = 1;
 #endif
 };
-
-static double cachedPreviewScaleForEditor(
-    Thumbnail* thumbnail,
-    const Glib::RefPtr<Gdk::Pixbuf>& pixbuf,
-    double fallbackScale)
-{
-    if (!thumbnail || !pixbuf || pixbuf->get_width() <= 0 || pixbuf->get_height() <= 0) {
-        return fallbackScale > 0.0 ? fallbackScale : 1.0;
-    }
-
-    const CacheImageData* const cfs = thumbnail->getCacheImageData();
-    if (!cfs || cfs->width <= 0 || cfs->height <= 0) {
-        return fallbackScale > 0.0 ? fallbackScale : 1.0;
-    }
-
-    int fullW = cfs->width;
-    int fullH = cfs->height;
-    const auto& params = thumbnail->getProcParamsU();
-    if (params.coarse.rotate == 90 || params.coarse.rotate == 270) {
-        std::swap(fullW, fullH);
-    }
-
-    const double scaleW = static_cast<double>(fullW) / static_cast<double>(pixbuf->get_width());
-    const double scaleH = static_cast<double>(fullH) / static_cast<double>(pixbuf->get_height());
-    const double scale = std::max(scaleW, scaleH);
-    return scale > 0.0 ? scale : (fallbackScale > 0.0 ? fallbackScale : 1.0);
-}
 
 // Serializes RAW InitialImage::load calls (foreground + preload). RawImageSource's
 // load path uses rtengine globals / OMP pools that are not safe to run concurrently
@@ -509,13 +476,7 @@ static void g_fileSelLog(const char* fmt, ...)
     std::lock_guard<std::mutex> lk(logMu);
     static FILE* f = nullptr;
     if (!f) {
-        const char* home = getenv("USERPROFILE");
-        if (!home) home = getenv("HOME");
-        std::string path = home ? std::string(home) + "\\steep-fileSel.log" : "steep-fileSel.log";
-        // Open in append mode: other translation units (imagearea.cc,
-        // thumbbrowserbase.cc) also log to this file; using "w" here
-        // would truncate their earlier writes.
-        f = std::fopen(path.c_str(), "a");
+        f = rtengine::openSelectionTrace();
     }
     if (!f) return;
     using clk = std::chrono::steady_clock;
@@ -1857,7 +1818,7 @@ static void sharpenQuickPreviewNow(
     }
 
     double scale = 1.0;
-    auto pixbuf = holder->loadPersistedRenderPixbuf(scale);
+    auto pixbuf = holder->loadEditorPreview(scale, 0, stillWanted);
 
     if (!pixbuf || !stillWanted()) {
         return;
@@ -1876,9 +1837,7 @@ static void sharpenQuickPreviewNow(
         Glib::PRIORITY_HIGH_IDLE);
 }
 
-// The executor holds one pending job (the newest selection wins), so a path
-// that already queued its own fallback job must call sharpenQuickPreviewNow
-// from inside it instead of queueing this.
+// Only needed when the initial tile was already available on the GUI thread.
 static void queueQuickPreviewSharpen(
     Thumbnail* thm,
     const std::shared_ptr<std::atomic<bool>>& allowed,
@@ -3336,15 +3295,13 @@ bool FilePanel::fileSelected (Thumbnail* thm, eRTNav preloadDirectionHint)
         if (quickPreviewTarget) {
             double cachedScale = 1.0;
             bool cachedPixbufBusy = false;
-            auto quickPb = thm->tryGetCachedPixbuf(cachedScale, &cachedPixbufBusy);
+            auto quickPb = steep::autolook::preview(thm, 0);
+            if (!quickPb) quickPb = thm->tryGetCachedPixbuf(cachedScale, &cachedPixbufBusy);
             FILESEL_LOG("[fileSel] +%lldms cached getCachedPixbuf %s\n",
                 (long long)ms(clk::now()),
                 quickPb ? "HIT" : (cachedPixbufBusy ? "BUSY" : "MISS"));
             if (quickPb) {
-                const double displayScale = cachedPreviewScaleForEditor(
-                    thm,
-                    quickPb,
-                    cachedScale > 0.0 ? cachedScale : 1.0);
+                const double displayScale = thm->tryEditorScale(quickPb, cachedScale);
                 quickPreviewTarget->setQuickPreview(quickPb, displayScale, selectedFileName);
                 FILESEL_LOG("[fileSel] +%lldms cached setQuickPreview done\n",
                     (long long)ms(clk::now()));
@@ -3613,12 +3570,14 @@ bool FilePanel::fileSelected (Thumbnail* thm, eRTNav preloadDirectionHint)
 
         double cachedScale = 1.0;
         bool cachedPixbufBusy = false;
-        quickPb = thm->tryGetCachedPixbuf(cachedScale, &cachedPixbufBusy);
+        quickPb = steep::autolook::preview(thm, 0);
+        const bool showingLook = bool(quickPb);
+        if (!quickPb) quickPb = thm->tryGetCachedPixbuf(cachedScale, &cachedPixbufBusy);
         FILESEL_LOG("[fileSel] +%lldms getCachedPixbuf %s\n",
                (long long)ms(clk::now()), quickPb ? "HIT" : (cachedPixbufBusy ? "BUSY" : "MISS"));
 
         if (quickPb) {
-            displayScale = cachedPreviewScaleForEditor(thm, quickPb, cachedScale > 0.0 ? cachedScale : displayScale);
+            displayScale = thm->tryEditorScale(quickPb, cachedScale);
             quickPreviewTarget->setQuickPreview(quickPb, displayScale, selectedFileName);
             FILESEL_LOG("[fileSel] +%lldms setQuickPreview done\n",
                    (long long)ms(clk::now()));
@@ -3628,7 +3587,7 @@ bool FilePanel::fileSelected (Thumbnail* thm, eRTNav preloadDirectionHint)
             // That racing caused crashes. queue_draw() above is sufficient:
             // GTK paints the override on the next main-loop iteration (a few
             // ms later), still feels instant to the user.
-            if (!opts.tabbedUI) {
+            if (!opts.tabbedUI && !showingLook) {
                 queueQuickPreviewSharpen(thm, pl->quickPreviewAllowed, foregroundRequest, parent, selectedFileName);
             }
         } else if (!opts.tabbedUI) {
@@ -3647,18 +3606,17 @@ bool FilePanel::fileSelected (Thumbnail* thm, eRTNav preloadDirectionHint)
                 setBackgroundPreloadThreadPriority(true);
                 const auto previewStart = std::chrono::steady_clock::now();
                 double previewScale = 1.0;
-                auto pixbuf = previewThmHolder->tryLoadCachedPreviewPixbuf(
-                    std::max(1, App::get().options().maxThumbnailHeight),
-                    previewScale);
-                previewScale = cachedPreviewScaleForEditor(previewThmHolder.get(), pixbuf, previewScale);
+                const auto stillWanted = [&previewAllowed, &previewRequest]() {
+                    return previewAllowed && previewAllowed->load(std::memory_order_acquire)
+                        && (!previewRequest || !previewRequest->isStale());
+                };
+                auto pixbuf = previewThmHolder->loadEditorPreview(
+                    previewScale, std::max(1, App::get().options().maxThumbnailHeight), stillWanted);
 
-                const bool allowed = previewAllowed
-                    && previewAllowed->load(std::memory_order_acquire)
-                    && (!previewRequest || !previewRequest->isStale());
-
+                const bool allowed = stillWanted();
                 if (!pixbuf || !allowed) {
                     FILESEL_LOG("[fileSel] async cached preview %s duration=%lldms file=%s\n",
-                        pixbuf ? "canceled" : "miss",
+                        allowed ? "miss" : "canceled",
                         fileSelDurationMs(previewStart, std::chrono::steady_clock::now()),
                         previewFileName.c_str());
                     return;
@@ -3683,10 +3641,6 @@ bool FilePanel::fileSelected (Thumbnail* thm, eRTNav preloadDirectionHint)
                             previewFileName.c_str());
                     },
                     Glib::PRIORITY_HIGH_IDLE);
-
-                // Then the sharper persisted render, if any (queued after the
-                // tile so it can only replace it, never be replaced by it).
-                sharpenQuickPreviewNow(previewThmHolder, previewAllowed, previewRequest, previewParent, previewFileName);
             });
         }
     }

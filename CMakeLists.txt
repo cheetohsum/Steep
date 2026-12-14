@@ -202,6 +202,13 @@ if(
     AND EXISTS "${CMAKE_SOURCE_DIR}/ext/onnxruntime/include/onnxruntime_c_api.h"
 )
     set(WITH_AI_MASKING_DEFAULT ON)
+elseif(UNIX AND NOT DEFINED WITH_AI_MASKING)
+    # On Linux and macOS use the same installed runtime as AI Denoise.
+    # Preserve explicit OFF and builds without a compatible runtime.
+    find_package(ONNXRuntime QUIET)
+    if(ONNXRuntime_FOUND)
+        set(WITH_AI_MASKING_DEFAULT ON)
+    endif()
 endif()
 option(
     WITH_AI_MASKING
@@ -511,11 +518,8 @@ if(WIN32)
     set(EXTRA_LIB "-lws2_32 -lshlwapi")
 endif()
 
-# Set the appropriate FFTW flags on macOS
-if(APPLE AND OPTION_OMP)
-    set(EXTRA_LIB "-L${LOCAL_PREFIX}/lib -lfftw3f_omp -lfftw3f -lm")
-endif()
-
+# rtengine links PkgConfig::FFTW3F on all platforms. Use the detected
+# thread backend instead of also requiring a hard-coded macOS library.
 include(cmake/Compile.cmake)
 add_subdirectory(rtengine)
 add_subdirectory(rtgui)
@@ -525,6 +529,9 @@ include(cmake/AboutThisBuild.cmake)
 rt_generate_about_command(ABOUT_COMMAND_WITH_ARGS rtengine rth)
 add_custom_target(
     UpdateInfo ALL
+    BYPRODUCTS "${CMAKE_BINARY_DIR}/rtgui/buildidentity.h"
+               "${CMAKE_BINARY_DIR}/rtgui/version.h"
+               "${CMAKE_BINARY_DIR}/AboutThisBuild.txt"
     COMMAND ${ABOUT_COMMAND_WITH_ARGS}
     COMMENT "Creating AboutThisBuild.txt and other version-dependent files")
 

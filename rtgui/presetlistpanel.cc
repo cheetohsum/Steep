@@ -17,6 +17,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "presetlistpanel.h"
+#include "../rtengine/opentrace.h"
 #include "motion.h"
 
 #include "clipboard.h"
@@ -89,12 +90,7 @@ void presetPanelLog(const char* fmt, ...)
     std::lock_guard<std::mutex> lock(logMu);
     static FILE* f = nullptr;
     if (!f) {
-        const char* home = std::getenv("USERPROFILE");
-        if (!home) {
-            home = std::getenv("HOME");
-        }
-        const std::string path = home ? std::string(home) + "\\steep-fileSel.log" : "steep-fileSel.log";
-        f = std::fopen(path.c_str(), "a");
+        f = rtengine::openSelectionTrace();
     }
     if (!f) {
         return;
@@ -243,6 +239,21 @@ PresetListPanel::PresetListPanel() :
     contentBox_->set_margin_start(2);
     contentBox_->set_margin_end(3);
     contentBox_->pack_start(*toolbar, Gtk::PACK_SHRINK, 0);
+    search_ = Gtk::manage(new Gtk::SearchEntry());
+    search_->set_placeholder_text(M("PRESET_SEARCH"));
+    search_->set_tooltip_text(M("PRESET_SEARCH_HELP"));
+    contentBox_->pack_start(*search_, Gtk::PACK_SHRINK);
+    quickLooks_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 1));
+    contentBox_->pack_start(*quickLooks_, Gtk::PACK_SHRINK);
+    search_->signal_changed().connect(sigc::mem_fun(*this, &PresetListPanel::filterLooks));
+    search_->signal_key_press_event().connect(sigc::mem_fun(*this, &PresetListPanel::searchKey), false);
+    search_->signal_focus_out_event().connect([this](GdkEventFocus*) {
+        if (searchIndex_ >= 0) {
+            searchIndex_ = -1;
+            cancelHover();
+        }
+        return false;
+    }, false);
 
     // Special entries FlowBox (Custom / Last Saved) — card-style
     specialFlowBox_ = Gtk::manage(new Gtk::FlowBox());
@@ -321,6 +332,20 @@ PresetListPanel::PresetListPanel() :
     scrolledWin_->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
     scrolledWin_->add(*contentBox_);
     scrolledWin_->set_vexpand(true);
+    scrolledWin_->signal_unmap().connect([this]() {
+        scrollReorder_.disconnect();
+        searchIndex_ = -1;
+        cancelHover();
+    });
+    scrolledWin_->get_vadjustment()->signal_value_changed().connect([this]() {
+        scrollReorder_.disconnect();
+        scrollReorder_ = Glib::signal_timeout().connect([this]() {
+            if (scrolledWin_->get_mapped() && search_->get_text().empty()) {
+                queueThumbnailGeneration();
+            }
+            return false;
+        }, 140);
+    });
 
     // Connect button signals
     load_->signal_button_release_event().connect_notify(sigc::mem_fun(*this, &PresetListPanel::load_clicked));
@@ -362,6 +387,8 @@ PresetListPanel::PresetListPanel() :
 
 PresetListPanel::~PresetListPanel()
 {
+    scrollReorder_.disconnect();
+    hoverTimeout_.disconnect();
     thumbAlive_->store(false, std::memory_order_release);
     cancelThumbnailGeneration(true);
     ProfileStore::getInstance()->removeListener(this);
@@ -492,6 +519,7 @@ void PresetListPanel::buildContent()
 
     ProfileStore::getInstance()->releaseFileList();
     gridBox_->show_all();
+    filterLooks();
     highlightSelection();
 }
 
@@ -910,7 +938,124 @@ void PresetListPanel::selectEntry(const ProfileStoreEntry* entry, bool fireChang
         }
     }
 
+    if (entry && cardMap_.count(entry)) {
+        const auto key = favouriteKey(entry);
+        recent_.erase(std::remove(recent_.begin(), recent_.end(), key), recent_.end());
+        recent_.insert(recent_.begin(), key);
+        if (recent_.size() > 5) {
+            recent_.pop_back();
+        }
+        // Rebuild after a quick-look button's click has unwound.
+        std::weak_ptr<std::atomic<bool>> alive = thumbAlive_;
+        Glib::signal_idle().connect_once([this, alive]() {
+            const auto live = alive.lock();
+            if (live && live->load(std::memory_order_acquire)) {
+                filterLooks();
+            }
+        });
+    }
     dontupdate_ = false;
+}
+
+void PresetListPanel::filterLooks()
+{
+    cancelHover();
+    matches_.clear();
+    searchIndex_ = -1;
+    const auto query = search_->get_text().casefold();
+    if (query.empty()) {
+        for (const auto& key : recent_) {
+            for (const auto& pair : cardMap_) {
+                if (key == favouriteKey(pair.first)) {
+                    matches_.push_back(pair.first);
+                    break;
+                }
+            }
+        }
+    } else {
+        for (const auto& pair : cardMap_) {
+            if (favouriteKey(pair.first).casefold().find(query) != Glib::ustring::npos) {
+                matches_.push_back(pair.first);
+            }
+        }
+        std::sort(matches_.begin(), matches_.end(), [](const auto* a, const auto* b) {
+            return a->label < b->label;
+        });
+    }
+    gridBox_->set_visible(query.empty());
+    specialFlowBox_->set_visible(query.empty());
+    showQuickLooks();
+    if (!query.empty()) {
+        cancelThumbnailGeneration(false);
+    } else if (openThm_ && scrolledWin_->get_mapped()) {
+        queueThumbnailGeneration();
+    }
+}
+
+void PresetListPanel::showQuickLooks()
+{
+    for (auto* child : quickLooks_->get_children()) {
+        quickLooks_->remove(*child);
+    }
+    if (search_->get_text().empty() && !matches_.empty()) {
+        quickLooks_->pack_start(*Gtk::manage(new Gtk::Label(M("PRESET_RECENT"))), Gtk::PACK_SHRINK);
+    } else if (!search_->get_text().empty() && matches_.empty()) {
+        quickLooks_->pack_start(*Gtk::manage(new Gtk::Label(M("PRESET_NO_MATCH"))), Gtk::PACK_SHRINK);
+    }
+    // Keep the entry visible while navigating even very large libraries.
+    const int count = int(matches_.size());
+    const int first = std::max(0, std::min(searchIndex_ - 3, count - 8));
+    for (int i = first; i < std::min(first + 8, count); ++i) {
+        const auto* entry = matches_[i];
+        auto* button = Gtk::manage(new Gtk::Button(entry->label));
+        button->set_tooltip_text(favouriteKey(entry));
+        button->set_relief(Gtk::RELIEF_NONE);
+        button->set_focus_on_click(false);
+        if (auto* label = dynamic_cast<Gtk::Label*>(button->get_child())) {
+            label->set_ellipsize(Pango::ELLIPSIZE_END);
+            label->set_max_width_chars(24);
+        }
+        if (i == searchIndex_) {
+            button->get_style_context()->add_class("suggested-action");
+        }
+        button->signal_clicked().connect([this, entry]() {
+            searchIndex_ = -1;
+            selectEntry(entry, true);
+        });
+        quickLooks_->pack_start(*button, Gtk::PACK_SHRINK);
+    }
+    quickLooks_->show_all();
+}
+
+bool PresetListPanel::searchKey(GdkEventKey* key)
+{
+    if (key->keyval == GDK_KEY_Escape) {
+        cancelHover();
+        searchIndex_ = -1;
+        search_->set_text("");
+        showQuickLooks();
+        return true;
+    }
+    if (matches_.empty()) {
+        return false;
+    }
+    if (key->keyval == GDK_KEY_Return || key->keyval == GDK_KEY_KP_Enter) {
+        const auto* entry = matches_[std::max(0, searchIndex_)];
+        searchIndex_ = -1;
+        selectEntry(entry, true);
+        return true;
+    }
+    if (key->keyval != GDK_KEY_Up && key->keyval != GDK_KEY_Down) {
+        return false;
+    }
+    const int n = int(matches_.size());
+    const int delta = key->keyval == GDK_KEY_Up ? -1 : 1;
+    searchIndex_ = searchIndex_ < 0 ? (delta < 0 ? n - 1 : 0) : (searchIndex_ + delta + n) % n;
+    hoverTimeout_.disconnect();
+    lastHoveredEntry_ = nullptr;
+    showQuickLooks();
+    applyHoverPreview(matches_[searchIndex_]);
+    return true;
 }
 
 void PresetListPanel::highlightSelection()
@@ -1199,6 +1344,9 @@ void PresetListPanel::setInitialFileName(const Glib::ustring& filename)
 
 void PresetListPanel::storeCurrentValue()
 {
+    cancelHover();
+    matches_.clear();
+    searchIndex_ = -1;
     // The store is about to replace its entries; the worker holds pointers.
     cancelThumbnailGeneration(true);
     // A user preset may have been saved over; render those again (their old
@@ -1714,7 +1862,7 @@ void PresetListPanel::startThumbnailGeneration()
 {
     cancelThumbnailGeneration(false);
 
-    if (!openThm_) return;
+    if (!openThm_ || !search_->get_text().empty()) return;
 
     ::Thumbnail* thumbnail = openThm_;
     ProcParams baseline;
@@ -1875,12 +2023,16 @@ void PresetListPanel::collectPresetEntries(std::vector<PreviewJob>& jobs, unsign
         }
         (onScreen ? jobs : later).push_back(std::move(job));
     };
-    for (const auto& pair : favCardMap_) {
-        add(pair.first, true);
-    }
-    for (const auto& pair : cardMap_) {
-        if (pair.second && pair.second->get_mapped()) {
-            add(pair.first, true);
+    const auto visible = [&](Gtk::Button* card) {
+        int x = 0, y = 0;
+        return card && card->get_mapped() && card->translate_coordinates(*scrolledWin_, 0, 0, x, y)
+            && y < scrolledWin_->get_allocated_height() && y + card->get_allocated_height() > 0;
+    };
+    for (const auto* cards : {&favCardMap_, &cardMap_}) {
+        for (const auto& pair : *cards) {
+            if (visible(pair.second)) {
+                add(pair.first, true);
+            }
         }
     }
     for (const auto& pair : cardMap_) {

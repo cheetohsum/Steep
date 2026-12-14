@@ -17,6 +17,8 @@
 #pragma once
 
 #include <functional>
+#include <atomic>
+#include <memory>
 #include <map>
 #include <set>
 #include <vector>
@@ -131,7 +133,7 @@ private:
     Gtk::Box* hoverBox_ = nullptr;
     Gtk::Image* hoverImages_[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     bool popupVisible_ = false;
-    int hoverPopupSession_ = 0;
+    std::shared_ptr<std::atomic<bool>> hoverCancel_;
     sigc::connection hoverPopupTimer_;
     sigc::connection cycleConn_;
     std::vector<Glib::ustring> cycleFiles_;
@@ -142,7 +144,7 @@ private:
     void onHoverRowChanged(const Gtk::TreeModel::Path& path);
     void showAlbumHoverPopup(const Gtk::TreeModel::Path& path);
     void hideAlbumHoverPopup();
-    void loadCycleThumbsWorker(std::vector<Glib::ustring> files, std::vector<int> indices, int session, bool startCycleWhenDone);
+    void requestCycleThumbs(int start, int count, bool startCycleWhenDone);
     void applyCycleImages();
     void startCycleTimer();
     std::vector<Glib::ustring> filterByFiletype(const std::vector<Glib::ustring>& paths) const;
@@ -229,9 +231,10 @@ private:
     void stopExpandAnim();
 
     // Cover thumbnails
-    int coverLoadSession_;
+    std::shared_ptr<std::atomic<bool>> coverCancel_;
+    std::map<int, Glib::ustring> coverFiles_;
     std::map<int, Glib::RefPtr<Gdk::Pixbuf>> coverCache_;
-    void loadCoverThumbnails(int session);
+    void loadCoverThumbnails();
 
     // Expansion state tracking
     std::set<int> expandedFolders_;

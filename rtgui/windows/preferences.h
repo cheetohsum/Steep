@@ -33,6 +33,8 @@ class RTWindow;
 class Splash;
 class ToolLocationPreference;
 
+enum class PreferencesPage { General, Places, Cache };
+
 class Preferences final :
     public Gtk::Dialog,
     public ProfileStoreListener
@@ -164,7 +166,6 @@ class Preferences final :
     Gtk::ComboBoxText* cprevdemo;
     Gtk::CheckButton* ctiffserialize;
     Gtk::ComboBoxText* curveBBoxPosC;
-    Gtk::ComboBoxText* curveBBoxPosS;
 
     Gtk::ComboBoxText* complexitylocal;
     Gtk::ComboBoxText* spotlocal;
@@ -190,6 +191,10 @@ class Preferences final :
     Gtk::SpinButton*   maxRecentFolders;
     Gtk::SpinButton*   maxThumbHeightSB;
     Gtk::SpinButton*   maxCacheEntriesSB;
+    Gtk::SpinButton*   maskLimit_ = nullptr;
+    Gtk::Label*        maskUsage_ = nullptr;
+    sigc::connection   maskUsageTimer_;
+    void refreshMaskUsage(bool clear);
     Gtk::Entry*     extension;
     Gtk::TreeView*  extensions;
     Gtk::Button*    addExt;
@@ -219,10 +224,7 @@ class Preferences final :
     Gtk::SpinButton*  maxInspectorBuffersSB;
     Gtk::ComboBoxText *thumbnailInspectorMode;
 
-    Gtk::CheckButton* ckbmenuGroupRank;
-    Gtk::CheckButton* ckbmenuGroupLabel;
     Gtk::CheckButton* ckbmenuGroupFileOperations;
-    Gtk::CheckButton* ckbmenuGroupProfileOperations;
     Gtk::CheckButton* ckbmenuGroupExtProg;
 
     Gtk::Button*      behAddAll;
@@ -322,6 +324,8 @@ class Preferences final :
     Gtk::Widget *getFavoritesPanel();
     Gtk::Widget *getDynamicProfilePanel();
     Gtk::Widget *getFileBrowserPanel();
+    Gtk::Widget *getPlacesPanel();
+    Gtk::Widget *getCachePanel();
     Gtk::Widget *getColorManPanel();
     Gtk::Widget *getBatchProcPanel();
     Gtk::Widget *getPerformancePanel();
@@ -335,7 +339,7 @@ class Preferences final :
     Gtk::Widget *getSoundsPanel();
 
 public:
-    explicit Preferences (RTWindow *rtwindow);
+    explicit Preferences (RTWindow *rtwindow, PreferencesPage page = PreferencesPage::General);
     ~Preferences () override;
 
     void savePressed ();

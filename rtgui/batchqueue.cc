@@ -26,7 +26,6 @@
 #include "rtengine/procparams.h"
 #include "rtengine/processingjob.h"
 
-#include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -43,7 +42,7 @@
 #include "rtimage.h"
 #include "watermarkrenderer.h"
 #include "backgroundtasks.h"
-#include <sys/time.h>
+#include "exportfile.h"
 
 using namespace std;
 using namespace rtengine;
@@ -283,7 +282,7 @@ void BatchQueue::addEntries (const std::vector<BatchQueueEntry*>& entries, bool 
             entry->resize (getThumbnailHeight());
 
             // recovery save
-            const auto tempFile = getTempFilenameForParams (entry->filename);
+            const auto tempFile = getTempFilenameForParams();
 
             if (!entry->params->save (tempFile))
                 entry->savedParamsFile = tempFile;
@@ -314,20 +313,13 @@ bool BatchQueue::saveBatchQueue ()
 {
     const auto fileName = Glib::build_filename (App::get().options().rtdir, "batch", "queue.csv");
 
-    std::ofstream file (fileName, std::ios::binary | std::ios::trunc);
-
-    if (!file.is_open ())
-        return false;
-
-    {
-        MYREADERLOCK(l, entryRW);
-
-        if (fd.empty ())
-            return true;
-
+    // Serialize queue updates, including the hand-off from the IO lane.
+    MYWRITERLOCK(l, entryRW);
+    std::ostringstream file;
+    if (!fd.empty()) {
         // The column's header is mandatory (the first line will be skipped when loaded)
         file << "input image full path|param file full path|output image full path|file format|jpeg quality|jpeg subsampling|"
-             << "png bit depth|png compression|tiff bit depth|tiff is float|uncompressed tiff|save output params|force format options|fast export|<end of line>"
+             << "png bit depth|tiff bit depth|tiff is float|uncompressed tiff|save output params|force format options|fast export|big tiff|overwrite|<end of line>"
              << std::endl;
 
         // method is already running with entryLock, so no need to lock again
@@ -349,11 +341,13 @@ bool BatchQueue::saveBatchQueue ()
                  << saveFormat.saveParams << '|' << entry->forceFormatOpts << '|'
                  << entry->fast_pipeline << '|'
                  << saveFormat.bigTiff << '|'
+                 << entry->overwriteFile << '|'
                  << std::endl;
         }
     }
 
-    return true;
+    const auto contents = file.str();
+    return g_file_set_contents(fileName.c_str(), contents.data(), contents.size(), nullptr);
 }
 
 bool BatchQueue::loadBatchQueue ()
@@ -361,9 +355,10 @@ bool BatchQueue::loadBatchQueue ()
     const auto& options = App::get().options();
     const auto fileName = Glib::build_filename (options.rtdir, "batch", "queue.csv");
 
-    std::ifstream file (fileName, std::ios::binary);
-
-    if (file.is_open ()) {
+    gchar* contents = nullptr;
+    if (g_file_get_contents(fileName.c_str(), &contents, nullptr, nullptr)) {
+        std::istringstream file(contents);
+        g_free(contents);
         // Yes, it's better to get the lock for the whole file reading,
         // to update the list in one shot without any other concurrent access!
         MYWRITERLOCK(l, entryRW);
@@ -418,6 +413,7 @@ bool BatchQueue::loadBatchQueue ()
             const auto forceFormatOpts = nextIntOr (options.forceFormatOpts);
             const auto fast = nextIntOr(false);
             const auto bigTiff = nextIntOr (options.saveFormat.bigTiff);
+            const bool overwrite = nextIntOr(options.overwriteOutputFile) != 0;
 
             rtengine::procparams::ProcParams pparams;
 
@@ -435,7 +431,7 @@ bool BatchQueue::loadBatchQueue ()
             auto prevw = prevh;
             thumb->getThumbnailSize(prevw, prevh, &pparams);
 
-            auto entry = new BatchQueueEntry (job, pparams, source, prevw, prevh, thumb, options.overwriteOutputFile);
+            auto entry = new BatchQueueEntry (job, pparams, source, prevw, prevh, thumb, overwrite);
             thumb->decreaseRef ();  // Removing the refCount acquired by cacheMgr->getEntry
             entry->setParent (this);
 
@@ -474,26 +470,15 @@ bool BatchQueue::loadBatchQueue ()
     return !fd.empty ();
 }
 
-Glib::ustring BatchQueue::getTempFilenameForParams( const Glib::ustring &filename )
+Glib::ustring BatchQueue::getTempFilenameForParams()
 {
-    timeval tv;
-    gettimeofday(&tv, nullptr);
-    char mseconds[11];
-    snprintf(mseconds, sizeof(mseconds), "%d", static_cast<int>((tv.tv_usec / 1000)));
-    time_t rawtime;
-    struct tm *timeinfo;
-    char stringTimestamp [80];
-    time ( &rawtime );
-    timeinfo = localtime ( &rawtime );
-    strftime (stringTimestamp, sizeof(stringTimestamp), "_%Y%m%d%H%M%S_", timeinfo);
-    Glib::ustring savedParamPath;
-    savedParamPath = App::get().options().rtdir + "/batch/";
-    g_mkdir_with_parents (savedParamPath.c_str (), 0755);
-    savedParamPath += Glib::path_get_basename (filename);
-    savedParamPath += stringTimestamp;
-    savedParamPath += mseconds;
-    savedParamPath += App::PARAM_FILE_EXTENSION;
-    return savedParamPath;
+    // Two entries with the same basename can be queued in one millisecond.
+    const auto dir = Glib::build_filename(App::get().options().rtdir, "batch");
+    g_mkdir_with_parents(dir.c_str(), 0755);
+    auto uuid = g_uuid_string_random();
+    const auto path = Glib::build_filename(dir, Glib::ustring(uuid) + App::PARAM_FILE_EXTENSION);
+    g_free(uuid);
+    return path;
 }
 
 void BatchQueue::cancelItems (const std::vector<ThumbBrowserEntryBase*>& items)
@@ -680,73 +665,65 @@ void BatchQueue::openItemInEditor(ThumbBrowserEntryBase* item)
 }
 
 
-void BatchQueue::startProcessing ()
+// Caller holds entryRW. Use the same size policy for the first job,
+// subsequent jobs, and a retry after a failed encode.
+void BatchQueue::beginEntry_(BatchQueueEntry* next)
 {
+    next->processing = true;
+    next->sequence = ++sequence;
+    processing = next;
+    if (next->selected) {
+        selected.erase(std::remove(selected.begin(), selected.end(), next), selected.end());
+        next->selected = false;
+    }
 
-    if (!processing) {
-        MYWRITERLOCK(l, entryRW);
+    // Apply the global export size cap (Queue → "Limit export size")
+    // to the job's params just before processing so it also covers
+    // entries reloaded from a saved queue.
+    {
+        const auto& opts = App::get().options();
+        if (opts.exportMaxSizeEnabled && opts.exportMaxLongEdge > 0) {
+            if (auto* jobImpl = dynamic_cast<rtengine::ProcessingJobImpl*>(next->job)) {
+                const int cap = opts.exportMaxLongEdge;
+                auto& rp = jobImpl->pparams.resize;
 
-        if (!fd.empty()) {
-            BatchQueueEntry* next;
-
-            next = static_cast<BatchQueueEntry*>(fd[0]);
-            // tag it as processing and set sequence
-            next->processing = true;
-            next->sequence = sequence = 1;
-            processing = next;
-
-            // remove from selection
-            if (processing->selected) {
-                std::vector<ThumbBrowserEntryBase*>::iterator pos = std::find (selected.begin(), selected.end(), processing);
-
-                if (pos != selected.end()) {
-                    selected.erase (pos);
-                }
-
-                processing->selected = false;
-            }
-
-            MYWRITERLOCK_RELEASE(l);
-
-            // remove button set
-            next->removeButtonSet ();
-
-            // Apply the global export size cap (Queue → "Limit export size")
-            // to the job's params just before processing so it also covers
-            // entries reloaded from a saved queue.
-            {
-                const auto& opts = App::get().options();
-                if (opts.exportMaxSizeEnabled && opts.exportMaxLongEdge > 0) {
-                    if (auto* jobImpl = dynamic_cast<rtengine::ProcessingJobImpl*>(next->job)) {
-                        const int cap = opts.exportMaxLongEdge;
-                        auto& rp = jobImpl->pparams.resize;
-
-                        if (!rp.enabled) {
-                            rp.enabled = true;
-                            rp.dataspec = 4; // long edge
-                            rp.longedge = cap;
-                            rp.allowUpscaling = false;
-                            rp.method = "Lanczos";
-                        } else {
-                            // An explicit resize is kept, but its pixel
-                            // targets may not exceed the cap. Percentage
-                            // scale can't be clamped without source dims.
-                            rp.width = std::min(rp.width, cap);
-                            rp.height = std::min(rp.height, cap);
-                            rp.longedge = std::min(rp.longedge, cap);
-                            rp.shortedge = std::min(rp.shortedge, cap);
-                        }
-                    }
+                if (!rp.enabled) {
+                    rp.enabled = true;
+                    rp.dataspec = 4; // long edge
+                    rp.longedge = cap;
+                    rp.allowUpscaling = false;
+                    rp.method = "Lanczos";
+                } else {
+                    // An explicit resize is kept, but its pixel
+                    // targets may not exceed the cap. Percentage
+                    // scale can't be clamped without source dims.
+                    rp.width = std::min(rp.width, cap);
+                    rp.height = std::min(rp.height, cap);
+                    rp.longedge = std::min(rp.longedge, cap);
+                    rp.shortedge = std::min(rp.shortedge, cap);
                 }
             }
-
-            // start batch processing
-            rtengine::startBatchProcessing (next->job, this);
-            queue_draw ();
-
-            notifyListener();
         }
     }
+}
+
+void BatchQueue::startProcessing ()
+{
+    BatchQueueEntry* next;
+    {
+        MYWRITERLOCK(l, entryRW);
+        if (processing || fd.empty()) {
+            return;
+        }
+        next = static_cast<BatchQueueEntry*>(fd.front());
+        sequence = 0;
+        beginEntry_(next);
+    }
+
+    next->removeButtonSet();
+    rtengine::startBatchProcessing(next->job, this);
+    queue_draw();
+    notifyListener();
 }
 
 void BatchQueue::setProgress(double p)
@@ -773,18 +750,33 @@ void BatchQueue::setProgressState(bool inProcessing)
 {
 }
 
-void BatchQueue::error(const Glib::ustring& descr)
+void BatchQueue::restoreEntry_(BatchQueueEntry* entry)
 {
-    if (processing && processing->processing) {
-        // restore failed thumb
-        BatchQueueButtonSet* bqbs = new BatchQueueButtonSet (processing);
-        bqbs->setButtonListener (this);
-        processing->addButtonSet (bqbs);
-        processing->processing = false;
-        processing->job = rtengine::ProcessingJob::create(processing->filename, processing->thumbnail->getType() == FT_Raw, *processing->params);
-        processing = nullptr;
-        redraw ();
+    auto buttons = new BatchQueueButtonSet(entry);
+    buttons->setButtonListener(this);
+    entry->addButtonSet(buttons);
+    entry->progress = 0;
+    entry->job = rtengine::ProcessingJob::create(entry->filename, entry->thumbnail && entry->thumbnail->getType() == FT_Raw,
+                                                 *entry->params, entry->fast_pipeline);
+    entry->processing = false;
+}
+
+void BatchQueue::error(const Glib::ustring& message)
+{
+    // A process failure may race the previous job's encode.
+    auto descr = finishPendingWrite_();
+    if (!descr.empty()) {
+        descr += "\n";
     }
+    descr += message;
+    {
+        MYWRITERLOCK(l, entryRW);
+        if (processing) {
+            restoreEntry_(processing);
+            processing = nullptr;
+        }
+    }
+    redraw();
 
     if (listener) {
         BatchQueueListener* const bql = listener;
@@ -808,41 +800,58 @@ void BatchQueue::error(const Glib::ustring& descr)
     }
 }
 
-void BatchQueue::finishPendingWrite_()
+Glib::ustring BatchQueue::finishPendingWrite_()
 {
-    if (pendingWrite_.valid()) {
-        pendingWrite_.wait();
-        pendingWrite_ = std::future<void>();
+    if (!pendingWrite_.valid()) {
+        return {};
     }
-
-    if (pendingWriteError_ && !pendingWriteError_->empty() && listener) {
-        // Same report error() gives; the job itself is long gone. The real
-        // queue size, as there: reporting 0 disabled the Export Queue button
-        // while photos were still waiting.
-        BatchQueueListener* const bql = listener;
-        const Glib::ustring descr = *pendingWriteError_;
-        int qsize = 0;
-        {
-            MYREADERLOCK(l, entryRW);
-            qsize = fd.size();
+    pendingWrite_.get();
+    const auto result = writeError_;
+    auto entry = writing_;
+    const auto paramsFile = entry->savedParamsFile;
+    const bool committed = !writtenPath_.empty();
+    if (committed && entry->thumbnail) {
+        entry->thumbnail->imageDeveloped();
+        entry->thumbnail->imageRemovedFromQueue();
+    }
+    {
+        MYWRITERLOCK(l, entryRW);
+        if (entry == processing) {
+            processing = nullptr;
         }
-        idle_register.add(
-            [bql, descr, qsize]() -> bool
-            {
-                bql->queueSizeChanged(qsize, false, true, descr);
-                return false;
-            }
-        );
+        writing_ = nullptr;
+        if (committed) {
+            clearVisibleEntries_();
+            // Processing entries are pinned at the front, even on reorder.
+            fd.erase(fd.begin());
+            delete entry;
+        } else {
+            restoreEntry_(entry);
+        }
     }
-
-    pendingWriteError_.reset();
+    if (committed) {
+        if (saveBatchQueue() && !paramsFile.empty()) {
+            g_remove(paramsFile.c_str());
+        }
+        if (listener) {
+            idle_register.add([bql = listener, path = writtenPath_]() {
+                bql->setDestinationPreviewText(path);
+                return false;
+            });
+        }
+    }
+    return result;
 }
 
 rtengine::ProcessingJob* BatchQueue::imageReady(rtengine::IImagefloat* img)
 {
-    // The previous image's file must exist before this one's name is made
-    // unique against the disk.
-    finishPendingWrite_();
+    std::shared_ptr<rtengine::IImagefloat> image(img);
+    const auto failure = finishPendingWrite_();
+    if (!failure.empty()) {
+        // The engine has consumed the current job as well. Requeue it.
+        error(failure);
+        return nullptr;
+    }
 
     // save image img
     Glib::ustring fname;
@@ -852,7 +861,7 @@ rtengine::ProcessingJob* BatchQueue::imageReady(rtengine::IImagefloat* img)
     if (processing->outFileName.empty()) { // auto file name
         saveFormat = options.saveFormatBatch;
         Glib::ustring s = calcAutoFileNameBase (processing->filename, processing->sequence, saveFormat.format);
-        fname = autoCompleteFileName (s, saveFormat.format);
+        fname = s + "." + saveFormat.format;
     } else { // use the save-as filename with automatic completion for uniqueness
         if (processing->forceFormatOpts) {
             saveFormat = processing->saveFormat;
@@ -862,13 +871,15 @@ rtengine::ProcessingJob* BatchQueue::imageReady(rtengine::IImagefloat* img)
 
         // The output filename's extension is forced to the current or selected output format,
         // despite what the user have set in the filename's field of the "Save as" dialog box
-        fname = autoCompleteFileName (removeExtension(processing->outFileName), saveFormat.format);
-        //fname = autoCompleteFileName (removeExtension(processing->outFileName), getExtension(processing->outFileName));
+        fname = removeExtension(processing->outFileName) + "." + saveFormat.format;
     }
 
-    //printf ("fname=%s, %s\n", fname.c_str(), removeExtension(fname).c_str());
+    if (!image) {
+        error(M("MAIN_MSG_CANNOTSAVE") + "\n" + fname);
+        return nullptr;
+    }
 
-    if (img && !fname.empty()) {
+    {
         // Watermark, encode and write on the IO lane, so the next job starts
         // now instead of after a 0.5-2 s encode (16-bit TIFF at 26 MP).
         const WatermarkOptions wmOpts = options.watermark;
@@ -877,142 +888,76 @@ rtengine::ProcessingJob* BatchQueue::imageReady(rtengine::IImagefloat* img)
         if (saveFormat.saveParams) {
             savedParams = std::make_shared<rtengine::procparams::ProcParams>(*processing->params);
         }
-        ::Thumbnail* const thumbnail = processing->thumbnail;
-        if (thumbnail) {
-            thumbnail->increaseRef();
-        }
-        auto errorOut = std::make_shared<std::string>();
-        pendingWriteError_ = errorOut;
-        const Glib::ustring cannotSave = M("MAIN_MSG_CANNOTSAVE");
-
-        pendingWrite_ = steep::runBackgroundJoinable([img, fname, wmOpts, format, savedParams, thumbnail, errorOut, cannotSave]() {
-            // A logo with no text is a valid watermark, so ask the renderer
-            // what counts as content rather than testing the text here.
+        const auto policy = processing->overwriteFile ? steep::ExportPolicy::ReplaceOrNumber
+                                                       : steep::ExportPolicy::Unique;
+        writing_ = processing;
+        writtenPath_.clear();
+        // The IO executor catches exceptions. Fail closed until every step
+        // succeeds and distinguish a sidecar error from an image failure.
+        writeError_ = M("MAIN_MSG_CANNOTSAVE") + "\n" + fname;
+        pendingWrite_ = steep::runBackgroundJoinable([this, image, fname, wmOpts, format, savedParams, policy]() {
+            if (g_mkdir_with_parents(Glib::path_get_dirname(fname).c_str(), 0755)) {
+                return;
+            }
             if (wmOpts.enabled && watermarkHasContent(wmOpts)) {
-                applyWatermark(img, wmOpts);
+                applyWatermark(image.get(), wmOpts);
             }
-
-            int err = 0;
-
-            if (format.format == "tif") {
-                err = img->saveAsTIFF (
-                    fname,
-                    format.tiffBits,
-                    format.tiffFloat,
-                    format.tiffUncompressed,
-                    format.bigTiff
-                );
-            } else if (format.format == "png") {
-                err = img->saveAsPNG (fname, format.pngBits);
-            } else if (format.format == "jpg") {
-                err = img->saveAsJPEG (fname, format.jpegQuality, format.jpegSubSamp);
-            }
-
-            delete img;
-
-            if (err) {
-                *errorOut = (cannotSave + "\n" + fname).raw();
-            } else {
-                if (savedParams) {
-                    // We keep the extension to avoid overwriting the profile when we have
-                    // the same output filename with different extension
-                    savedParams->save (fname + ".out" + App::PARAM_FILE_EXTENSION);
+            writtenPath_ = steep::writeExport(fname.raw(), policy, [&](const std::string& tmp) {
+                if (format.format == "tif") {
+                    return image->saveAsTIFF(tmp, format.tiffBits, format.tiffFloat,
+                                             format.tiffUncompressed, format.bigTiff) == 0;
                 }
-
-                if (thumbnail) {
-                    thumbnail->imageDeveloped ();
-                    thumbnail->imageRemovedFromQueue ();
+                if (format.format == "png") {
+                    return image->saveAsPNG(tmp, format.pngBits) == 0;
+                }
+                if (format.format == "jpg") {
+                    return image->saveAsJPEG(tmp, format.jpegQuality, format.jpegSubSamp) == 0;
+                }
+                return false;
+            });
+            if (writtenPath_.empty()) {
+                return;
+            }
+            if (savedParams) {
+                const Glib::ustring sidecar = writtenPath_ + ".out" + App::PARAM_FILE_EXTENSION;
+                writeError_ = M("BATCHQUEUE_SIDECAR_FAILED") + "\n" + sidecar;
+                if (steep::writeExport(sidecar.raw(), steep::ExportPolicy::Replace, [&](const std::string& tmp) {
+                    return savedParams->save(tmp) == 0;
+                }).empty()) {
+                    return;
                 }
             }
-
-            if (thumbnail) {
-                thumbnail->decreaseRef();
-            }
+            writeError_.clear();
         }, steep::Lane::IO);
     }
+    image.reset();
 
-    // save temporary params file name: delete as last thing
-    Glib::ustring processedParams = processing->savedParamsFile;
-
-    // delete from the queue
-    bool remove_button_set = false;
-
+    BatchQueueEntry* next = nullptr;
     {
         MYWRITERLOCK(l, entryRW);
-        clearVisibleEntries_();
-
-        delete processing;
-        processing = nullptr;
-
-        fd.erase (fd.begin());
-
-        // return next job
-        if (!fd.empty() && listener && listener->canStartNext ()) {
-            BatchQueueEntry* next = static_cast<BatchQueueEntry*>(fd[0]);
-            // tag it as selected and set sequence
-            next->processing = true;
-            next->sequence = ++sequence;
-            processing = next;
-
-            // remove from selection
-            if (processing->selected) {
-                std::vector<ThumbBrowserEntryBase*>::iterator pos = std::find (selected.begin(), selected.end(), processing);
-
-                if (pos != selected.end()) {
-                    selected.erase (pos);
-                }
-
-                processing->selected = false;
-            }
-
-            // remove button set
-            remove_button_set = true;
+        // Keep the first row and its on-disk recovery profile until the
+        // writer finishes. Only the second row may start in parallel.
+        if (fd.size() > 1 && listener && listener->canStartNext()) {
+            next = static_cast<BatchQueueEntry*>(fd[1]);
+            beginEntry_(next);
         }
     }
-
-    if (remove_button_set) {
-        // ButtonSet have Cairo::Surface which might be rendered while we're trying to delete them
+    if (next) {
+        // Cairo surfaces in this button set may still be rendering.
         GThreadLock lock;
-        processing->removeButtonSet ();
-    }
-
-    if (saveBatchQueue ()) {
-        ::g_remove (processedParams.c_str ());
-
-        // Delete all files in directory batch when finished, just to be sure to remove zombies
-        auto isEmpty = false;
-
-        {
-            MYREADERLOCK(l, entryRW);
-            isEmpty = fd.empty();
+        next->removeButtonSet();
+    } else {
+        const auto finalFailure = finishPendingWrite_();
+        if (!finalFailure.empty()) {
+            error(finalFailure);
+            return nullptr;
         }
-
-        if (isEmpty) {
-
-            const auto batchdir = Glib::build_filename (options.rtdir, "batch");
-
-            try {
-
-                auto dir = Gio::File::create_for_path (batchdir);
-                auto enumerator = dir->enumerate_children ("standard::name");
-
-                while (auto file = enumerator->next_file ()) {
-                    ::g_remove (Glib::build_filename (batchdir, file->get_name ()).c_str ());
-                }
-
-            } catch (Glib::Exception&) {}
-        }
-    }
-
-    if (!processing) {
-        // The queue is done: report it only once the last file is written.
-        finishPendingWrite_();
     }
 
     redraw ();
     notifyListener ();
 
-    return processing ? processing->job : nullptr;
+    return next ? next->job : nullptr;
 }
 
 // Calculates automatic filename of processed batch entry, but just the base name
@@ -1199,48 +1144,6 @@ Glib::ustring BatchQueue::calcAutoFileNameBase (const Glib::ustring& origFileNam
     return path;
 }
 
-Glib::ustring BatchQueue::autoCompleteFileName (const Glib::ustring& fileName, const Glib::ustring& format)
-{
-
-    // separate filename and the path to the destination directory
-    Glib::ustring dstdir = Glib::path_get_dirname (fileName);
-    Glib::ustring dstfname = Glib::path_get_basename (fileName);
-    Glib::ustring fname;
-
-    // create directory, if does not exist
-    if (g_mkdir_with_parents (dstdir.c_str (), 0755)) {
-        return Glib::ustring ();
-    }
-
-    // In overwrite mode we TRY to delete the old file first.
-    // if that's not possible (e.g. locked by viewer, R/O), we revert to the standard naming scheme
-    bool inOverwriteMode = processing->overwriteFile;
-
-    for (int tries = 0; tries < 100; tries++) {
-        if (tries == 0) {
-            fname = Glib::ustring::compose ("%1.%2", Glib::build_filename (dstdir,  dstfname), format);
-        } else {
-            fname = Glib::ustring::compose ("%1-%2.%3", Glib::build_filename (dstdir,  dstfname), tries, format);
-        }
-
-        int fileExists = Glib::file_test (fname, Glib::FILE_TEST_EXISTS);
-
-        if (inOverwriteMode && fileExists) {
-            if (::g_remove (fname.c_str ()) != 0) {
-                inOverwriteMode = false;    // failed to delete- revert to old naming scheme
-            } else {
-                fileExists = false;    // deleted now
-            }
-        }
-
-        if (!fileExists) {
-            return fname;
-        }
-    }
-
-    return "";
-}
-
 void BatchQueue::buttonPressed (LWButton* button, int actionCode, void* actionData)
 {
     const std::vector<ThumbBrowserEntryBase*> bqe = {static_cast<BatchQueueEntry*>(actionData)};
@@ -1256,14 +1159,15 @@ void BatchQueue::buttonPressed (LWButton* button, int actionCode, void* actionDa
 
 void BatchQueue::notifyListener ()
 {
-    const bool queueRunning = processing;
     if (listener) {
+        bool queueRunning;
         BatchQueueListener* const bql = listener;
 
         int qsize = 0;
         {
             MYREADERLOCK(l, entryRW);
             qsize = fd.size();
+            queueRunning = processing != nullptr;
         }
 
         idle_register.add(

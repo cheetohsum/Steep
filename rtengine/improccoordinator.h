@@ -61,6 +61,7 @@ class ImProcCoordinator final : public StagedImageProcessor, public HistogramObs
 {
 
     friend class Crop;
+    friend struct MaskFrame;
 
 protected:
     Imagefloat *orig_prev;
@@ -153,9 +154,12 @@ protected:
     int scale;
     bool highDetailPreprocessComputed;
     // Per-pass local-adjustment working copies, kept between passes.
+    struct OverviewPrefix;
+    std::shared_ptr<OverviewPrefix> overviewPrefix_;
     std::unique_ptr<LabImage> locallabReservBuf_;
     std::unique_ptr<LabImage> locallabLastOrigBuf_;
     bool highDetailRawComputed;
+    bool filmOverviewDegraded_ = false;
     // A preprocess has run on this source since the last raw-parameter
     // change (any of which carries M_PREPROC and reruns it).
     bool preprocessDone_ = false;
@@ -309,7 +313,7 @@ protected:
     /// Updates all waveforms. Returns true unless not updated.
     bool updateWaveforms();
     void setScale(int prevscale);
-    void updatePreviewImage (int todo, bool panningRelatedChange);
+    void updatePreviewImage (int todo, bool panningRelatedChange, bool sizeOnly);
 
     MyMutex mProcessing;
     const std::unique_ptr<ProcParams> params;  // used for the rendering, can be eventually tweaked

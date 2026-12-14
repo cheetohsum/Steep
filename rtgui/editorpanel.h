@@ -173,6 +173,7 @@ public:
     void procParamsChanged (Thumbnail* thm, int whoChangedIt, bool upgradeHint) override;
 
     // HistoryBeforeLineListener
+    bool wantsBeforeUpdates() const override { return beforeIpc != nullptr; }
     void historyBeforeLineChanged (const rtengine::procparams::ProcParams& params) override;
 
     // HistogramListener
@@ -388,6 +389,7 @@ private:
     // entry between every two ticks.
     void scheduleThumbnailParamsSync();
     void syncThumbnailParamsNow();
+    sigc::connection refinementStatusConn_;
     sigc::connection thumbnailParamsSyncConn_;
     unsigned long long lastCapturedSettledSerial_ = 0;
     Glib::ustring pendingFilmstripPreviewFile_;
@@ -456,7 +458,7 @@ private:
 
     BatchQueueEntry*    createBatchQueueEntry ();
     bool                idle_imageSaved (ProgressConnector<int> *pc, rtengine::IImagefloat* img, Glib::ustring fname, SaveFormat sf, rtengine::procparams::ProcParams &pparams);
-    bool                idle_saveImage (ProgressConnector<rtengine::IImagefloat*> *pc, Glib::ustring fname, SaveFormat sf, rtengine::procparams::ProcParams &pparams);
+    bool                idle_saveImage (ProgressConnector<rtengine::IImagefloat*> *pc, Glib::ustring fname, SaveFormat sf, rtengine::procparams::ProcParams &pparams, bool overwrite);
     bool                idle_sendToGimp ( ProgressConnector<rtengine::IImagefloat*> *pc, Glib::ustring fname);
     bool                idle_sentToGimp (ProgressConnector<int> *pc, rtengine::IImagefloat* img, Glib::ustring filename);
     void                histogramProfile_toggled ();
@@ -606,6 +608,8 @@ private:
 
     Gtk::Button* queueimg;
     Gtk::Button* saveimgas;
+    Gtk::Button* retryProfile_ = nullptr;
+    sigc::connection profileStatusTimer_;
     PopUpButton* send_to_external;
     Gtk::RadioButtonGroup send_to_external_radio_group;
     Gtk::Button* navSync;
@@ -631,8 +635,6 @@ private:
     Gtk::Box* beforeBox;
     Gtk::Box* afterBox;
     Gtk::Box* beforeAfterBox;
-    Gtk::Box* beforeHeaderBox;
-    Gtk::Box* afterHeaderBox;
     Gtk::ToggleButton* toggleHistogramProfile;
 
     PresetListPanel* presetListPanel;
@@ -649,7 +651,13 @@ private:
     Thumbnail* openThm;  // may get invalid on external delete event
     Glib::ustring fname;  // must be saved separately
 
-    int selectedFrame;
+    // EXIF markup is fixed for a photo except for renames and fallback
+    // dimensions when the file does not specify its own size.
+    unsigned int infoSession_ = 0;
+    std::string infoFile_;
+    int infoWidth_ = 0;
+    int infoHeight_ = 0;
+    steep::BeforeGeometry<rtengine::procparams::ProcParams> beforeGeometry_;
 
     rtengine::InitialImage* isrc;
     rtengine::StagedImageProcessor* ipc;

@@ -32,6 +32,7 @@
 // over every flat area. What remains is zero on flat ground and non-zero only
 // where exposure changes: the ring round a light, the fringe along a window.
 
+#include <functional>
 #include <string>
 
 namespace rtengine {
@@ -100,9 +101,14 @@ struct Obliquity {
     float exitPupilMM;      // film to exit pupil
 };
 
-void convolve(Construction construction, float** const src[kChannels], float** const dst[kChannels], int width, int height,
+// Preview may use an equivalent FFT factorization for large prime factors.
+// Exports and full-resolution inspection keep the original FFTW path.
+// False means a preview refinement was interrupted. Its destination is
+// incomplete and must be discarded. Exports leave superseded empty.
+bool convolve(Construction construction, float** const src[kChannels], float** const dst[kChannels], int width, int height,
               float pixelsPerMM, float sizeMultiplier, const float gain[kChannels][kChannels], bool multiThread,
-              bool subtractUniform = true, const Obliquity* obliquity = nullptr);
+              bool subtractUniform = true, const Obliquity* obliquity = nullptr, bool preview = false,
+              const std::function<bool()>& superseded = {}, bool cacheSettled = false);
 
 // beta for a chief ray tilted by the given angle, interpolated in the table
 // and held at its 30 degree value beyond.

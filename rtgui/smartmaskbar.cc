@@ -159,11 +159,11 @@ void SmartMaskBar::refreshAIMenuThumbs()
         const aimaskthumb::Tile tile =
             thumbProvider_ ? thumbProvider_(entry.classIndex) : aimaskthumb::Tile();
 
-        // A class this picture holds none of is not worth offering. Only a
-        // measured, genuinely empty one is dropped -- before the picture has
-        // been segmented every class stays on the list.
-        entry.item->set_no_show_all(tile.absent());
-        entry.item->set_visible(!tile.absent());
+        // Keep keyboard and pointer targets stable while analysis completes.
+        entry.item->set_sensitive(!tile.absent());
+        entry.item->set_tooltip_text(tile.absent() ? M("MASK_CLASS_EMPTY") :
+                                     !tile.measured ? M("MASK_CLASS_UNKNOWN") : entry.baseLabel);
+        entry.thumb->set_size_request(40, 24);
 
         if (tile.image) {
             entry.thumb->set(tile.image);
@@ -171,7 +171,7 @@ void SmartMaskBar::refreshAIMenuThumbs()
         } else {
             // Nothing measured yet: an empty row rather than a misleading one.
             entry.thumb->clear();
-            entry.thumb->hide();
+            entry.thumb->show();
         }
     }
 }
@@ -190,7 +190,7 @@ Gtk::Button* SmartMaskBar::makeChip(Gtk::FlowBox* flow, const Glib::ustring& ico
 
     chip->set_hexpand(true);
     chip->set_relief(Gtk::RELIEF_NONE);
-    chip->set_can_focus(false);
+    chip->set_can_focus(true);
     chip->set_tooltip_text(tooltip);
     chip->get_style_context()->add_class("smart-mask-chip");
 

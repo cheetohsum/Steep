@@ -68,6 +68,10 @@ void adjust_radius(const T &default_param, double scale_factor, T &param)
 }
 
 
+constexpr int FAILED_MASK_INPUT = -101;
+constexpr int FAILED_DEPTH_INPUT = -102;
+constexpr int FAILED_REPAIR = -103;
+
 class ImageProcessor
 {
 public:
@@ -917,14 +921,28 @@ private:
 
         // Spot Removal
         if (params.spot.enabled && !params.spot.entries.empty()) {
-            ipf.removeSpots(baseImg, imgsrc, params.spot.entries, pp, currWB, nullptr, tr);
+            try {
+                ipf.removeSpots(baseImg, imgsrc, params.spot.entries, pp, currWB, nullptr, tr);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "Spot repair failed. %s\n",e.what());
+                errorCode = FAILED_REPAIR;
+            }
         }
 
         // The AI inputs (depth map, class masks) are built from the source by
         // getImage(), which reads the demosaiced planes flush() frees. A
         // batch export flushes, so build them here, while the planes are
         // still there; the stages that use them later find them prepared.
-        prepareAIInputs(params);
+        if (!errorCode) errorCode = prepareAIInputs(params);
+        if (errorCode) {
+            releaseDenoiseBuffers();
+            delete baseImg;
+            if (!job->initialImage) {
+                initialImage->decreaseRef();
+            }
+            delete job;
+            return false;
+        }
 
         // at this stage, we can flush the raw data to free up quite an important amount of memory
         // commented out because it makes the application crash when batch processing...
@@ -936,32 +954,45 @@ private:
         return true;
     }
 
-    void prepareAIInputs(const procparams::ProcParams& params)
+    int prepareAIInputs(const procparams::ProcParams& params)
     {
 #ifdef RT_AI_MASKING
-        // An export estimates the depth map when the session has not
-        // already. (Not when a probe supplies the map: see iplensblur.cc.)
         if (ImProcFunctions::lensBlurSceneActive(params.lensBlur)
             && ImProcFunctions::lensBlurSceneNeedsDepth(params.lensBlur) && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
-            ensureSceneDepth(imgsrc, params, currWB, true);
+            exportDepth = prepareSceneDepth(imgsrc, params, currWB, true);
+            if (!exportDepth) {
+                return FAILED_DEPTH_INPUT;
+            }
         }
 
-        if (params.locallab.enabled && !params.locallab.spots.empty() && getAISegmentationEngine().isInitialized()) {
-            const bool needsAIMask = std::any_of(
-                params.locallab.spots.begin(), params.locallab.spots.end(),
-                [](const procparams::LocallabParams::LocallabSpot& spot) {
-                    return spot.useAIMask;
-                });
-            if (needsAIMask) {
-                // Same input as the editor's, so the export masks exactly
-                // what the preview showed.
-                ensureAIMasks(imgsrc, params, currWB, true, aiMasksNeedDepth(params));
+        if (params.locallab.enabled) {
+            for (const auto& spot : params.locallab.spots) {
+                if (!spot.useAIMask) {
+                    continue;
+                }
+                if (!ipf_p->exportMasks) {
+                    const bool needDepth = aiMasksNeedDepth(params);
+                    const auto imageId = imgsrc->getFileName().raw();
+                    const auto key = aiMaskGeometryKey(params);
+                    auto& cache = AIMaskCache::getInstance();
+                    if (!ensureAIMasks(imgsrc, params, currWB, true, needDepth)) {
+                        return needDepth && cache.hasCachedMasks(imageId, key) ? FAILED_DEPTH_INPUT : FAILED_MASK_INPUT;
+                    }
+                    ipf_p->exportMasks = cache.pinForExport(imageId, key, params.icm.workingProfile.raw(), needDepth);
+                    if (!ipf_p->exportMasks) {
+                        return FAILED_MASK_INPUT;
+                    }
+                }
+                const auto map = ipf_p->exportMasks->getMaskSnapshot(static_cast<AISegClass>(spot.aiMaskClass));
+                if (!map || map.pending || map.mask->getWidth() != map.width || map.mask->getHeight() != map.height) {
+                    return FAILED_MASK_INPUT;
+                }
             }
         }
 #else
         (void)params;
 #endif
-        aiInputsPrepared = true;
+        return 0;
     }
 
     void stage_denoise()
@@ -1006,7 +1037,11 @@ private:
 
         }
 
-//  delete calclum;
+        releaseDenoiseBuffers();
+    }
+
+    void releaseDenoiseBuffers()
+    {
         delete [] ch_M;
         delete [] max_r;
         delete [] max_b;
@@ -1105,15 +1140,7 @@ private:
         int fullW = 0;
         int fullH = 0;
         imgsrc->getFullSize(fullW, fullH, tr);
-#ifdef RT_AI_MASKING
-        // Normally estimated by prepareAIInputs() before the source was
-        // flushed; only a pipeline that skipped stage_init's end gets here.
-        if (!aiInputsPrepared && ImProcFunctions::lensBlurSceneNeedsDepth(params.lensBlur)
-            && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
-            ensureSceneDepth(imgsrc, params, currWB, true);
-        }
-#endif
-        const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
+        const auto sceneDepth = exportDepth ? exportDepth : PartnerDepthStore::getInstance().peekSceneDepth(
             imgsrc->getFileName().raw(), fullW, fullH, params.icm.workingProfile);
         ipf_p->lensBlurScene(baseImg, baseImg, params.lensBlur, expcomp, fullW, fullH, 0, 0,
                              static_cast<double>(fullW) / std::max(1, baseImg->getWidth()), sceneDepth.get());
@@ -1163,20 +1190,6 @@ private:
         labView = new LabImage(fw, fh);
 
         if (params.locallab.enabled && params.locallab.spots.size() > 0) {
-#ifdef RT_AI_MASKING
-            if (!aiInputsPrepared && getAISegmentationEngine().isInitialized()) {
-                const bool needsAIMask = std::any_of(
-                    params.locallab.spots.begin(), params.locallab.spots.end(),
-                    [](const procparams::LocallabParams::LocallabSpot& spot) {
-                        return spot.useAIMask;
-                    });
-                if (needsAIMask) {
-                    // Same input as the editor's, so the export masks exactly
-                    // what the preview showed.
-                    ensureAIMasks(imgsrc, params, currWB, true, aiMasksNeedDepth(params));
-                }
-            }
-#endif
             ipf.rgb2lab(*baseImg, *labView, params.icm.workingProfile);
 
             // Local adjustments never read baseImg, and lab2rgb below writes
@@ -2614,9 +2627,7 @@ private:
 
     double expcomp;
     bool sceneLensBlurDone = false;
-    // prepareAIInputs() ran: the depth map and class masks were built before
-    // the source was flushed, so later stages must not rebuild them from it.
-    bool aiInputsPrepared = false;
+    std::shared_ptr<const PartnerDepth> exportDepth;
     int bright;
     int contr;
     int black;
@@ -2673,7 +2684,10 @@ void batchProcessingThread(ProcessingJob* job, BatchProcessingListener* bpl)
         IImagefloat* img = processImage(currentJob, errorCode, bpl, true);
 
         if (errorCode) {
-            bpl->error(M("MAIN_MSG_CANNOTLOAD"));
+            bpl->error(errorCode == FAILED_REPAIR ? M("BATCHQUEUE_REPAIR_FAILED") :
+                       errorCode == FAILED_MASK_INPUT ? M("BATCHQUEUE_MASK_FAILED") :
+                       errorCode == FAILED_DEPTH_INPUT ? M("BATCHQUEUE_DEPTH_FAILED") :
+                       M("MAIN_MSG_CANNOTLOAD"));
             currentJob = nullptr;
         } else {
             try {

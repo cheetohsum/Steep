@@ -1324,9 +1324,8 @@ int ImageIO::savePNG  (const Glib::ustring &fname, volatile int bps) const
     png_destroy_write_struct(&png, &info);
 
     delete [] row;
-    fclose (file);
-
-    if (!saveMetadata(fname)) {
+    const bool failed = ferror(file);
+    if (fclose(file) != 0 || failed || !saveMetadata(fname)) {
         g_remove(fname.c_str());
         return IMIO_CANNOTWRITEFILE;
     }
@@ -1479,9 +1478,8 @@ int ImageIO::saveJPEG (const Glib::ustring &fname, int quality, int subSamp) con
 
     delete [] row;
 
-    fclose (file);
-
-    if (!saveMetadata(fname)) {
+    const bool failed = ferror(file);
+    if (fclose(file) != 0 || failed || !saveMetadata(fname)) {
         g_remove(fname.c_str());
         return IMIO_CANNOTWRITEFILE;
     }
@@ -1526,6 +1524,9 @@ int ImageIO::saveTIFF (
 
 #ifdef _WIN32
     FILE *file = g_fopen_withBinaryAndLock (fname);
+    if (!file) {
+        return IMIO_CANNOTWRITEFILE;
+    }
     int fileno = _fileno(file);
     int osfileno = _get_osfhandle(fileno);
     TIFF* out = TIFFFdOpen (osfileno, fname.c_str(), mode.c_str());
@@ -1535,6 +1536,9 @@ int ImageIO::saveTIFF (
 #endif
 
     if (!out) {
+#ifdef _WIN32
+        fclose(file);
+#endif
         return IMIO_CANNOTWRITEFILE;
     }
 
@@ -1608,8 +1612,8 @@ int ImageIO::saveTIFF (
         }
 
         if (TIFFWriteScanline (out, linebuffer.data(), row, 0) < 0) {
-            TIFFClose (out);
-            return IMIO_CANNOTWRITEFILE;
+            writeOk = false;
+            break;
         }
 
         if (pl && !(row % 100)) {
@@ -1621,12 +1625,17 @@ int ImageIO::saveTIFF (
         writeOk = false;
     }
 
-    TIFFClose (out);
 #ifdef _WIN32
-    fclose (file);
+    // TIFFFdOpen borrows the CRT stream's handle. Close it exactly once.
+    TIFFCleanup(out);
+    if (fclose(file) != 0) {
+        writeOk = false;
+    }
+#else
+    TIFFClose(out);
 #endif
 
-    if (!saveMetadata(fname)) {
+    if (!writeOk || !saveMetadata(fname)) {
         writeOk = false;
     }
 

@@ -18,6 +18,13 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "editorpanel.h"
+#include "../rtengine/opentrace.h"
+#include "shortcutdigit.h"
+#include "editorvisibility.h"
+#include "editactivity.h"
+#include "workerpriority.h"
+#include "exportfile.h"
+#include <map>
 
 #include "rtengine/edittrace.h"
 
@@ -77,6 +84,7 @@ bool isPreviewPassBusy(StagedImageProcessor* processor);
 #include "cachemanager.h"
 #include "rawloadactivity.h"
 #include "thumbnail.h"
+#include "autolookpreview.h"
 #include "toolpanelcoord.h"
 #include "clipboard.h"
 #include "paramsedited.h"
@@ -142,37 +150,19 @@ static double previewScaleFromFullSize(
     return scale > 0.0 ? scale : (fallbackScale > 0.0 ? fallbackScale : 1.0);
 }
 
-static bool alignBeforeAfterGeometry(const ProcParams& source, ProcParams& target)
-{
-    LensProfParams lensGeometry = source.lensProf;
-    lensGeometry.useVign = false;
-    lensGeometry.useCA = false;
-
-    const bool changed =
-        target.crop != source.crop
-        || target.coarse != source.coarse
-        || target.commonTrans != source.commonTrans
-        || target.rotate != source.rotate
-        || target.distortion != source.distortion
-        || target.lensProf != lensGeometry
-        || target.perspective != source.perspective;
-
-    target.crop = source.crop;
-    target.coarse = source.coarse;
-    target.commonTrans = source.commonTrans;
-    target.rotate = source.rotate;
-    target.distortion = source.distortion;
-    target.lensProf = std::move(lensGeometry);
-    target.perspective = source.perspective;
-    return changed;
-}
-
 constexpr unsigned int kEditorDirSyncAfterOpenDelayMs = 1250;
 constexpr unsigned int kEditorDirSyncAfterRealizeDelayMs = 500;
 constexpr unsigned int kEditorDirSyncAfterAspectDelayMs = 500;
 constexpr int kEditorDirSyncForegroundQuietMs = 2000;
 constexpr unsigned int kEditorDirSyncQuietRetryMs = 250;
 constexpr unsigned int kEditorPhaseBDelayMs = 50;
+constexpr unsigned int kFilmstripEditIntervalMs = 100;
+
+bool refineRawOnOpen(Thumbnail* tmb)
+{
+    return tmb && tmb->getType() == FT_Raw && App::get().options().prevdemo == PD_Sidecar;
+}
+
 // Upper bound on how long the detail crop stays disabled when the engine's
 // first preview frame never arrives (see EditorPanel::enableDeferredCropWindow).
 constexpr unsigned int kEditorCropEnableFallbackMs = 450;
@@ -196,12 +186,7 @@ static void editorOpenLog(const char* fmt, ...)
     std::lock_guard<std::mutex> lk(logMu);
     static FILE* f = nullptr;
     if (!f) {
-        const char* home = std::getenv("USERPROFILE");
-        if (!home) {
-            home = std::getenv("HOME");
-        }
-        std::string path = home ? std::string(home) + "\\steep-fileSel.log" : "steep-fileSel.log";
-        f = std::fopen(path.c_str(), "a");
+        f = rtengine::openSelectionTrace();
     }
     if (!f) {
         return;
@@ -220,9 +205,7 @@ static void editorOpenLog(const char* fmt, ...)
 
 static void lowerEditorCleanupThreadPriority()
 {
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
+    steep::setWorkerPriority(steep::WorkerPriority::Background);
 }
 
 class EditorCleanupExecutor final
@@ -242,6 +225,59 @@ public:
             rtengine::MemGuard::setCountGauge("editorCleanupQueue", static_cast<long long>(queue_.size()));
         }
         ready_.notify_one();
+    }
+
+    // Hold a reference only for failed writes. A retry reads the thumbnail's
+    // latest revision, never the snapshot from a previous editor session.
+    void recordSave(Thumbnail* thm)
+    {
+        bool release = false;
+        {
+            std::lock_guard<std::mutex> lock(failureMutex_);
+            if (thm->profileErrors()) {
+                if (failed_.emplace(thm, Glib::path_get_basename(thm->getFileName())).second) {
+                    thm->increaseRef();
+                }
+            } else {
+                release = failed_.erase(thm) != 0;
+            }
+        }
+        if (release) {
+            thm->decreaseRef();
+        }
+    }
+
+    int firstFailure(Glib::ustring& name)
+    {
+        std::lock_guard<std::mutex> lock(failureMutex_);
+        for (const auto& pair : failed_) {
+            if (const int errors = pair.first->profileErrors()) {
+                name = pair.second;
+                return errors;
+            }
+        }
+        return 0;
+    }
+
+    void retryFirst(Thumbnail* current)
+    {
+        Thumbnail* retry = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(failureMutex_);
+            for (const auto& pair : failed_) {
+                if (pair.first->profileErrors()) {
+                    if (pair.first != current) {
+                        retry = pair.first;
+                        retry->increaseRef();
+                    }
+                    break;
+                }
+            }
+        }
+        if (retry) {
+            queueThumbnailParamsFlush(retry);
+            retry->decreaseRef();
+        }
     }
 
     // Blocks until every queued job has finished. Called before process exit
@@ -293,6 +329,8 @@ private:
     std::condition_variable idle_;
     std::deque<std::function<void()>> queue_;
     bool working_ = false;
+    std::mutex failureMutex_;
+    std::map<Thumbnail*, Glib::ustring> failed_;
 };
 
 // Prepares rtengine::FullQualityTwin instances: a second decode of the photo
@@ -1133,8 +1171,8 @@ EditorPanel::EditorPanel (FilePanel* filePanel)
       externalEditorChangedSignal (nullptr),
       previewHandler (nullptr), beforePreviewHandler (nullptr),
       beforeIarea (nullptr), beforeBox (nullptr), afterBox (nullptr),
-      beforeHeaderBox (nullptr), afterHeaderBox (nullptr), parent (nullptr), parentWindow (nullptr), openThm (nullptr),
-      selectedFrame(0), isrc (nullptr), ipc (nullptr), beforeIpc (nullptr), err (0), isProcessing (false),
+      parent (nullptr), parentWindow (nullptr), openThm (nullptr),
+      isrc (nullptr), ipc (nullptr), beforeIpc (nullptr), err (0), isProcessing (false),
       histogram_observable(nullptr), histogram_scope_type(ScopeType::NONE)
 {
     set_orientation(Gtk::ORIENTATION_VERTICAL);
@@ -1992,6 +2030,7 @@ EditorPanel::EditorPanel (FilePanel* filePanel)
         ratingPaletteReservation_ = paletteLeadingReservation;
         ratingPaletteAnchor_ = filmstripActionAnchor;
         ratingCollapsedWidth_ = collapsedWidth;
+        steep::editorvisibility::paletteChanged().connect(sigc::mem_fun(*this, &EditorPanel::applyRatingPaletteParts));
         applyRatingPaletteParts();
 
         // Open from the start (measured closed above, for the reservation):
@@ -2939,6 +2978,36 @@ EditorPanel::EditorPanel (FilePanel* filePanel)
         hpanedr->add_overlay(*rightEdgeGrip_);
     }
 
+    retryProfile_ = Gtk::manage(new Gtk::Button());
+    retryProfile_->set_no_show_all(true);
+    retryProfile_->signal_clicked().connect([this]() {
+        if (ipc && openThm && openThm->profileErrors()) {
+            saveProfileAsync();
+        } else {
+            EditorCleanupExecutor::instance().retryFirst(ipc ? openThm : nullptr);
+        }
+    });
+    pack_start(*retryProfile_, Gtk::PACK_SHRINK);
+    // The disk worker only publishes a bitmask. Never take the thumbnail
+    // lock on a timer or retain the editor after a file switch.
+    profileStatusTimer_ = Glib::signal_timeout().connect([this]() {
+        Glib::ustring name;
+        int errors = ipc && openThm ? openThm->profileErrors() : 0;
+        if (errors) {
+            name = Glib::path_get_basename(fname);
+        } else {
+            errors = EditorCleanupExecutor::instance().firstFailure(name);
+        }
+        if (errors) {
+            const auto label = Glib::ustring::compose(M(errors == 1 ? "PROFILE_RETRY_FILE" :
+                                 errors == 2 ? "PROFILE_RETRY_CACHE" : "PROFILE_RETRY_BOTH"), name);
+            if (retryProfile_->get_label() != label) {
+                retryProfile_->set_label(label);
+            }
+        }
+        retryProfile_->set_visible(errors != 0);
+        return true;
+    }, 750);
     pack_start (*hpanedr);
 
     updateHistogramPosition (0, options.histogramPosition);
@@ -3215,6 +3284,8 @@ void EditorPanel::refreshEditorTitleVisibility ()
 
 EditorPanel::~EditorPanel ()
 {
+    profileStatusTimer_.disconnect();
+    refinementStatusConn_.disconnect();
     thumbnailParamsSyncConn_.disconnect();
     exifInfoUnmapConn_.disconnect();
     exifDetailOpenTimer_.disconnect();
@@ -3612,7 +3683,7 @@ void EditorPanel::showRatingPaletteMenu(GdkEventButton* event)
             } catch (Options::Error& error) {
                 std::cerr << "Failed to save options: " << error.get_msg() << std::endl;
             }
-            applyRatingPaletteParts();
+            steep::editorvisibility::paletteChanged().emit();
         });
         ratingPaletteMenu_->append(*item);
     };
@@ -4794,9 +4865,7 @@ void EditorPanel::loadAlbumThumbnails (int session, const std::vector<Glib::ustr
         std::vector<Glib::ustring> chunk(files.begin() + start, files.begin() + end);
 
         std::thread([this, session, chunk]() {
-#ifdef _WIN32
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
+            steep::setWorkerPriority(steep::WorkerPriority::Background);
             for (const auto& fpath : chunk) {
                 if (session != albumViewSession_) return;
                 if (!Glib::file_test(fpath, Glib::FILE_TEST_EXISTS)) continue;
@@ -4976,12 +5045,13 @@ void EditorPanel::open (Thumbnail* tmb, rtengine::InitialImage* isrc)
     quickPreviewFileName_.clear();
     const bool quickPreviewMatchesOpen = !quickPreviewFileName.empty() && quickPreviewFileName == openFileName;
     bool placeholderBusy = false;
-    if (previewHandler && quickPreviewMatchesOpen) {
+    cachedOpenPreview = steep::autolook::preview(tmb, 0);
+    if (!cachedOpenPreview && previewHandler && quickPreviewMatchesOpen) {
         oldPreview = previewHandler->tryGetPreviewPixbuf(oldPreviewScale, &placeholderBusy);
         if (!oldPreview) {
             cachedOpenPreview = tmb->tryGetCachedPixbuf(cachedOpenPreviewScale);
         }
-    } else {
+    } else if (!cachedOpenPreview) {
         cachedOpenPreview = tmb->tryGetCachedPixbuf(cachedOpenPreviewScale);
         if (!cachedOpenPreview && previewHandler) {
             oldPreview = previewHandler->tryGetPreviewPixbuf(oldPreviewScale, &placeholderBusy);
@@ -5023,10 +5093,7 @@ void EditorPanel::open (Thumbnail* tmb, rtengine::InitialImage* isrc)
     }
     lastSaveAsFileName = removeExtension (Glib::path_get_basename (fname));
 
-    const bool refineHighDetail =
-        tmb
-        && tmb->getType() == FT_Raw
-        && App::get().options().prevdemo == PD_Sidecar;
+    const bool refineHighDetail = refineRawOnOpen(tmb);
     const unsigned int firstFrameSession = openSession_;
     previewHandler = new PreviewHandler (
         [this, firstFrameFile = std::string(openFileName), firstFrameSession, openStart, refineHighDetail]() {
@@ -5061,19 +5128,6 @@ void EditorPanel::open (Thumbnail* tmb, rtengine::InitialImage* isrc)
 
     this->isrc = isrc;
     ipc = rtengine::StagedImageProcessor::create (isrc);
-
-    // While the editor renders its fast first frame, demosaic a second copy
-    // at full quality for the settled pass to adopt. Not needed when the
-    // filmstrip preloader already prepared this source.
-    if (refineHighDetail && isrc && isrc->getImageSource()
-            && isrc->getImageSource()->isRAW()
-            && isrc->getImageSource()->getFrameCount() == 1
-            && !isrc->getImageSource()->hasPrecomputedFullQuality()) {
-        auto twin = std::make_shared<rtengine::FullQualityTwin>();
-        ipc->setFullQualityTwin(twin);
-        tmb->increaseRef();
-        FullQualityTwinExecutor::instance().submit(openFileName, tmb, twin);
-    }
 
     ipc->setProgressListener (this);
     ipc->setPreviewImageListener (previewHandler);
@@ -5671,15 +5725,23 @@ void EditorPanel::scheduleFilmstripLivePreview(
         return;
     }
 
-    filmstripPreviewUpdateConn_ = Glib::signal_idle().connect(
-        [this]() -> bool {
-            const Glib::ustring sourceFile = pendingFilmstripPreviewFile_;
-            const unsigned int sourceSession = pendingFilmstripPreviewSession_;
-            pendingFilmstripPreviewFile_.clear();
-            updateFilmstripLivePreview(sourceFile, sourceSession);
-            return false;
-        },
-        G_PRIORITY_LOW);
+    // Downsampling and publishing a filmstrip tile can take both the
+    // engine image lock and the browser lock. During a drag coalesce frames
+    // into the latest tile without rearming the timer on every frame.
+    // close() cancels either source.
+    const auto publish = [this]() {
+        const Glib::ustring sourceFile = pendingFilmstripPreviewFile_;
+        const unsigned int sourceSession = pendingFilmstripPreviewSession_;
+        pendingFilmstripPreviewFile_.clear();
+        updateFilmstripLivePreview(sourceFile, sourceSession);
+        return false;
+    };
+    if (steep::editActivity().active() && firstEnginePreviewReady_) {
+        filmstripPreviewUpdateConn_ = Glib::signal_timeout().connect(
+            publish, kFilmstripEditIntervalMs, G_PRIORITY_LOW);
+    } else {
+        filmstripPreviewUpdateConn_ = Glib::signal_idle().connect(publish, G_PRIORITY_LOW);
+    }
 }
 
 void EditorPanel::updateFilmstripLivePreview(
@@ -5850,7 +5912,37 @@ void EditorPanel::openPhaseB (Thumbnail* tmb)
         return;
     }
 
+    // An actual open is the commit point. Preloading, hovering and browser
+    // selection never reach this point. Wait without blocking GTK if the
+    // chosen photo has not finished analysis, and drop superseded opens.
+    const auto lookResult = steep::autolook::applyOnOpen(*tmb);
+    if (lookResult == steep::autolook::OpenResult::Pending) {
+        const unsigned session = openSession_;
+        deferredOpenConn_ = Glib::signal_timeout().connect([this, session]() {
+            if (session == openSession_ && openThm) openPhaseB(openThm);
+            return false;
+        }, 25);
+        return;
+    }
+    if (lookResult == steep::autolook::OpenResult::Failed) {
+        error(M("FILEBROWSER_LOOK_FAILED"), phaseFileName);
+    }
+
     EDITOR_OPEN_LOG("[editorOpen] phaseB start file=%s\n", phaseFileName.c_str());
+
+    // The twin takes a foreground RAW lease. Starting it in open() made
+    // our own quiet-period check wait for a second decode before even
+    // starting the first preview. The session, viewport and Auto Look are
+    // ready now, so the decode can overlap the fast pass as intended.
+    if (refineRawOnOpen(tmb) && isrc && isrc->getImageSource()
+            && isrc->getImageSource()->isRAW()
+            && isrc->getImageSource()->getFrameCount() == 1
+            && !isrc->getImageSource()->hasPrecomputedFullQuality()) {
+        auto twin = std::make_shared<rtengine::FullQualityTwin>();
+        ipc->setFullQualityTwin(twin);
+        tmb->increaseRef();
+        FullQualityTwinExecutor::instance().submit(phaseFileName, tmb, twin);
+    }
 
     history->resetSnapShotNumber();
     navigator->setInvalid(ipc->getFullWidth(), ipc->getFullHeight());
@@ -6214,12 +6306,14 @@ void EditorPanel::close ()
             Thumbnail* savedThm = nullptr;
             Thumbnail* releaseThm = nullptr;
             int releaseRefCount = 0;
-            Glib::ustring savedFname = fname;
             rtengine::InitialImage* recentInitialImage = nullptr;
             std::function<void(rtengine::InitialImage*)> cacheRecentInitialImage;
 
             if (paramsChanged && savedFileExists) {
                 savedThm = openThm;
+                // Publish RAM state before another editor can reopen this
+                // thumbnail. A queued disk job must never replay old params.
+                savedThm->setProcParams(savedParams, nullptr, EDITOR, false);
                 savedThm->increaseRef();
             }
 
@@ -6227,7 +6321,7 @@ void EditorPanel::close ()
                 if (fPanel && openThm && openThm->getType() == FT_Raw && isrc) {
                     recentInitialImage = isrc;
                     recentInitialImage->increaseRef();
-                    cacheRecentInitialImage = fPanel->makeRecentInitialImageCacheFunc(savedFname, true);
+                    cacheRecentInitialImage = fPanel->makeRecentInitialImageCacheFunc(fname, true);
                 }
 
                 releaseThm = openThm;
@@ -6243,7 +6337,7 @@ void EditorPanel::close ()
             // A single persistent worker serializes teardown and reuses its
             // OpenMP team across image switches. Detached cleanup threads left
             // one retained libgomp team behind for every old image on Windows.
-            EditorCleanupExecutor::instance().enqueue([old, oldHandler, savedParams, savedThm, savedFname, releaseThm, releaseRefCount, recentInitialImage, cacheRecentInitialImage]() {
+            EditorCleanupExecutor::instance().enqueue([old, oldHandler, savedThm, releaseThm, releaseRefCount, recentInitialImage, cacheRecentInitialImage]() {
                 old->stopProcessing();
 
                 delete oldHandler;
@@ -6259,7 +6353,8 @@ void EditorPanel::close ()
                 }
 
                 if (savedThm) {
-                    savedThm->setProcParams(savedParams, nullptr, EDITOR);
+                    savedThm->flushProcParamsToDisk();
+                    EditorCleanupExecutor::instance().recordSave(savedThm);
                     savedThm->decreaseRef();
                 }
 
@@ -6327,6 +6422,7 @@ void EditorPanel::saveProfile ()
 
         // Will call updateCache, which will update both the cached and sidecar files if necessary
         openThm->setProcParams (params, nullptr, EDITOR);
+        EditorCleanupExecutor::instance().recordSave(openThm);
 
         // The JPEG encode stays off the GUI thread; exit drains the executor.
         Thumbnail* const thm = openThm;
@@ -6376,6 +6472,7 @@ void EditorPanel::saveProfileAsync ()
         // deliberately happens here — it is the call that wakes the disk.
         if (Glib::file_test (file, Glib::FILE_TEST_EXISTS)) {
             thm->flushProcParamsToDisk ();
+            EditorCleanupExecutor::instance().recordSave(thm);
             thm->persistEditorRender ();
             EDITOR_OPEN_LOG("[saveAsync] flushed file=%s\n", file.c_str());
         } else {
@@ -6399,6 +6496,7 @@ void queueThumbnailParamsFlush (Thumbnail* thm)
     EditorCleanupExecutor::instance().enqueue([thm, file]() {
         if (Glib::file_test (file, Glib::FILE_TEST_EXISTS)) {
             thm->flushProcParamsToDisk ();
+            EditorCleanupExecutor::instance().recordSave(thm);
         }
         thm->decreaseRef ();
     });
@@ -6437,7 +6535,6 @@ Glib::ustring EditorPanel::getFileName () const
     }
 }
 
-// TODO!!!
 void EditorPanel::procParamsChanged(
     const rtengine::procparams::ProcParams* params,
     const rtengine::ProcEvent& ev,
@@ -6445,37 +6542,20 @@ void EditorPanel::procParamsChanged(
     const ParamsEdited* paramsEdited
 )
 {
+    // Compare the last submitted framing, even while the Before worker is
+    // still rendering an earlier crop. Leave its queued look and masks alone.
+    if (beforeIpc && beforeGeometry_.update(*params)) {
+        beforeGeometry_.apply(*beforeIpc->beginUpdateParams());
+        beforeIpc->endUpdateParams(ev);
 
-//    if (ev!=EvPhotoLoaded)
-//        saveLabel->set_markup (Glib::ustring("<span foreground=\"#AA0000\" weight=\"bold\">") + M("MAIN_BUTTON_SAVE") + "</span>");
-
-    rtengine::eSensorType sensorType = isrc->getImageSource()->getSensorType();
-
-    selectedFrame = 0;
-    if (sensorType == rtengine::ST_BAYER) {
-        selectedFrame = params->raw.bayersensor.imageNum;
-    //} else if (sensorType == rtengine::ST_FUJI_XTRANS) {
-    //    selectedFrame = params->raw.xtranssensor.imageNum;
-    }
-    selectedFrame = rtengine::LIM<int>(selectedFrame, 0, isrc->getImageSource()->getMetaData()->getFrameCount() - 1);
-
-    if (beforeIpc) {
-        ProcParams beforeParams;
-        beforeIpc->getParams(&beforeParams);
-        if (alignBeforeAfterGeometry(*params, beforeParams)) {
-            ProcParams* alignedParams = beforeIpc->beginUpdateParams();
-            *alignedParams = std::move(beforeParams);
-            beforeIpc->endUpdateParams(ev);
-
-            // Geometry (e.g. the crop) changed — refit the before pane so it
-            // cannot stay stuck showing the old cropped framing after an undo.
-            // Routed through the crop-preview helper so a clipped pane refits
-            // to the crop rather than to the discarded frame around it.
-            if (beforeIarea && beforeIarea->imageArea
-                    && beforeIarea->imageArea->mainCropWindow) {
-                beforeIarea->imageArea->setCropPreviewSolid (
-                    iareapanel->imageArea->isCropPreviewSolid());
-            }
+        // Geometry (e.g. the crop) changed — refit the before pane so it
+        // cannot stay stuck showing the old cropped framing after an undo.
+        // Routed through the crop-preview helper so a clipped pane refits
+        // to the crop rather than to the discarded frame around it.
+        if (beforeIarea && beforeIarea->imageArea
+                && beforeIarea->imageArea->mainCropWindow) {
+            beforeIarea->imageArea->setCropPreviewSolid (
+                iareapanel->imageArea->isCropPreviewSolid());
         }
     }
 
@@ -6741,8 +6821,20 @@ void EditorPanel::refreshProcessingState (bool inProcessingP)
     }
 
     isProcessing = inProcessingP;
-
+    refinementStatusConn_.disconnect();
     setprogressStrUI(val, str, progressLabel);
+    if (inProcessingP && firstProcessingDone) {
+        // Short edits need no status flash. Leave real progress alone.
+        const unsigned session = openSession_;
+        refinementStatusConn_ = Glib::signal_timeout().connect([this, session]() {
+            if (session == openSession_ && isProcessing && !progressLabel->get_visible()) {
+                progressLabel->set_text(M("PROGRESSBAR_REFINING"));
+                progressLabel->pulse();
+                progressLabel->show();
+            }
+            return false;
+        }, 180);
+    }
 }
 
 void EditorPanel::scheduleThumbnailParamsSync ()
@@ -6774,16 +6866,33 @@ void EditorPanel::syncThumbnailParamsNow ()
 void EditorPanel::info_toggled ()
 {
 
-    Glib::ustring infoString;
-    Glib::ustring expcomp;
-
     if (!ipc || !openThm) {
         return;
     }
 
     const rtengine::FramesMetaData* idata = ipc->getInitialImage()->getMetaData();
 
-    if (idata && idata->hasExif()) {
+    const bool hasExif = idata && idata->hasExif();
+    int ww = -1, hh = -1;
+    if (hasExif) {
+        idata->getDimensions(ww, hh);
+        if (ww <= 0) {
+            ww = ipc->getFullWidth();
+            hh = ipc->getFullHeight();
+        }
+    }
+    const auto& file = openThm->getFileName().raw();
+    if (infoSession_ == openSession_ && infoFile_ == file && infoWidth_ == ww && infoHeight_ == hh) {
+        return;
+    }
+    infoSession_ = openSession_;
+    infoFile_ = file;
+    infoWidth_ = ww;
+    infoHeight_ = hh;
+
+    Glib::ustring infoString;
+    if (hasExif) {
+        Glib::ustring expcomp;
         infoString = Glib::ustring::compose ("%1 + %2\n<span size=\"small\">f/</span><span size=\"large\">%3</span>  <span size=\"large\">%4</span><span size=\"small\">s</span>  <span size=\"small\">%5</span><span size=\"large\">%6</span>  <span size=\"large\">%7</span><span size=\"small\">mm</span>",
                                               escapeHtmlChars (idata->getMake() + " " + idata->getModel()),
                                               escapeHtmlChars (idata->getLens()),
@@ -6804,13 +6913,6 @@ void EditorPanel::info_toggled ()
                                               infoString,
                                               escapeHtmlChars (Glib::path_get_dirname (openThm->getFileName())) + G_DIR_SEPARATOR_S,
                                               escapeHtmlChars (Glib::path_get_basename (openThm->getFileName()))  );
-
-        int ww = -1, hh = -1;
-        idata->getDimensions(ww, hh);
-        if (ww <= 0) {
-            ww = ipc->getFullWidth();
-            hh = ipc->getFullHeight();
-        }
 
         //megapixels
         infoString = Glib::ustring::compose ("%1\n<span size=\"small\">%2 MP (%3x%4)</span>",
@@ -7222,11 +7324,7 @@ bool EditorPanel::handleShortcutKey (GdkEventKey* event)
     bool ctrl = event->state & GDK_CONTROL_MASK;
     bool shift = event->state & GDK_SHIFT_MASK;
     bool alt = event->state & GDK_MOD1_MASK;
-#ifdef __WIN32__
-    bool altgr = event->state & GDK_MOD2_MASK;
-#else
-    bool altgr = event->state & GDK_MOD5_MASK;
-#endif
+    const bool altgr = steep::shortcut::altGr(*event);
 
     // Editor Layout
     switch (event->keyval) {
@@ -7282,21 +7380,10 @@ bool EditorPanel::handleShortcutKey (GdkEventKey* event)
             break;
     }
 
-#ifdef __WIN32__
-
-    if (!alt && !ctrl && !altgr && event->hardware_keycode == 0x39 ) {
+    if (!alt && !ctrl && !altgr && steep::shortcut::digit(*event) == 9) {
         iareapanel->imageArea->previewModePanel->togglebackColor();
         return true;
     }
-
-#else
-
-    if (!alt && !ctrl && !altgr && event->hardware_keycode == 0x12 ) {
-        iareapanel->imageArea->previewModePanel->togglebackColor();
-        return true;
-    }
-
-#endif
 
     if (!alt) {
         if (!ctrl) {
@@ -7336,13 +7423,6 @@ bool EditorPanel::handleShortcutKey (GdkEventKey* event)
                     iareapanel->imageArea->zoomPanel->zoom11Clicked();
                     return true;
 
-                /*
-                #ifndef __WIN32__
-                                case GDK_KEY_9: // toggle background color of the preview
-                                    iareapanel->imageArea->previewModePanel->togglebackColor();
-                                    return true;
-                #endif
-                */
                 case GDK_KEY_r: //preview mode Red
                     iareapanel->imageArea->previewModePanel->toggleR();
                     return true;
@@ -7512,7 +7592,28 @@ void EditorPanel::procParamsChanged (Thumbnail* thm, int whoChangedIt, bool upgr
     }
 }
 
-bool EditorPanel::idle_saveImage (ProgressConnector<rtengine::IImagefloat*> *pc, Glib::ustring fname, SaveFormat sf, rtengine::procparams::ProcParams &pparams)
+namespace {
+int publishImage(rtengine::IImagefloat* img, const Glib::ustring& name, const SaveFormat& sf,
+                 bool overwrite, bool gimp = false)
+{
+    const auto policy = overwrite ? steep::ExportPolicy::Replace : steep::ExportPolicy::Create;
+    const auto output = steep::writeExport(name.raw(), policy, [&](const std::string& path) {
+        if (gimp) {
+            return img->saveAsTIFF(path, 32, true, true) == 0;
+        }
+        if (sf.format == "tif") {
+            return img->saveAsTIFF(path, sf.tiffBits, sf.tiffFloat, sf.tiffUncompressed, sf.bigTiff) == 0;
+        }
+        if (sf.format == "png") {
+            return img->saveAsPNG(path, sf.pngBits) == 0;
+        }
+        return sf.format == "jpg" && img->saveAsJPEG(path, sf.jpegQuality, sf.jpegSubSamp) == 0;
+    });
+    return output.empty() ? 1 : 0;
+}
+}
+
+bool EditorPanel::idle_saveImage (ProgressConnector<rtengine::IImagefloat*> *pc, Glib::ustring fname, SaveFormat sf, rtengine::procparams::ProcParams &pparams, bool overwrite)
 {
     rtengine::IImagefloat* img = pc->returnValue();
     delete pc;
@@ -7524,18 +7625,8 @@ bool EditorPanel::idle_saveImage (ProgressConnector<rtengine::IImagefloat*> *pc,
         ProgressConnector<int> *ld = new ProgressConnector<int>();
         img->setSaveProgressListener (parent->getProgressListener());
 
-        if (sf.format == "tif")
-            ld->startFunc (sigc::bind (sigc::mem_fun (img, &rtengine::IImagefloat::saveAsTIFF), fname, sf.tiffBits, sf.tiffFloat, sf.tiffUncompressed, sf.bigTiff),
-                           sigc::bind (sigc::mem_fun (*this, &EditorPanel::idle_imageSaved), ld, img, fname, sf, pparams));
-        else if (sf.format == "png")
-            ld->startFunc (sigc::bind (sigc::mem_fun (img, &rtengine::IImagefloat::saveAsPNG), fname, sf.pngBits),
-                           sigc::bind (sigc::mem_fun (*this, &EditorPanel::idle_imageSaved), ld, img, fname, sf, pparams));
-        else if (sf.format == "jpg")
-            ld->startFunc (sigc::bind (sigc::mem_fun (img, &rtengine::IImagefloat::saveAsJPEG), fname, sf.jpegQuality, sf.jpegSubSamp),
-                           sigc::bind (sigc::mem_fun (*this, &EditorPanel::idle_imageSaved), ld, img, fname, sf, pparams));
-        else {
-            delete ld;
-        }
+        ld->startFunc([img, fname, sf, overwrite]() { return publishImage(img, fname, sf, overwrite); },
+                      sigc::bind(sigc::mem_fun(*this, &EditorPanel::idle_imageSaved), ld, img, fname, sf, pparams));
     } else {
         Glib::ustring msg_ = Glib::ustring ("<b>") + escapeHtmlChars(fname) + ": Error during image processing\n</b>";
         Gtk::MessageDialog msgd (*parent, msg_, true, Gtk::MESSAGE_ERROR, Gtk::BUTTONS_OK, true);
@@ -7556,14 +7647,19 @@ bool EditorPanel::idle_imageSaved (ProgressConnector<int> *pc, rtengine::IImagef
 {
     delete img;
 
-    if (! pc->returnValue() ) {
+    bool saved = pc->returnValue() == 0;
+    if (saved) {
         openThm->imageDeveloped ();
 
         // save processing parameters, if needed
         if (sf.saveParams) {
             // We keep the extension to avoid overwriting the profile when we have
             // the same output filename with different extension
-            pparams.save (fname + ".out" + App::PARAM_FILE_EXTENSION);
+            const auto profile = fname + ".out" + App::PARAM_FILE_EXTENSION;
+            saved = pparams.save(profile) == 0;
+            if (!saved) {
+                error(M("MAIN_MSG_CANNOTSAVE"), profile);
+            }
         }
     } else {
         error (M ("MAIN_MSG_CANNOTSAVE"), fname);
@@ -7578,7 +7674,9 @@ bool EditorPanel::idle_imageSaved (ProgressConnector<int> *pc, rtengine::IImagef
     setProgressState (false);
 
     delete pc;
-    SoundManager::playSoundAsync (App::get().options().sndBatchQueueDone);
+    if (saved) {
+        SoundManager::playSoundAsync(App::get().options().sndBatchQueueDone);
+    }
     isProcessing = false;
     return false;
 }
@@ -7666,7 +7764,7 @@ void EditorPanel::saveAsPressed ()
                 }
             }
 
-            // check if it exists
+            const bool overwrite = !fnameOK && Glib::file_test(fnameOut, Glib::FILE_TEST_EXISTS);
             if (!fnameOK) {
                 fnameOK = confirmOverwrite (*saveAsDialog, fnameOut);
             }
@@ -7680,7 +7778,7 @@ void EditorPanel::saveAsPressed ()
 
                 ProgressConnector<rtengine::IImagefloat*> *ld = new ProgressConnector<rtengine::IImagefloat*>();
                 ld->startFunc (sigc::bind (sigc::ptr_fun (&rtengine::processImage), job, err, parent->getProgressListener(), false ),
-                               sigc::bind (sigc::mem_fun ( *this, &EditorPanel::idle_saveImage ), ld, fnameOut, sf, pparams));
+                               sigc::bind (sigc::mem_fun ( *this, &EditorPanel::idle_saveImage ), ld, fnameOut, sf, pparams, overwrite));
                 saveimgas->set_sensitive (false);
                 send_to_external->set_sensitive(false);
             }
@@ -7782,21 +7880,11 @@ bool EditorPanel::saveImmediately (const Glib::ustring &filename, const SaveForm
 
     // save immediately
     rtengine::IImagefloat *img = rtengine::processImage (job, err, nullptr, false);
-
-    int err = 0;
-
-    if (App::get().isGimpPlugin()) {
-        err = img->saveAsTIFF (filename, 32, true, true);
-    } else if (sf.format == "tif") {
-        err = img->saveAsTIFF (filename, sf.tiffBits, sf.tiffFloat, sf.tiffUncompressed, sf.bigTiff);
-    } else if (sf.format == "png") {
-        err = img->saveAsPNG (filename, sf.pngBits);
-    } else if (sf.format == "jpg") {
-        err = img->saveAsJPEG (filename, sf.jpegQuality, sf.jpegSubSamp);
-    } else {
-        err = 1;
+    if (!img) {
+        return false;
     }
 
+    const int err = publishImage(img, filename, sf, true, App::get().isGimpPlugin());
     delete img;
     return !err;
 }
@@ -8000,10 +8088,13 @@ void EditorPanel::historyBeforeLineChanged (const rtengine::procparams::ProcPara
 {
     if (beforeIpc) {
         ProcParams beforeParams = params;
-        if (ipc) {
-            ProcParams currentParams;
-            ipc->getParams(&currentParams);
-            alignBeforeAfterGeometry(currentParams, beforeParams);
+        // Keep the submitted framing when switching snapshots. A geometry
+        // edit delivered after this history event updates it independently.
+        beforeGeometry_.apply(beforeParams);
+        ProcParams previous;
+        beforeIpc->getParams(&previous);
+        if (previous == beforeParams) {
+            return;
         }
         ProcParams* pparams = beforeIpc->beginUpdateParams ();
         *pparams = std::move(beforeParams);
@@ -8028,7 +8119,6 @@ void EditorPanel::beforeAfterToggled ()
 
     if (!keepSplit) {
         removeIfThere (beforeAfterBox,  beforeBox, false);
-        removeIfThere (afterBox,  afterHeaderBox, false);
         beforeAfterBox->set_homogeneous (false);
     }
 
@@ -8114,20 +8204,7 @@ void EditorPanel::beforeAfterToggled ()
         iareapanel->imageArea->inBeforeAfterSplit = true;
 
         if (!keepSplit) {
-            int HeaderBoxHeight = 15;
-
-            beforeHeaderBox = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL));
-            beforeHeaderBox->get_style_context()->add_class("smallbuttonbox");
-            beforeHeaderBox->set_size_request (0, HeaderBoxHeight);
-
-            beforeBox = Gtk::manage (new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
-            beforeBox->pack_start (*beforeHeaderBox, Gtk::PACK_SHRINK, 0);
-
-            afterHeaderBox = Gtk::manage (new Gtk::Box (Gtk::ORIENTATION_HORIZONTAL));
-            afterHeaderBox->set_size_request (0, HeaderBoxHeight);
-            afterBox->pack_start (*afterHeaderBox, Gtk::PACK_SHRINK, 0);
-            afterBox->reorder_child (*afterHeaderBox, 0);
-
+            beforeBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
             beforeAfterBox->pack_start (*beforeBox);
             beforeAfterBox->reorder_child (*beforeBox, 0);
             beforeAfterBox->set_homogeneous (true);
@@ -8203,10 +8280,13 @@ void EditorPanel::beforeAfterToggled ()
                     if (ipc) {
                         ProcParams currentParams;
                         ipc->getParams(&currentParams);
-                        alignBeforeAfterGeometry(currentParams, beforeParams);
+                        beforeGeometry_.update(currentParams);
+                    } else {
+                        beforeGeometry_.update(beforeParams);
                     }
+                    beforeGeometry_.apply(beforeParams);
                     ProcParams* pp = beforeIpc->beginUpdateParams();
-                    *pp = beforeParams;
+                    *pp = std::move(beforeParams);
                     beforeIpc->endUpdateParams(rtengine::EvProfileChanged);
                 }
 
@@ -8283,6 +8363,7 @@ void EditorPanel::setBeforeLocked (bool locked)
         return;
     }
 
+    history->clearBeforePin();
     history->blistenerLock = locked;
 
     // Refresh the before view to reflect the new mode

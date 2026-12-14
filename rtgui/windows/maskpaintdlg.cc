@@ -21,6 +21,7 @@
 
 #include "multilangmgr.h"
 #include "../partnerthumb.h"
+#include "../maskoverlay.h"
 #include "../cachemanager.h"
 #include "../cacheimagedata.h"
 #include "../thumbnail.h"
@@ -110,6 +111,7 @@ public:
 
         baked_(width_, height_);
         shown_(width_, height_);
+        overlay_.reset(width_, height_);
         rebake();
     }
 
@@ -135,6 +137,39 @@ public:
         queue_draw();
     }
 
+    size_t strokeCount() const { return paint_.strokes.size(); }
+    bool canRedo() const { return !redo_.empty(); }
+
+    bool cancelStroke()
+    {
+        if (!drawing_) {
+            return false;
+        }
+        drawing_ = false;
+        live_.points.clear();
+        lassoDirty_ = false;
+        refreshShown();
+        queue_draw();
+        return true;
+    }
+
+    void redo()
+    {
+        if (drawing_ || redo_.empty()) {
+            return;
+        }
+        live_ = std::move(redo_.back());
+        redo_.pop_back();
+        drawing_ = true;
+        refreshShown();
+        commitStroke();
+        drawing_ = false;
+        queue_draw();
+        if (onStrokes) {
+            onStrokes();
+        }
+    }
+
     bool canUndo() const
     {
         return !paint_.strokes.empty();
@@ -146,8 +181,25 @@ public:
             return;
         }
 
+        if (cancelStroke()) {
+            return;
+        }
+        redo_.push_back(std::move(paint_.strokes.back()));
         paint_.strokes.pop_back();
-        rebake();
+        if (patches_.empty()) {
+            rebake();
+        } else {
+            const auto& patch = patches_.back();
+            size_t pos = 0;
+            for (int y = patch.y0; y < patch.y1; ++y) {
+                for (int x = patch.x0; x < patch.x1; ++x) {
+                    shown_[y][x] = baked_[y][x] = patch.before[pos++];
+                }
+            }
+            overlay_.invalidate(patch.x0, patch.y0, patch.x1, patch.y1);
+            patchPixels_ -= patch.before.size();
+            patches_.pop_back();
+        }
         queue_draw();
 
         if (onStrokes) {
@@ -161,6 +213,10 @@ public:
             return;
         }
 
+        cancelStroke();
+        patches_.clear();
+        patchPixels_ = 0;
+        redo_.clear();
         paint_.strokes.clear();
         rebake();
         queue_draw();
@@ -172,6 +228,9 @@ public:
 
 private:
     Glib::RefPtr<Gdk::Pixbuf> picture_;
+    Cairo::RefPtr<Cairo::Pattern> picturePattern_;
+    Cairo::RefPtr<Cairo::ImageSurface> wash_;
+    steep::MaskOverlay overlay_;
     MaskPaintDlg::Window window_;
     double radiusToFrame_ = 1.0;   // display-relative radius -> frame-relative
     rtengine::MaskPaint paint_;    // held in the shown picture's coordinates
@@ -190,6 +249,63 @@ private:
 
     bool drawing_ = false;
     rtengine::MaskStroke live_;
+    rtengine::MaskPaint segment_;
+    std::vector<rtengine::MaskStroke> redo_;
+    struct Patch {
+        int x0, y0, x1, y1;
+        std::vector<float> before;
+    };
+    std::vector<Patch> patches_;
+    size_t patchPixels_ = 0;
+    bool lassoDirty_ = false;
+
+    // Commit exactly the live mask. Keep a bounded suffix of undo patches.
+    // Older strokes are still undoable by deterministic full replay.
+    void commitStroke()
+    {
+        Patch p{width_, height_, 0, 0, {}};
+        const int pad = 3 + int(std::ceil(live_.radius * std::min(width_, height_)));
+        for (const auto& q : live_.points) {
+            const int x = int(q.x * width_), y = int(q.y * height_);
+            p.x0 = std::max(0, std::min(p.x0, x-pad));
+            p.y0 = std::max(0, std::min(p.y0, y-pad));
+            p.x1 = std::min(width_, std::max(p.x1, x+pad+1));
+            p.y1 = std::min(height_, std::max(p.y1, y+pad+1));
+        }
+        // A restored stroke can be entirely outside the current crop.
+        p.x1 = std::max(p.x0, p.x1);
+        p.y1 = std::max(p.y0, p.y1);
+        const size_t pixels = size_t(p.x1-p.x0) * (p.y1-p.y0);
+        constexpr size_t budget = 16 * 1024 * 1024 / sizeof(float);
+        while (!patches_.empty() && (patchPixels_+pixels > budget || patches_.size() >= 64)) {
+            patchPixels_ -= patches_.front().before.size();
+            patches_.erase(patches_.begin());
+        }
+        if (pixels <= budget) {
+            p.before.reserve(pixels);
+        }
+        for (int y = p.y0; y < p.y1; ++y) {
+            for (int x = p.x0; x < p.x1; ++x) {
+                if (pixels <= budget) {
+                    p.before.push_back(baked_[y][x]);
+                }
+                baked_[y][x] = shown_[y][x];
+            }
+        }
+        if (pixels <= budget) {
+            patchPixels_ += pixels;
+            patches_.push_back(std::move(p));
+        }
+        paint_.strokes.push_back(std::move(live_));
+    }
+
+    void damage(double x, double y, double x2, double y2)
+    {
+        const double radius = std::max(radius_, live_.radius);
+        const int pad = 6 + int(std::ceil(radius * std::min(width_, height_) * sc_));
+        queue_draw_area(int(std::floor(std::min(x,x2))) - pad, int(std::floor(std::min(y,y2))) - pad,
+                        int(std::ceil(std::abs(x-x2))) + 2*pad, int(std::ceil(std::abs(y-y2))) + 2*pad);
+    }
     double pointerX_ = -1.0;
     double pointerY_ = -1.0;
     bool pointerIn_ = false;
@@ -205,6 +321,9 @@ private:
     double panX_ = 0.0;
     double panY_ = 0.0;
     bool panning_ = false;
+    bool spacePan_ = false;
+    bool hideOverlay_ = false;
+    unsigned panButton_ = 0;
     double panLastX_ = 0.0;
     double panLastY_ = 0.0;
 
@@ -272,6 +391,7 @@ private:
 
     void refreshShown()
     {
+        overlay_.invalidate(0, 0, width_, height_);
         for (int y = 0; y < height_; ++y) {
             for (int x = 0; x < width_; ++x) {
                 shown_[y][x] = baked_[y][x];
@@ -315,11 +435,39 @@ private:
         live_.hardness = hardness_;
         live_.strength = strength_;
         live_.points.push_back({nx, ny});
-        refreshShown();
-        queue_draw();
+        if (live_.kind == rtengine::MaskStroke::Kind::BRUSH) {
+            // Between strokes shown_ already equals baked_. A single dab
+            // only touches its brush footprint.
+            stampBrush();
+            damage(x, y, x, y);
+        } else {
+            queue_draw();
+        }
     }
 
-    void extendStroke(double x, double y)
+    void stampBrush()
+    {
+        if (segment_.empty()) {
+            segment_.strokes.emplace_back();
+        }
+        auto& part = segment_.strokes.front();
+        part.add = live_.add;
+        part.radius = live_.radius;
+        part.hardness = live_.hardness;
+        part.strength = live_.strength;
+        const auto end = live_.points.end();
+        part.points.assign(live_.points.size() == 1 ? live_.points.begin() : end - 2, end);
+        segment_.apply(shown_, width_, height_, false);
+        const auto& a = part.points.front();
+        const auto& b = part.points.back();
+        const int pad = 3 + int(std::ceil(part.radius * std::min(width_, height_)));
+        overlay_.invalidate(int(std::min(a.x, b.x) * width_) - pad,
+                            int(std::min(a.y, b.y) * height_) - pad,
+                            int(std::max(a.x, b.x) * width_) + pad + 1,
+                            int(std::max(a.y, b.y) * height_) + pad + 1);
+    }
+
+    void extendStroke(double x, double y, bool finalPoint = false)
     {
         double nx, ny;
 
@@ -333,7 +481,7 @@ private:
         const double step = std::hypot((nx - last.x) * width_, (ny - last.y) * height_);
         const double least = lasso_ ? 2.0 : std::max(1.0, radius_ * std::min(width_, height_) * 0.15);
 
-        if (step < least) {
+        if (step == 0.0 || (!finalPoint && step < least)) {
             return;
         }
 
@@ -347,15 +495,14 @@ private:
             // full replay copied the mask and re-ran every segment over the
             // stroke's whole box on each motion event -- quadratic in a long
             // stroke, on the GUI thread. A lasso is one polygon and redoes all.
-            rtengine::MaskPaint segment;
-            segment.strokes.push_back(live_);
-            auto& points = segment.strokes.back().points;
-            points.erase(points.begin(), points.end() - 2);
-            segment.apply(shown_, width_, height_, true);
+            stampBrush();
+            const auto& a = segment_.strokes.front().points.front();
+            damage(ox_ + a.x*width_*sc_, oy_ + a.y*height_*sc_, x, y);
         } else {
-            refreshShown();
+            // Coalesce polygon rasterization, never the input points.
+            lassoDirty_ = true;
+            queue_draw();
         }
-        queue_draw();
     }
 
     void endStroke()
@@ -364,6 +511,10 @@ private:
             return;
         }
 
+        if (lassoDirty_) {
+            refreshShown();
+            lassoDirty_ = false;
+        }
         drawing_ = false;
 
         // A lasso needs an area to enclose; two points are a slip, not a selection.
@@ -371,8 +522,10 @@ private:
                           : !live_.points.empty();
 
         if (keep) {
-            paint_.strokes.push_back(live_);
-            rebake();
+            redo_.clear();
+            commitStroke();
+        } else {
+            refreshShown();
         }
 
         live_.points.clear();
@@ -387,7 +540,8 @@ private:
     {
         // Both buttons that paint are spoken for, so the middle one moves the
         // picture -- the only way to reach a corner once zoomed in.
-        if (e->button == 2) {
+        if (!drawing_ && (e->button == 2 || (spacePan_ && e->button == 1))) {
+            panButton_ = e->button;
             panning_ = true;
             panLastX_ = e->x;
             panLastY_ = e->y;
@@ -400,12 +554,17 @@ private:
 
         // The right button paints the other way round, which saves crossing
         // the dialog to flip the mode for every correction.
-        beginStroke(e->x, e->y, e->button == 1 ? add_ : !add_);
+        if (!drawing_) {
+            beginStroke(e->x, e->y, e->button == 1 ? add_ : !add_);
+        }
         return true;
     }
 
     bool on_motion_notify_event(GdkEventMotion* e) override
     {
+        if (!lasso_ && !panning_) {
+            damage(pointerX_, pointerY_, e->x, e->y);
+        }
         pointerX_ = e->x;
         pointerY_ = e->y;
         pointerIn_ = true;
@@ -421,8 +580,6 @@ private:
 
         if (drawing_) {
             extendStroke(e->x, e->y);
-        } else {
-            queue_draw();
         }
 
         return true;
@@ -430,12 +587,13 @@ private:
 
     bool on_button_release_event(GdkEventButton* e) override
     {
-        if (e->button == 2 && panning_) {
+        if (panning_ && e->button == panButton_) {
             panning_ = false;
             return true;
         }
 
         if (e->button == 1 || e->button == 3) {
+            extendStroke(e->x, e->y, true);
             endStroke();
             return true;
         }
@@ -509,6 +667,36 @@ private:
     }
 
 public:
+    bool shortcut(guint key, bool pressed)
+    {
+        if (key == GDK_KEY_space) {
+            spacePan_ = pressed;
+            return true;
+        }
+        if (key == GDK_KEY_h) {
+            hideOverlay_ = pressed;
+            queue_draw();
+            return true;
+        }
+        if (pressed && (key == GDK_KEY_bracketleft || key == GDK_KEY_bracketright)) {
+            onBrushResize(key == GDK_KEY_bracketleft ? 1. / 1.12 : 1.12);
+            return true;
+        }
+        if (pressed && (key == GDK_KEY_f || key == GDK_KEY_0) && !drawing_) {
+            zoom_ = 1.;
+            panX_ = panY_ = 0.;
+            queue_draw();
+            return true;
+        }
+        return false;
+    }
+
+    void releaseShortcuts()
+    {
+        spacePan_ = hideOverlay_ = panning_ = false;
+        queue_draw();
+    }
+
     std::function<void(double)> onBrushResize;   // scroll wheel over the canvas
 
 private:
@@ -539,13 +727,19 @@ private:
         ox_ = (w - drawnW) / 2.0 + panX_;
         oy_ = (h - drawnH) / 2.0 + panY_;
 
+        if (lassoDirty_) {
+            refreshShown();
+            lassoDirty_ = false;
+        }
+        double left, top, right, bottom;
+        cr->get_clip_extents(left, top, right, bottom);
         // Only the part of the picture the window can actually show needs an
         // overlay built for it. Without this, panning around at 8x would rebuild
         // and rescan every pixel of the frame for each mouse move.
-        const int vx0 = std::max(0, static_cast<int>(std::floor(-ox_ / sc_)) - 1);
-        const int vy0 = std::max(0, static_cast<int>(std::floor(-oy_ / sc_)) - 1);
-        const int vx1 = std::min(width_, static_cast<int>(std::ceil((w - ox_) / sc_)) + 1);
-        const int vy1 = std::min(height_, static_cast<int>(std::ceil((h - oy_) / sc_)) + 1);
+        const int vx0 = std::max(0, static_cast<int>(std::floor((left-ox_) / sc_)) - 1);
+        const int vy0 = std::max(0, static_cast<int>(std::floor((top-oy_) / sc_)) - 1);
+        const int vx1 = std::min(width_, static_cast<int>(std::ceil((right - ox_) / sc_)) + 1);
+        const int vy1 = std::min(height_, static_cast<int>(std::ceil((bottom - oy_) / sc_)) + 1);
 
         if (vx1 <= vx0 || vy1 <= vy0) {
             return true;
@@ -554,67 +748,42 @@ private:
         cr->save();
         cr->translate(ox_, oy_);
         cr->scale(sc_, sc_);
-        Gdk::Cairo::set_source_pixbuf(cr, picture_, 0, 0);
+        // Keep Cairo's converted photo too. Re-converting an entire pixbuf
+        // on every pointer move defeats the small damage rectangle.
+        if (!picturePattern_) {
+            Gdk::Cairo::set_source_pixbuf(cr, picture_, 0, 0);
+            picturePattern_ = cr->get_source();
+        } else {
+            cr->set_source(picturePattern_);
+        }
         cr->paint();
 
-        if (showMask_) {
-            // Selected areas take a red wash; everything else is dimmed. A
-            // tint alone reads poorly over a picture that is already warm or
-            // already dark -- what makes a selection legible is the contrast
-            // between what is in it and what is not.
-            auto overlay = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, true, 8, vx1 - vx0, vy1 - vy0);
-            guint8* data = overlay->get_pixels();
-            const int stride = overlay->get_rowstride();
-
-            for (int y = vy0; y < vy1; ++y) {
-                guint8* row = data + (y - vy0) * stride;
-
-                for (int x = vx0; x < vx1; ++x) {
-                    const float value = std::min(std::max(shown_[y][x], 0.f), 1.f);
-                    guint8* px = row + (x - vx0) * 4;
-
-                    // One continuous ramp from "not selected" to "fully
-                    // selected", ending on a red strong enough to read over
-                    // any picture. Splitting at the half-way mark, as this
-                    // once did, made a soft brush look hard-edged; being too
-                    // gentle at the top end made a real selection look like
-                    // nothing at all.
-                    px[0] = static_cast<guint8>(6.f + 249.f * value);
-                    px[1] = static_cast<guint8>(9.f + 25.f * value);
-                    px[2] = static_cast<guint8>(16.f + 34.f * value);
-                    px[3] = static_cast<guint8>(120.f + 85.f * value);
-                }
+        if (showMask_ && !hideOverlay_) {
+            if (!wash_) {
+                wash_ = Cairo::ImageSurface::create(Cairo::FORMAT_ARGB32, width_, height_);
             }
-
-            Gdk::Cairo::set_source_pixbuf(cr, overlay, vx0, vy0);
-            cr->paint();
-
-            // A line on the half-way contour, so the boundary is visible even
-            // where the picture underneath is busy.
-            cr->save();
-            cr->set_line_width(1.0 / std::max(sc_, 0.01));
-            cr->set_source_rgba(1.0, 0.96, 0.65, 0.7);
-
-            for (int y = std::max(1, vy0); y < vy1; ++y) {
-                for (int x = std::max(1, vx0); x < vx1; ++x) {
-                    const bool in = shown_[y][x] >= 0.5f;
-
-                    if (in != (shown_[y][x - 1] >= 0.5f)) {
+            wash_->flush();
+            const int changed = overlay_.update(
+                shown_, reinterpret_cast<std::uint32_t*>(wash_->get_data()), wash_->get_stride() / 4,
+                vx0, vy0, vx1, vy1, [&](int x, int y, bool vertical, bool horizontal) {
+                    if (vertical) {
                         cr->move_to(x, y);
                         cr->line_to(x, y + 1);
                     }
-
-                    if (in != (shown_[y - 1][x] >= 0.5f)) {
+                    if (horizontal) {
                         cr->move_to(x, y);
                         cr->line_to(x + 1, y);
                     }
-                }
+                });
+            if (changed) {
+                wash_->mark_dirty();
             }
-
+            cr->set_source(wash_, 0, 0);
+            cr->paint();
+            cr->set_line_width(1.0 / std::max(sc_, 0.01));
+            cr->set_source_rgba(1.0, 0.96, 0.65, 0.7);
             cr->stroke();
-            cr->restore();
         }
-
         cr->restore();
 
         // The lasso being drawn: its outline back to the start, so the user
@@ -648,7 +817,7 @@ private:
             cr->stroke_preserve();
 
             // Include / exclude read as the theme's success and danger hues.
-            Gdk::Cairo::set_source_rgba(cr, add_
+            Gdk::Cairo::set_source_rgba(cr, (drawing_ ? live_.add : add_)
                                         ? themeColor(*this, "steep_success", Gdk::RGBA("#66ff80"))
                                         : themeColor(*this, "steep_danger", Gdk::RGBA("#ff8066")));
 
@@ -693,7 +862,7 @@ MaskPaintDlg::MaskPaintDlg(Gtk::Window* parent,
     const bool emptySelection = !automatic.valid()
                                 || std::none_of(automatic.values.begin(), automatic.values.end(),
                                                 [](float v) { return v > 0.5f; });
-    canvas_->onStrokes = [this]() { onStrokesChanged(); };
+
     canvas_->onBrushResize = [this](double factor) {
         // setValue is silent, so the brush is told directly.
         sizeScale_->setValue(std::min(std::max(sizeScale_->getValue() * factor, 0.5), 50.0));
@@ -751,7 +920,48 @@ MaskPaintDlg::MaskPaintDlg(Gtk::Window* parent,
     undoBtn_ = Gtk::manage(new Gtk::Button(M("MASKPAINT_UNDO")));
     clearBtn_ = Gtk::manage(new Gtk::Button(M("MASKPAINT_CLEAR")));
     modeRow->pack_end(*clearBtn_, Gtk::PACK_SHRINK);
+    auto redo = Gtk::manage(new Gtk::Button(M("MASKPAINT_REDO")));
+    modeRow->pack_end(*redo, Gtk::PACK_SHRINK);
     modeRow->pack_end(*undoBtn_, Gtk::PACK_SHRINK);
+    redo->set_sensitive(false);
+    redo->signal_clicked().connect([this]() { canvas_->redo(); });
+    canvas_->onStrokes = [this, redo]() {
+        redo->set_sensitive(canvas_->canRedo());
+        onStrokesChanged();
+    };
+    signal_focus_out_event().connect([this](GdkEventFocus*) {
+        canvas_->releaseShortcuts();
+        return false;
+    }, false);
+    signal_key_release_event().connect([this](GdkEventKey* event) {
+        const bool handled = canvas_->shortcut(gdk_keyval_to_lower(event->keyval), false);
+        return handled && !dynamic_cast<Gtk::Entry*>(get_focus());
+    }, false);
+    signal_key_press_event().connect([this](GdkEventKey* event) {
+        if (dynamic_cast<Gtk::Entry*>(get_focus()) || dynamic_cast<Gtk::TextView*>(get_focus())) {
+            return false;
+        }
+        if (!(event->state & (GDK_CONTROL_MASK | GDK_MOD1_MASK | GDK_SUPER_MASK))
+                && canvas_->shortcut(gdk_keyval_to_lower(event->keyval), true)) {
+            return true;
+        }
+        if (event->keyval == GDK_KEY_Escape) {
+            return canvas_->cancelStroke();
+        }
+        if (!(event->state & GDK_CONTROL_MASK)) {
+            return false;
+        }
+        const auto key = gdk_keyval_to_lower(event->keyval);
+        if (key == GDK_KEY_y || (key == GDK_KEY_z && (event->state & GDK_SHIFT_MASK))) {
+            canvas_->redo();
+            return true;
+        }
+        if (key == GDK_KEY_z) {
+            undo();
+            return true;
+        }
+        return false;
+    }, false);
     content->pack_start(*modeRow, Gtk::PACK_SHRINK);
 
     includeBtn_->signal_toggled().connect(sigc::mem_fun(*this, &MaskPaintDlg::onBrushChanged));
@@ -807,7 +1017,7 @@ void MaskPaintDlg::clearAll()
 
 void MaskPaintDlg::updateCounts()
 {
-    const size_t n = canvas_->paint().strokes.size();
+    const size_t n = canvas_->strokeCount();
     countLabel_->set_text(n == 0 ? M("MASKPAINT_NOSTROKES")
                                  : Glib::ustring::compose(M("MASKPAINT_STROKES"), n));
     undoBtn_->set_sensitive(n > 0);

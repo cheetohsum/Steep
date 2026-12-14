@@ -20,6 +20,7 @@
 #include "aiinpainting.h"
 #include "onnxdims.h"
 #include "aiidlereaper.h"
+#include "memguard.h"
 #include "onnxruntime_compat.h"
 #include "repairmath.h"
 #include <cstdio>
@@ -594,6 +595,14 @@ namespace
 // Cost grows with the pixel count (measured 2 s at 512, 9 s at 1024 on four
 // threads), and beyond this the network's reach no longer spans a large hole.
 constexpr int NATIVE_MAX_SIDE = 1024;
+}
+
+void AIInpaintingEngine::prepareIfIdle()
+{
+    if (!isAvailable() || std::getenv("STEEP_NO_REPAIR_WARMUP")
+            || MemGuard::commitHeadroomBytes() < (8ULL << 30)) return;
+    std::unique_lock<std::mutex> lock(pImpl->loadMutex, std::try_to_lock);
+    if (lock.owns_lock()) pImpl->requestLoadLocked();
 }
 
 bool AIInpaintingEngine::ensureLoaded(const SmartRepairJob& job)

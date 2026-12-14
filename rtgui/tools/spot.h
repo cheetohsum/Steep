@@ -31,6 +31,7 @@
 
 #include <gtkmm.h>
 
+#include <atomic>
 #include <functional>
 #include <future>
 #include "rtengine/smartrepair.h"
@@ -170,7 +171,27 @@ private:
     Gtk::ComboBoxText* objectSize_ = nullptr;
     sigc::connection objectSizeConn_;
     // Why the last large fill did not use the high-quality model, if so.
+    std::atomic<int> comparing_{-1};
+    Gtk::CheckButton* dustReview_ = nullptr;
+    Gtk::Button* reuseDust_ = nullptr;
+    std::string sensor_, dustOrientation_;
+    std::string savedSensor_;
+    std::vector<rtengine::procparams::SpotEntry> savedDust_;
+    Gtk::CheckButton *reviewPick_ = nullptr, *alignSource_ = nullptr, *lockSource_ = nullptr;
+    Gtk::Button *applyPick_ = nullptr, *brushPick_ = nullptr, *discardPick_ = nullptr;
+    Gtk::Box *reviewBox_ = nullptr, *dustBox_ = nullptr;
+    Gtk::Label *dustNote_ = nullptr;
+    Adjuster *repairOpacity_ = nullptr;
+    bool sourceSet_ = false;
+    rtengine::Coord sourceAnchor_, sourceOffset_;
+    std::vector<rtengine::procparams::SpotEntry> dustCandidates_;
+    int dustIndex_ = 0;
+    void reviewDust(int step);
+    void setPickState(int action);
+    void syncPickActions();
     Gtk::Label* fillNote_ = nullptr;
+    Gtk::Expander* details_ = nullptr;
+    Gtk::Label* detailsText_ = nullptr;
     ObjectPickOverlay objectOverlay_;
     unsigned int reportSerial_ = 0;
     void applyRepairReport(const rtengine::SmartRepairReport& report);
@@ -251,6 +272,11 @@ public:
     void setProcessingActive (bool active);
 
     /// Provider for the one-press dust scan (wired by ToolPanelCoordinator).
+    void setDustSensor(const std::string& sensor) {
+        sensor_ = sensor;
+        sourceSet_ = false;
+        reuseDust_->set_sensitive(!sensor.empty() && savedSensor_ == sensor + dustOrientation_ && !savedDust_.empty());
+    }
     void setDustDetector (std::function<std::shared_future<std::vector<rtengine::procparams::SpotEntry>>(int, double)> detector)
     {
         dustDetector_ = std::move(detector);

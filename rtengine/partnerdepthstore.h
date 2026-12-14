@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -91,6 +92,8 @@ public:
     // Directory holding composite_depth.onnx; set once by rtengine::init.
     void setModelDirectory(const Glib::ustring& directory);
     bool available() const;
+    // Worker only. Prepare the session without decoding or analyzing a photo.
+    void warmSceneModel();
 
     // nullptr when no model is installed or the partner cannot be decoded;
     // the layer then renders unrestricted, as a missing mask does.
@@ -107,7 +110,8 @@ public:
     // shape and content, so a preview's map also serves the detail windows
     // and an export from the same session.
     std::shared_ptr<const PartnerDepth> getSceneDepth(const std::string& imageId, const Imagefloat& source,
-                                                      int fullWidth, int fullHeight, const Glib::ustring& workingProfile);
+                                                      int fullWidth, int fullHeight, const Glib::ustring& workingProfile,
+                                                      const std::function<void(std::shared_ptr<const PartnerDepth>)>& onBase = {});
 
     // Cache-only: the newest scene map of imageId whose frame has this
     // shape, or nullptr. Never runs the model, so a filter can ask on every

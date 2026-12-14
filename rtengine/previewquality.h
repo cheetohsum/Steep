@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdlib>
+
 namespace rtengine
 {
 
@@ -39,7 +41,15 @@ int rawStageThreadCount(int available);
 // threads, a preview-sized DCT on 8 threads took a locallab tick from 46 to
 // 122 ms (160 on 16), and a halation export from about 5.5 to 16 s on 16;
 // halation is flat from 1 to 8. STEEP_FFTW_THREADS=<n> overrides, for tuning.
-int fftwThreadCount(int available);
+inline int fftwThreadCount(int available)
+{
+    static const int forced = []() {
+        const char* const env = std::getenv("STEEP_FFTW_THREADS");
+        return env ? std::atoi(env) : 0;
+    }();
+    const int cap = forced > 0 ? forced : 4;
+    return available < 1 ? 1 : (available < cap ? available : cap);
+}
 
 // Widens the calling thread's OpenMP team for a raw stage and puts the
 // previous width back on the way out.
@@ -70,5 +80,10 @@ unsigned int getInteractivePassMs(const StagedImageProcessor* processor);
  * preview frame cannot be trusted as "the image these params produce".
  */
 bool isPreviewShowingMask(const StagedImageProcessor* processor);
+
+// Finish a beginUpdateParams() that changed only locallab.selspot.
+// A mask view depends on the selection. Plain photo pixels do not.
+// Returns true when a render was requested.
+bool endSpotSelection(StagedImageProcessor* processor);
 
 }

@@ -55,7 +55,7 @@ function ResolveDependency {
     esac
 
     relative_name="$(basename "${relative_name}")"
-    for search_dir in "$(dirname "${binary}")" "${LOCAL_PREFIX}/lib" "${GTK_PREFIX}/lib" /usr/local/lib /opt/homebrew/lib; do
+    for search_dir in "$(dirname "${binary}")" "${LOCAL_PREFIX}/lib" "${LOCAL_PREFIX}/opt/libomp/lib" "${GTK_PREFIX}/lib" /usr/local/lib /opt/homebrew/lib; do
         candidate="${search_dir}/${relative_name}"
         if [[ -f "${candidate}" ]]; then
             printf "%s\n" "${candidate}"
@@ -229,14 +229,14 @@ fi
 # In: OSX_NIGHTLY:BOOL=ON
 # Out: ON
 OSX_NIGHTLY="$(cmake .. -L -N | grep OSX_NIGHTLY)"; NIGHTLY="${OSX_NIGHTLY#*=}"
-if [[ -n $NIGHTLY ]]; then
+if [[ $NIGHTLY == "ON" ]]; then
     echo "Nightly/generically-named zip is ON."
 fi
 
 # In: OSX_CONTINUOUS:BOOL=ON
 # Out: ON
 OSX_CONTINUOUS="$(cmake .. -L -N | grep OSX_CONTINUOUS)"; CONTINUOUS="${OSX_CONTINUOUS#*=}"
-if [[ -n $CONTINUOUS ]]; then
+if [[ $CONTINUOUS == "ON" ]]; then
     NIGHTLY="${OSX_CONTINUOUS#*=}"
     echo "Continuous/generically-named zip is ON."
 fi
@@ -288,11 +288,9 @@ else
     ditto ${LOCAL_PREFIX}/lib/liblensfun.1.dylib "${CONTENTS}/Frameworks/liblensfun.1.dylib"
 fi
 
-# Copy libomp to Frameworks
-cp ${LOCAL_PREFIX}/lib/libomp.dylib "${CONTENTS}/Frameworks"
-
 msg "Copying dependencies from ${GTK_PREFIX}."
 CheckLink "${EXECUTABLE}" 2>&1 || exit 1
+CheckLink "${EXECUTABLE}-cli" 2>&1 || exit 1
 
 # Keep an explicit ONNX Runtime pass so both executables' exact versioned
 # runtime names are guaranteed to be present for the bundled AI tools.
@@ -323,9 +321,6 @@ cp ${LOCAL_PREFIX}/lib/libgraphite2.3.dylib "${CONTENTS}/Frameworks"
 # Copy libtiff 6 into the app bundle
 cp ${LOCAL_PREFIX}/lib/libtiff.6.dylib "${CONTENTS}/Frameworks/libtiff.6.dylib"
 
-# Copy libomp to Frameworks
-cp ${LOCAL_PREFIX}/lib/libomp.dylib "${CONTENTS}/Frameworks"
-
 # Prepare GTK+3 installation
 msg "Copying configuration files from ${GTK_PREFIX}:"
 cp -RL {"${GDK_PREFIX}/lib","${LIB}"}/gdk-pixbuf-2.0
@@ -355,10 +350,10 @@ cp -RL ${LOCAL_PREFIX}/share/icons/Adwaita/* "${RESOURCES}"/share/icons/Adwaita/
 cp -RL "${LOCAL_PREFIX}/share/icons/hicolor" "${RESOURCES}/share/icons/hicolor"
 
 # Update app icon theme cache (ensures custom icons like page-* are found)
-if [[ -d "${RESOURCES}/share/rawtherapee/icons/rawtherapee" ]]; then
+if [[ -d "${RESOURCES}/share/icons/rawtherapee" ]]; then
     msg "Update icon theme cache"
-    "${LOCAL_PREFIX}/bin/gtk-update-icon-cache" "${RESOURCES}/share/rawtherapee/icons/rawtherapee" 2>/dev/null || \
-    "${LOCAL_PREFIX}/bin/gtk-update-icon-cache-3.0" "${RESOURCES}/share/rawtherapee/icons/rawtherapee" 2>/dev/null || true
+    "${LOCAL_PREFIX}/bin/gtk-update-icon-cache" -f "${RESOURCES}/share/icons/rawtherapee" 2>/dev/null || \
+    "${LOCAL_PREFIX}/bin/gtk-update-icon-cache-3.0" -f "${RESOURCES}/share/icons/rawtherapee" 2>/dev/null || true
 fi
 
 # fix libfreetype install name
@@ -424,9 +419,12 @@ done
 install_name_tool -delete_rpath ${APP}/Contents/Frameworks "${EXECUTABLE}"-cli 2>/dev/null
 install_name_tool -add_rpath /Applications/"${LIB}" "${EXECUTABLE}"-cli 2>/dev/null
 
-# Link to libomp instead of libgomp
-sudo install_name_tool -change /Applications/${APP}/Contents/Frameworks/libgomp.1.dylib /Applications/${APP}/Contents/Frameworks/libomp.dylib ${APP}/Contents/Frameworks/libfftw3f_omp.3.dylib
-rm ${APP}/Contents/Frameworks/libgomp.1.dylib
+# A Homebrew FFTW built with GCC may import libgomp. Use the same
+# OpenMP runtime as the editor. Other FFTW builds need no rewriting.
+fftw_omp="${LIB}/libfftw3f_omp.3.dylib"
+if [[ -f "${fftw_omp}" ]] && otool -L "${fftw_omp}" | grep -Fq "/Applications/${LIB}/libgomp.1.dylib"; then
+    install_name_tool -change "/Applications/${LIB}/libgomp.1.dylib" "/Applications/${LIB}/libomp.dylib" "${fftw_omp}" || exit 1
+fi
 
 # Merge the app with the other architecture to create the Universal app.
 if [[ -n $UNIVERSAL_URL ]]; then
@@ -592,14 +590,16 @@ function CreateDmg {
     cp "${PROJECT_NAME}.app/Contents/MacOS/steep-cli" "${PROJECT_NAME}_macOS_${MINIMUM_SYSTEM_VERSION}_${arch}_${PROJECT_FULL_VERSION}_folder/"
     codesign -s "${CODESIGNID}" -i com.steep.steep-cli -f "${PROJECT_NAME}_macOS_${MINIMUM_SYSTEM_VERSION}_${arch}_${PROJECT_FULL_VERSION}_folder/steep-cli"
     zip -r "${PROJECT_NAME}_macOS_${MINIMUM_SYSTEM_VERSION}_${arch}_${PROJECT_FULL_VERSION}.zip" "${PROJECT_NAME}_macOS_${MINIMUM_SYSTEM_VERSION}_${arch}_${PROJECT_FULL_VERSION}_folder/"
-    if [[ -n $NIGHTLY ]]; then
+    if [[ $NIGHTLY == "ON" ]]; then
         cp "${PROJECT_NAME}_macOS_${MINIMUM_SYSTEM_VERSION}_${arch}_${PROJECT_FULL_VERSION}.zip" "${PROJECT_NAME}_macOS_${arch}_latest.zip"
     fi
-    if [[ -n $CONTINUOUS ]]; then
+    if [[ $CONTINUOUS == "ON" ]]; then
         BRANCH=$(git branch --show-current)
         if test -z "${BRANCH}"; then
             BRANCH=$(git rev-parse --short HEAD)
         fi
+        # A Git branch may contain slashes, but this is a filename.
+        BRANCH="$(printf '%s' "$BRANCH" | tr -c 'A-Za-z0-9._-' '-')"
         mv "${PROJECT_NAME}_macOS_${arch}_latest.zip" "${PROJECT_NAME}_${BRANCH}_macOS_${arch}_${CMAKE_BUILD_TYPE}.zip"
     fi
 }

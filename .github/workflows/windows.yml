@@ -54,6 +54,7 @@ jobs:
           pacboy: |
             cc:p
             pkgconf:p
+            python:p
             cmake:p
             autotools:p
             ninja:p
@@ -145,6 +146,9 @@ jobs:
           echo "Recording filtered ref name."
           echo "REF_NAME_FILTERED=$REF_NAME_FILTERED" >> "$(cygpath -u $GITHUB_ENV)"
 
+      - name: Check Steep feature and performance parity
+        run: bash .github/scripts/check-steep-parity.sh build
+
       - name: Build Steep
         run: |
           echo "Running CMake install."
@@ -214,6 +218,9 @@ jobs:
           echo "Creating GTK settings.ini."
           mkdir -p "$BUILD_DIR/share/gtk-3.0/"
           echo -e '[Settings]\ngtk-button-images=1' > "$BUILD_DIR/share/gtk-3.0/settings.ini"
+
+      - name: Check Windows assets and runtime
+        run: python .github/scripts/check-steep-assets.py --windows '${{matrix.arch}}' 'build/${{matrix.build_type}}'
 
       - name: Create installer
         if: ${{matrix.build_type == 'release'}}

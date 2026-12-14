@@ -18,6 +18,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "filecatalog.h"
+#include "shortcutdigit.h"
 
 #include <algorithm>
 #include <cctype>
@@ -49,6 +50,8 @@
 #include "cachemanager.h"
 #include "coarsepanel.h"
 #include "filepanel.h"
+#include "editorpanel.h"
+#include "windows/rtwindow.h"
 #include "guiutils.h"
 #include "motion.h"
 #include "imagescanhelpers.h"
@@ -885,7 +888,7 @@ FileCatalog::FileCatalog (CoarsePanel* cp, ToolBar* tb, FilePanel* filepanel) :
         bRejected->signal_button_press_event().connect(
             [this](GdkEventButton* event) -> bool {
                 if (event && event->button == 3) {
-                    showRejectsPopover();
+                    showRejectsPopover(*bRejected);
                     return true;
                 }
                 return capture_event(event);
@@ -2671,6 +2674,9 @@ void FileCatalog::redrawAll ()
 
 void FileCatalog::refreshThumbImages ()
 {
+    if (dirTitleLabel_ && dirTitleLabel_->get_text() != getBrowserTitleText()) {
+        applyBrowserTitle();
+    }
     fileBrowser->refreshThumbImages ();
 }
 
@@ -3565,12 +3571,25 @@ void FileCatalog::deleteAllRejects ()
     deleteRequested (rejects, false, false);
 }
 
-void FileCatalog::showRejectsPopover ()
+void FileCatalog::refreshRejectFilter ()
+{
+    if (inTabMode) {
+        auto* window = dynamic_cast<RTWindow*>(get_toplevel());
+        auto* editor = window ? window->getActiveEditorPanel() : nullptr;
+        if (editor) {
+            editor->restoreEditorFilter();
+            return;
+        }
+    }
+    filterChanged();
+}
+
+void FileCatalog::showRejectsPopover (Gtk::Widget& anchor)
 {
     const auto& options = App::get().options();
 
     if (!rejectsPopover_) {
-        rejectsPopover_ = new Gtk::Popover(*bRejected);
+        rejectsPopover_ = new Gtk::Popover(anchor);
 
         auto* box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
         box->set_margin_start(10);
@@ -3581,12 +3600,13 @@ void FileCatalog::showRejectsPopover ()
         hideRejectsCheck_ = Gtk::manage(new Gtk::CheckButton(M("FILEBROWSER_HIDEREJECTS")));
         hideRejectsCheck_->set_tooltip_markup(M("FILEBROWSER_HIDEREJECTSHINT"));
         hideRejectsCheck_->signal_toggled().connect([this]() {
-            App::get().mut_options().browserHideRejects = hideRejectsCheck_->get_active();
+            auto& hide = App::get().mut_options().browserHideRejects;
+            if (hide == hideRejectsCheck_->get_active()) return;
+            hide = hideRejectsCheck_->get_active();
             // Persist immediately — the preference must survive even a
             // crash or force-kill, not just a clean exit.
             Options::saveAsync();
-            fileBrowser->applyFilter(getFilter());
-            _refreshProgressBar();
+            refreshRejectFilter();
         });
         box->pack_start(*hideRejectsCheck_, Gtk::PACK_SHRINK);
 
@@ -3614,8 +3634,8 @@ void FileCatalog::showRejectsPopover ()
         cullFocusScale_ = addScale(M("FILEBROWSER_AUTOCULL_FOCUS"));
         cullExposureScale_ = addScale(M("FILEBROWSER_AUTOCULL_EXPOSURE"));
 
-        auto* runButton = Gtk::manage(new Gtk::Button(M("FILEBROWSER_AUTOCULL_RUN")));
-        runButton->signal_clicked().connect([this]() {
+        cullRunButton_ = Gtk::manage(new Gtk::Button(M("FILEBROWSER_AUTOCULL_RUN")));
+        cullRunButton_->signal_clicked().connect([this]() {
             auto& mutOptions = App::get().mut_options();
             mutOptions.autoCullFocusTolerance =
                 static_cast<int>(cullFocusScale_->get_value() + 0.5);
@@ -3627,7 +3647,14 @@ void FileCatalog::showRejectsPopover ()
                 mutOptions.autoCullFocusTolerance,
                 mutOptions.autoCullExposureTolerance);
         });
-        box->pack_start(*runButton, Gtk::PACK_SHRINK);
+        box->pack_start(*cullRunButton_, Gtk::PACK_SHRINK);
+
+        cullResultsButton_ = Gtk::manage(new Gtk::Button(M("FILEBROWSER_AUTOCULL_LAST")));
+        cullResultsButton_->signal_clicked().connect([this]() {
+            rejectsPopover_->popdown();
+            fileBrowser->showAutoCullResults();
+        });
+        box->pack_start(*cullResultsButton_, Gtk::PACK_SHRINK);
 
         cullUndoButton_ = Gtk::manage(new Gtk::Button(M("FILEBROWSER_AUTOCULL_UNDO")));
         cullUndoButton_->signal_clicked().connect([this]() {
@@ -3641,10 +3668,14 @@ void FileCatalog::showRejectsPopover ()
         box->show_all();
     }
 
-    // Sync current state each time it opens
+    // Keep a single set of controls and undo history for both entry points.
+    rejectsPopover_->set_relative_to(anchor);
+    cullRunButton_->set_sensitive(!fileBrowser->isQuickActionRunning() && !fileBrowser->getEntries().empty());
     hideRejectsCheck_->set_active(options.browserHideRejects);
     cullFocusScale_->set_value(options.autoCullFocusTolerance);
     cullExposureScale_->set_value(options.autoCullExposureTolerance);
+    cullResultsButton_->set_sensitive(
+        fileBrowser->hasAutoCullResults() && !fileBrowser->isQuickActionRunning());
     cullUndoButton_->set_sensitive(
         fileBrowser->hasAutoCullUndo() && !fileBrowser->isQuickActionRunning());
 
@@ -5971,11 +6002,6 @@ bool FileCatalog::handleShortcutKey (GdkEventKey* event)
     bool ctrl = event->state & GDK_CONTROL_MASK;
     bool shift = event->state & GDK_SHIFT_MASK;
     bool alt = event->state & GDK_MOD1_MASK;
-#ifdef __WIN32__
-    bool altgr = event->state & GDK_MOD2_MASK;
-#else
-    bool altgr = event->state & GDK_MOD5_MASK;
-#endif
     modifierKey = event->state;
 
     // GUI Layout
@@ -6008,183 +6034,26 @@ bool FileCatalog::handleShortcutKey (GdkEventKey* event)
         }
     }
 
-#ifdef __WIN32__
+    if (!alt && !shift && (event->keyval == GDK_KEY_Return || event->keyval == GDK_KEY_KP_Enter)
+        && BrowsePath->is_focus()) {
+        FileCatalog::buttonBrowsePathPressed();
+        return true;
+    }
 
-    if (!alt && shift && !altgr) {
-        switch(event->hardware_keycode) {
-        case 0x30:
-            categoryButtonToggled(bUnRanked, false);
+    if (shift || alt) {
+        const int number = steep::shortcut::digit(*event);
+        const auto action = steep::shortcut::photoAction(*event, number);
+        if (action == steep::shortcut::PhotoAction::FilterRank) {
+            categoryButtonToggled(number == 0 ? bUnRanked
+                : number <= 5 ? bRank[number - 1] : bEdited[number - 6], false);
             return true;
-
-        case 0x31:
-            categoryButtonToggled(bRank[0], false);
-            return true;
-
-        case 0x32:
-            categoryButtonToggled(bRank[1], false);
-            return true;
-
-        case 0x33:
-            categoryButtonToggled(bRank[2], false);
-            return true;
-
-        case 0x34:
-            categoryButtonToggled(bRank[3], false);
-            return true;
-
-        case 0x35:
-            categoryButtonToggled(bRank[4], false);
-            return true;
-
-        case 0x36:
-            categoryButtonToggled(bEdited[0], false);
-            return true;
-
-        case 0x37:
-            categoryButtonToggled(bEdited[1], false);
+        }
+        if (action == steep::shortcut::PhotoAction::FilterColor) {
+            categoryButtonToggled(number == 0 ? bUnCLabeled
+                : number <= 5 ? bCLabel[number - 1] : bRecentlySaved[number - 6], false);
             return true;
         }
     }
-
-    if (!alt && !shift) {
-        switch(event->keyval) {
-
-        case GDK_KEY_Return:
-        case GDK_KEY_KP_Enter:
-            if (BrowsePath->is_focus()) {
-                FileCatalog::buttonBrowsePathPressed ();
-                return true;
-            }
-
-            break;
-        }
-    }
-
-    if (alt && !shift) { // shift is reserved for color labeling
-        switch(event->hardware_keycode) {
-        case 0x30:
-            categoryButtonToggled(bUnCLabeled, false);
-            return true;
-
-        case 0x31:
-            categoryButtonToggled(bCLabel[0], false);
-            return true;
-
-        case 0x32:
-            categoryButtonToggled(bCLabel[1], false);
-            return true;
-
-        case 0x33:
-            categoryButtonToggled(bCLabel[2], false);
-            return true;
-
-        case 0x34:
-            categoryButtonToggled(bCLabel[3], false);
-            return true;
-
-        case 0x35:
-            categoryButtonToggled(bCLabel[4], false);
-            return true;
-
-        case 0x36:
-            categoryButtonToggled(bRecentlySaved[0], false);
-            return true;
-
-        case 0x37:
-            categoryButtonToggled(bRecentlySaved[1], false);
-            return true;
-        }
-    }
-
-#else
-
-    if (!alt && shift && !altgr) {
-        switch(event->hardware_keycode) {
-        case 0x13:
-            categoryButtonToggled(bUnRanked, false);
-            return true;
-
-        case 0x0a:
-            categoryButtonToggled(bRank[0], false);
-            return true;
-
-        case 0x0b:
-            categoryButtonToggled(bRank[1], false);
-            return true;
-
-        case 0x0c:
-            categoryButtonToggled(bRank[2], false);
-            return true;
-
-        case 0x0d:
-            categoryButtonToggled(bRank[3], false);
-            return true;
-
-        case 0x0e:
-            categoryButtonToggled(bRank[4], false);
-            return true;
-
-        case 0x0f:
-            categoryButtonToggled(bEdited[0], false);
-            return true;
-
-        case 0x10:
-            categoryButtonToggled(bEdited[1], false);
-            return true;
-        }
-    }
-
-    if (!alt && !shift) {
-        switch(event->keyval) {
-
-        case GDK_KEY_Return:
-        case GDK_KEY_KP_Enter:
-            if (BrowsePath->is_focus()) {
-                FileCatalog::buttonBrowsePathPressed ();
-                return true;
-            }
-
-            break;
-        }
-    }
-
-    if (alt && !shift) { // shift is reserved for color labeling
-        switch(event->hardware_keycode) {
-        case 0x13:
-            categoryButtonToggled(bUnCLabeled, false);
-            return true;
-
-        case 0x0a:
-            categoryButtonToggled(bCLabel[0], false);
-            return true;
-
-        case 0x0b:
-            categoryButtonToggled(bCLabel[1], false);
-            return true;
-
-        case 0x0c:
-            categoryButtonToggled(bCLabel[2], false);
-            return true;
-
-        case 0x0d:
-            categoryButtonToggled(bCLabel[3], false);
-            return true;
-
-        case 0x0e:
-            categoryButtonToggled(bCLabel[4], false);
-            return true;
-
-        case 0x0f:
-            categoryButtonToggled(bRecentlySaved[0], false);
-            return true;
-
-        case 0x10:
-            categoryButtonToggled(bRecentlySaved[1], false);
-            return true;
-        }
-    }
-
-#endif
 
     if (!ctrl && !alt) {
         switch(event->keyval) {

@@ -25,7 +25,14 @@
 
 #include "addsetids.h"
 #include "cachemanager.h"
+#include "backgroundtasks.h"
+#include "rtengine/aimaskstorage.h"
+#include <atomic>
 #include "dirbrowser.h"
+#include "dircleanupwindow.h"
+#include "editorvisibility.h"
+#include "dircleanupcore.h"
+#include <algorithm>
 #include "externaleditorpreferences.h"
 #include "guiutils.h"
 #include "motion.h"
@@ -71,7 +78,7 @@ void placeSpinBox(Gtk::Container* where, Gtk::SpinButton* &spin, const std::stri
 extern Glib::RefPtr<Gtk::CssProvider> cssRT;
 Glib::RefPtr<Gtk::CssProvider> fontcss;
 
-Preferences::Preferences(RTWindow *rtwindow)
+Preferences::Preferences(RTWindow *rtwindow, PreferencesPage initialPage)
     : Gtk::Dialog(M("MAIN_BUTTON_PREFERENCES"), *rtwindow, true)
     , regex(Glib::Regex::create (THEMEREGEXSTR, Glib::RegexCompileFlags::REGEX_CASELESS))
     , splash(nullptr)
@@ -171,13 +178,17 @@ Preferences::Preferences(RTWindow *rtwindow)
     get_action_area()->pack_end(*cancel);
 
     addPage(getGeneralPanel(), M("PREFERENCES_TAB_GENERAL"), "preferences");
+    addPage(getFileBrowserPanel(), M("PREFERENCES_TAB_BROWSER"), "nav-filebrowser");
+    const int placesIndex = int(pageNames.size());
+    addPage(getPlacesPanel(), M("PREFERENCES_TAB_PLACES"), "places-favorites");
     addPage(getImageProcessingPanel(), M("PREFERENCES_TAB_IMPROC"), "exposure");
     addPage(getFavoritesPanel(), M("PREFERENCES_TAB_FAVORITES"), "star");
     addPage(getDynamicProfilePanel(), M("PREFERENCES_TAB_DYNAMICPROFILE"), "profile-user");
-    addPage(getFileBrowserPanel(), M("PREFERENCES_TAB_BROWSER"), "nav-filebrowser");
     addPage(getColorManPanel(), M("PREFERENCES_TAB_COLORMGR"), "gamut-plus");
     addPage(getBatchProcPanel(), M("PREFERENCES_BATCH_PROCESSING"), "nav-queue");
     addPage(getPerformancePanel(), M("PREFERENCES_TAB_PERFORMANCE"), "gears");
+    const int cacheIndex = int(pageNames.size());
+    addPage(getCachePanel(), M("PREFERENCES_TAB_CACHE"), "menu-cache-partial");
     addPage(getAIModelsPanel(), M("PREFERENCES_TAB_AIMODELS"), "mask-ai");
     // Sounds only on Windows and Linux
 #if defined(_WIN32) || defined(__linux__)
@@ -188,18 +199,24 @@ Preferences::Preferences(RTWindow *rtwindow)
             nb->set_visible_child(pageNames[row->get_index()]);
         }
     });
-    sidebar->select_row(*sidebar->get_row_at_index(0));
+
 
     ProfileStore::getInstance()->addListener(this);
 
     fillPreferences();
-
     show_all_children();
+    // Select only after the stack children are visible. A hidden child
+    // cannot become the active page in GTK.
+    const int index = initialPage == PreferencesPage::Places ? placesIndex
+        : initialPage == PreferencesPage::Cache ? cacheIndex : 0;
+    sidebar->select_row(*sidebar->get_row_at_index(index));
+    nb->set_visible_child(pageNames[index]);
 }
 
 
 Preferences::~Preferences()
 {
+    maskUsageTimer_.disconnect();
     ProfileStore::getInstance()->removeListener(this);
     auto& options = App::get().mut_options();
     get_size(options.preferencesWidth, options.preferencesHeight);
@@ -617,6 +634,19 @@ void Preferences::behSetRadioToggled(const Glib::ustring& path)
     behAddSetRadioToggled(path, false);
 }
 
+namespace
+{
+// References point to fields of Preferences::moptions, which is applied
+// only once the user clicks OK.
+Gtk::CheckButton* optionCheck(const char* key, bool& value)
+{
+    auto* button = Gtk::manage(new Gtk::CheckButton(M(key)));
+    button->set_active(value);
+    button->signal_toggled().connect([button, &value]() { value = button->get_active(); });
+    return button;
+}
+}
+
 Gtk::Widget *Preferences::getFavoritesPanel()
 {
     if (!toolLocationPreference) {
@@ -625,7 +655,35 @@ Gtk::Widget *Preferences::getFavoritesPanel()
     if (!swFavorites) {
         swFavorites = Gtk::manage(new Gtk::ScrolledWindow());
         swFavorites->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_NEVER);
-        swFavorites->add(*toolLocationPreference);
+        auto* content = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+        auto* frame = Gtk::manage(new Gtk::Frame(M("TP_PREVIEWSTRIPS_MENU")));
+        auto* grid = Gtk::manage(new Gtk::Grid());
+        grid->set_border_width(8);
+        grid->set_column_spacing(14);
+        grid->set_row_spacing(4);
+        int index = 0;
+        for (const auto* key : steep::editorvisibility::groups) {
+            auto* toggle = Gtk::manage(new Gtk::CheckButton(M(key)));
+            const int bit = 1 << index;
+            toggle->set_active(!(moptions.hiddenPreviewStrips & bit));
+            toggle->signal_toggled().connect([this, toggle, bit]() {
+                if (toggle->get_active()) moptions.hiddenPreviewStrips &= ~bit;
+                else moptions.hiddenPreviewStrips |= bit;
+            });
+            grid->attach(*toggle, index % 3, index / 3, 1, 1);
+            ++index;
+        }
+        frame->add(*grid);
+        content->pack_start(*frame, Gtk::PACK_SHRINK);
+        auto* rating = Gtk::manage(new Gtk::Frame(M("PREFERENCES_RATING_PALETTE")));
+        auto* row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 14));
+        row->set_border_width(8);
+        row->pack_start(*optionCheck("FILEBROWSER_RATINGPALETTE_STARS", moptions.filmstripRatingStars), Gtk::PACK_SHRINK);
+        row->pack_start(*optionCheck("FILEBROWSER_RATINGPALETTE_LABELS", moptions.filmstripRatingLabels), Gtk::PACK_SHRINK);
+        rating->add(*row);
+        content->pack_start(*rating, Gtk::PACK_SHRINK);
+        content->pack_start(*toolLocationPreference, Gtk::PACK_EXPAND_WIDGET);
+        swFavorites->add(*content);
     }
     return swFavorites;
 }
@@ -1289,8 +1347,6 @@ Gtk::Widget* Preferences::getGeneralPanel()
     workflowGrid->attach_next_to(*curveBBoxPosL, *flayoutlab, Gtk::POS_BOTTOM, 1, 1);
     workflowGrid->attach_next_to(*curveBBoxPosC, *editorLayout, Gtk::POS_BOTTOM, 1, 1);
 
-    curveBBoxPosS = Gtk::manage(new Gtk::ComboBoxText());
-    setExpandAlignProperties(curveBBoxPosS, true, false, Gtk::ALIGN_FILL, Gtk::ALIGN_BASELINE);
 
     // Filmstrip belongs with the other editor-layout settings, not under
     // File Browser: it is part of the editor, and nobody looks for it there.
@@ -1667,6 +1723,239 @@ Gtk::Widget* Preferences::getGeneralPanel()
     return swGeneral;
 }
 
+// Edit the dialog's copy only. Cancel leaves the live browser and cleanup
+// rules untouched. No directory enumeration is needed to build this page.
+Gtk::Widget* Preferences::getPlacesPanel()
+{
+    auto* scroll = Gtk::manage(new Gtk::ScrolledWindow());
+    scroll->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+    auto* body = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 8));
+    scroll->add(*body);
+    const auto group = [body](const char* key) {
+        auto* frame = Gtk::manage(new Gtk::Frame(M(key)));
+        auto* grid = Gtk::manage(new Gtk::Grid());
+        grid->set_column_spacing(12);
+        grid->set_row_spacing(6);
+        grid->set_border_width(8);
+        frame->add(*grid);
+        body->pack_start(*frame, Gtk::PACK_SHRINK);
+        return grid;
+    };
+    auto* tree = group("DIRBROWSER_FOLDERS");
+    auto* order = Gtk::manage(new Gtk::ComboBoxText());
+    for (const auto* key : {"DIRBROWSER_ORDER_NAME", "DIRBROWSER_ORDER_NEWEST", "DIRBROWSER_ORDER_OLDEST"}) {
+        order->append(M(key));
+    }
+    order->set_active(moptions.folderOrder);
+    order->signal_changed().connect([this, order]() {
+        moptions.folderOrder = std::max(0, order->get_active_row_number());
+    });
+    tree->attach(*Gtk::manage(new Gtk::Label(M("DIRBROWSER_ORDER"), Gtk::ALIGN_START)), 0, 0, 1, 1);
+    tree->attach(*order, 1, 0, 1, 1);
+    auto* width = Gtk::manage(new Gtk::SpinButton());
+    width->set_range(200, 700);
+    width->set_increments(10, 50);
+    width->set_value(moptions.dirBrowserWidth);
+    width->signal_value_changed().connect([this, width]() { moptions.dirBrowserWidth = width->get_value_as_int(); });
+    tree->attach(*Gtk::manage(new Gtk::Label(M("DIRBROWSER_SIDEBAR_WIDTH"), Gtk::ALIGN_START)), 2, 0, 1, 1);
+    tree->attach(*width, 3, 0, 1, 1);
+    tree->attach(*optionCheck("FILEBROWSER_TITLE_FULLPATH", moptions.browserTitleShowFullPath), 0, 1, 2, 1);
+
+    auto* details = group("PREFERENCES_FOLDER_DETAILS");
+    details->attach(*optionCheck("DIRBROWSER_SHOW_COUNT", moptions.folderShowCount), 0, 0, 1, 1);
+    details->attach(*optionCheck("DIRBROWSER_SHOW_STARS", moptions.folderShowStars), 1, 0, 1, 1);
+    details->attach(*optionCheck("DIRBROWSER_SHOW_FLAGS", moptions.folderShowFlags), 2, 0, 1, 1);
+    details->attach(*optionCheck("DIRBROWSER_SHOW_REJECTS", moptions.folderShowRejects), 3, 0, 1, 1);
+    details->attach(*optionCheck("DIRBROWSER_SHOW_LABELS", moptions.folderShowLabels), 4, 0, 1, 1);
+
+    auto* previews = group("PREFERENCES_FOLDERPREVIEWS");
+    folderPreviewsCB = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_SHOW_PREVIEWS")));
+    folderPreviewsCB->set_tooltip_text(M("PREFERENCES_FOLDERPREVIEWS_TOOLTIP"));
+    previews->attach(*folderPreviewsCB, 0, 0, 1, 1);
+    auto* controls = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+    folderPreviewCountSB = Gtk::manage(new Gtk::SpinButton());
+    folderPreviewCountSB->set_increments(1, 1);
+    folderPreviewCountSB->set_range(1, 5);
+    auto* size = Gtk::manage(new Gtk::ComboBoxText());
+    for (const auto* name : {"S", "M", "L", "XL"}) size->append(name);
+    size->set_active(moptions.folderPreviewSize);
+    size->signal_changed().connect([this, size]() {
+        moptions.folderPreviewSize = std::max(0, size->get_active_row_number());
+    });
+    controls->pack_start(*Gtk::manage(new Gtk::Label(M("DIRBROWSER_PREVIEWS_SIZE"))), Gtk::PACK_SHRINK);
+    controls->pack_start(*size, Gtk::PACK_SHRINK);
+    controls->pack_start(*Gtk::manage(new Gtk::Label(M("PREFERENCES_FOLDERPREVIEWS_COUNT"))), Gtk::PACK_SHRINK);
+    controls->pack_start(*folderPreviewCountSB, Gtk::PACK_SHRINK);
+    controls->pack_start(*optionCheck("DIRBROWSER_PREVIEWS_PREFERRATED", moptions.folderPreviewsPreferRated), Gtk::PACK_SHRINK);
+    controls->set_sensitive(moptions.folderPreviews);
+    folderPreviewsCB->signal_toggled().connect([this, controls]() {
+        controls->set_sensitive(folderPreviewsCB->get_active());
+    });
+    previews->attach(*controls, 0, 1, 1, 1);
+
+    // Use a bounded selector even with many starred or offline paths. Keep
+    // the stored IDs, including volume prefixes, separate from display text.
+    using Paths = std::vector<Glib::ustring>;
+    enum class Kind { Starred, Hidden, Preferred };
+    const auto pathRow = [this](Gtk::Grid* grid, int row, const char* label, Paths& paths,
+                                const char* removeKey, Kind kind) {
+        const bool hidden = kind == Kind::Hidden;
+        auto* list = Gtk::manage(new Gtk::ComboBoxText());
+        list->set_hexpand(true);
+        for (auto* renderer : list->get_cells()) {
+            if (auto* text = dynamic_cast<Gtk::CellRendererText*>(renderer)) {
+                text->property_ellipsize() = Pango::ELLIPSIZE_MIDDLE;
+                text->property_max_width_chars() = 44;
+            }
+        }
+        auto* remove = Gtk::manage(new Gtk::Button(M(removeKey)));
+        const auto refresh = [list, remove, &paths, hidden]() {
+            list->remove_all();
+            for (const auto& path : paths) {
+                const auto sep = path.find(':');
+                list->append(hidden && sep != Glib::ustring::npos ? path.substr(sep + 1) : path);
+            }
+            if (paths.empty()) list->append(M("PREFERENCES_NONE_SAVED"));
+            list->set_active(paths.empty() ? 0 : int(paths.size()) - 1);
+            list->set_sensitive(!paths.empty());
+            remove->set_sensitive(!paths.empty());
+        };
+        list->signal_changed().connect([list]() { list->set_tooltip_text(list->get_active_text()); });
+        remove->signal_clicked().connect([list, &paths, refresh]() {
+            const int index = list->get_active_row_number();
+            if (index >= 0 && size_t(index) < paths.size()) {
+                paths.erase(paths.begin() + index);
+                refresh();
+            }
+        });
+        grid->attach(*Gtk::manage(new Gtk::Label(M(label), Gtk::ALIGN_START)), 0, row, 1, 1);
+        grid->attach(*list, 1, row, 1, 1);
+        grid->attach(*remove, 2, row, 1, 1);
+        if (!hidden) {
+            auto* add = Gtk::manage(new Gtk::Button(M("PREFERENCES_ADD_FOLDER")));
+            add->signal_clicked().connect([this, &paths, refresh, kind]() {
+                const auto folder = DirBrowser::chooseFolder(*this).raw();
+                if (folder.empty()) return;
+                const bool cleanup = kind == Kind::Preferred;
+                const auto found = std::find_if(paths.begin(), paths.end(), [&](const Glib::ustring& p) {
+                    return cleanup ? dircleanup::lowerAscii(p.raw()) == dircleanup::lowerAscii(folder)
+                                   : Gio::File::create_for_path(p)->equal(Gio::File::create_for_path(folder));
+                });
+                if (found != paths.end()) {
+                    if (!cleanup) return;
+                    paths.erase(found);
+                }
+                paths.push_back(folder);
+                refresh();
+            });
+            grid->attach(*add, 3, row, 1, 1);
+        }
+        refresh();
+    };
+    auto* places = group("MAIN_FRAME_PLACES");
+    pathRow(places, 0, "PREFERENCES_STARRED_FOLDERS", moptions.favoriteDirs, "MAIN_FRAME_PLACES_DEL", Kind::Starred);
+    pathRow(places, 1, "MAIN_FRAME_PLACES_HIDDEN_DRIVES", moptions.hiddenDriveRoots, "PREFERENCES_RESTORE", Kind::Hidden);
+
+    auto* rules = group("DIRCLEANUP_TITLE");
+    pathRow(rules, 0, "PREFERENCES_PREFERRED_EDITS", moptions.cleanupPreferFolders, "DIRCLEANUP_CLEARPREF", Kind::Preferred);
+    auto* hint = Gtk::manage(new Gtk::Label(M("PREFERENCES_CLEANUP_HINT"), Gtk::ALIGN_START));
+    hint->set_line_wrap(true);
+    hint->set_max_width_chars(76);
+    hint->get_style_context()->add_class("dim-label");
+    rules->attach(*hint, 0, 1, 4, 1);
+    return scroll;
+}
+
+Gtk::Widget* Preferences::getCachePanel()
+{
+    // Cache
+
+    Gtk::Frame* frc = Gtk::manage (new Gtk::Frame(M("PREFERENCES_CACHEOPTS")));
+    Gtk::Box* vbc = Gtk::manage (new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
+    frc->add(*vbc);
+
+    Gtk::Grid* cacheGrid = Gtk::manage(new Gtk::Grid());
+    cacheGrid->get_style_context()->add_class("grid-spacing");
+    setExpandAlignProperties(cacheGrid, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
+
+    Gtk::Label* maxThumbHeightLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHETHUMBHEIGHT")));
+    setExpandAlignProperties(maxThumbHeightLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
+    maxThumbHeightSB = Gtk::manage (new Gtk::SpinButton());
+    maxThumbHeightSB->set_digits (0);
+    maxThumbHeightSB->set_increments (1, 10);
+    maxThumbHeightSB->set_range (40, 800);
+
+    Gtk::Label* maxCacheEntriesLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHEMAXENTRIES")));
+    setExpandAlignProperties(maxCacheEntriesLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
+    maxCacheEntriesSB = Gtk::manage (new Gtk::SpinButton());
+    maxCacheEntriesSB->set_digits (0);
+    maxCacheEntriesSB->set_increments (1, 10);
+    maxCacheEntriesSB->set_range (10, 100000);
+
+    // Separation is needed so that a button is not accidentally clicked when one wanted
+    // to click a spinbox. Ideally, the separation wouldn't require attaching a widget, but how?
+    Gtk::Separator *cacheSeparator = Gtk::manage (new Gtk::Separator(Gtk::ORIENTATION_HORIZONTAL));
+    cacheSeparator->get_style_context()->add_class("grid-row-separator");
+
+    Gtk::Label* clearThumbsLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHECLEAR_ALLBUTPROFILES")));
+    setExpandAlignProperties(clearThumbsLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
+    Gtk::Button* clearThumbsBtn = Gtk::manage (new Gtk::Button(M("PREFERENCES_CACHECLEAR")));
+
+    Gtk::Label* clearProfilesLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHECLEAR_ONLYPROFILES")));
+    setExpandAlignProperties(clearProfilesLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
+    Gtk::Button* clearProfilesBtn = Gtk::manage (new Gtk::Button(M("PREFERENCES_CACHECLEAR")));
+
+    Gtk::Label* clearAllLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHECLEAR_ALL")));
+    setExpandAlignProperties(clearAllLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
+    Gtk::Button* clearAllBtn = Gtk::manage (new Gtk::Button(M("PREFERENCES_CACHECLEAR")));
+
+    cacheGrid->attach (*maxThumbHeightLbl, 0, 0, 1, 1);
+    cacheGrid->attach (*maxThumbHeightSB, 1, 0, 1, 1);
+    cacheGrid->attach (*maxCacheEntriesLbl, 0, 1, 1, 1);
+    cacheGrid->attach (*maxCacheEntriesSB, 1, 1, 1, 1);
+    cacheGrid->attach (*cacheSeparator, 0, 2, 2, 1);
+    cacheGrid->attach (*clearThumbsLbl, 0, 3, 1, 1);
+    cacheGrid->attach (*clearThumbsBtn, 1, 3, 1, 1);
+    if (moptions.saveParamsCache) {
+        cacheGrid->attach (*clearProfilesLbl, 0, 4, 1, 1);
+        cacheGrid->attach (*clearProfilesBtn, 1, 4, 1, 1);
+        cacheGrid->attach (*clearAllLbl, 0, 5, 1, 1);
+        cacheGrid->attach (*clearAllBtn, 1, 5, 1, 1);
+    }
+
+    maskLimit_ = Gtk::manage(new Gtk::SpinButton());
+    maskLimit_->set_range(0, 1048576);
+    maskLimit_->set_increments(128, 1024);
+    maskLimit_->set_digits(0);
+    maskUsage_ = Gtk::manage(new Gtk::Label());
+    auto* clearMasks = Gtk::manage(new Gtk::Button(M("PREFERENCES_MASK_CLEAR")));
+    clearMasks->signal_clicked().connect([this]() { refreshMaskUsage(true); });
+    cacheGrid->attach(*Gtk::manage(new Gtk::Label(M("PREFERENCES_MASK_LIMIT"))), 0, 6, 1, 1);
+    cacheGrid->attach(*maskLimit_, 1, 6, 1, 1);
+    cacheGrid->attach(*maskUsage_, 0, 7, 1, 1);
+    cacheGrid->attach(*clearMasks, 1, 7, 1, 1);
+    maskUsage_->signal_map().connect([this]() { refreshMaskUsage(false); });
+    vbc->pack_start (*cacheGrid, Gtk::PACK_SHRINK, 4);
+
+    Gtk::Label* clearSafetyLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHECLEAR_SAFETY")));
+    setExpandAlignProperties(clearSafetyLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_START);
+    clearSafetyLbl->set_line_wrap(true);
+    vbc->pack_start(*clearSafetyLbl, Gtk::PACK_SHRINK, 4);
+
+    clearThumbsBtn->signal_clicked().connect ( sigc::mem_fun (*this, &Preferences::clearThumbImagesPressed) );
+    if (moptions.saveParamsCache) {
+        clearProfilesBtn->signal_clicked().connect(sigc::mem_fun(*this, &Preferences::clearProfilesPressed));
+        clearAllBtn->signal_clicked().connect(sigc::mem_fun(*this, &Preferences::clearAllPressed));
+    }
+
+    auto* scroll = Gtk::manage(new Gtk::ScrolledWindow());
+    scroll->set_policy(Gtk::POLICY_AUTOMATIC, Gtk::POLICY_AUTOMATIC);
+    auto* box = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
+    box->pack_start(*frc, Gtk::PACK_SHRINK);
+    scroll->add(*box);
+    return scroll;
+}
+
 Gtk::Widget* Preferences::getFileBrowserPanel()
 {
     swFileBrowser = Gtk::manage(new Gtk::ScrolledWindow());
@@ -1732,6 +2021,14 @@ Gtk::Widget* Preferences::getFileBrowserPanel()
     vbro->pack_start(*sameThumbSize, Gtk::PACK_SHRINK, 0);
     vbro->pack_start(*ckbInternalThumbIfUntouched, Gtk::PACK_SHRINK, 0);
 
+    auto* upgrade = optionCheck("PREFERENCES_PROCESSED_RAW", moptions.processedRawPreviews);
+    upgrade->set_margin_start(20);
+    ckbInternalThumbIfUntouched->signal_toggled().connect([this, upgrade]() {
+        upgrade->set_sensitive(ckbInternalThumbIfUntouched->get_active());
+    });
+    upgrade->set_sensitive(moptions.internalThumbIfUntouched);
+    vbro->pack_start(*upgrade, Gtk::PACK_SHRINK);
+
     Gtk::Box* hbThumbSizes = Gtk::manage(new Gtk::Box());
     Gtk::Label* labFilmstripThumb = Gtk::manage(new Gtk::Label(M("PREFERENCES_FILMSTRIP_THUMB_SIZE"), Gtk::ALIGN_START));
     filmstripThumbSizeSB = Gtk::manage(new Gtk::SpinButton());
@@ -1752,22 +2049,11 @@ Gtk::Widget* Preferences::getFileBrowserPanel()
     thumbnailRankColorMode = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_THUMBNAIL_RANK_COLOR_MODE")));
     vbro->pack_start(*thumbnailRankColorMode, Gtk::PACK_SHRINK, 0);
 
-    Gtk::Box* hbFolderPreviews = Gtk::manage(new Gtk::Box());
-    folderPreviewsCB = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_FOLDERPREVIEWS")));
-    folderPreviewsCB->set_tooltip_text(M("PREFERENCES_FOLDERPREVIEWS_TOOLTIP"));
-    folderPreviewCountSB = Gtk::manage(new Gtk::SpinButton());
-    folderPreviewCountSB->set_digits(0);
-    folderPreviewCountSB->set_increments(1, 1);
-    folderPreviewCountSB->set_range(1, 5);
-    Gtk::Label* labFolderPreviewCount = Gtk::manage(new Gtk::Label(M("PREFERENCES_FOLDERPREVIEWS_COUNT"), Gtk::ALIGN_START));
-    hbFolderPreviews->pack_start(*folderPreviewsCB, Gtk::PACK_SHRINK, 0);
-    hbFolderPreviews->pack_start(*labFolderPreviewCount, Gtk::PACK_SHRINK, 8);
-    hbFolderPreviews->pack_start(*folderPreviewCountSB, Gtk::PACK_SHRINK, 0);
-    folderPreviewsCB->signal_toggled().connect([this, labFolderPreviewCount]() {
-        labFolderPreviewCount->set_sensitive(folderPreviewsCB->get_active());
-        folderPreviewCountSB->set_sensitive(folderPreviewsCB->get_active());
-    });
-    vbro->pack_start(*hbFolderPreviews, Gtk::PACK_SHRINK, 0);
+    auto* hideRejects = optionCheck("FILEBROWSER_HIDEREJECTS", moptions.browserHideRejects);
+    hideRejects->set_tooltip_text(M("FILEBROWSER_HIDEREJECTSHINT"));
+    vbro->pack_start(*hideRejects, Gtk::PACK_SHRINK);
+    vbro->pack_start(*optionCheck("PREFERENCES_CONFIRM_DELETE", moptions.confirmDeleteFiles), Gtk::PACK_SHRINK);
+    vbro->pack_start(*optionCheck("PREFERENCES_CONFIRM_SCAN", moptions.showGlobalScopeUnfilteredWarning), Gtk::PACK_SHRINK);
 
     groupByFolderCB = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_GROUPBYFOLDER")));
     groupByFolderCB->set_tooltip_text(M("PREFERENCES_GROUPBYFOLDER_TOOLTIP"));
@@ -1814,20 +2100,13 @@ Gtk::Widget* Preferences::getFileBrowserPanel()
     menuGrid->get_style_context()->add_class("grid-spacing");
     setExpandAlignProperties(menuGrid, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
 
-    ckbmenuGroupRank = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_MENUGROUPRANK")));
-    setExpandAlignProperties(ckbmenuGroupRank, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
-    ckbmenuGroupLabel = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_MENUGROUPLABEL")));
     ckbmenuGroupFileOperations = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_MENUGROUPFILEOPERATIONS")));
     setExpandAlignProperties(ckbmenuGroupFileOperations, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
-    ckbmenuGroupProfileOperations = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_MENUGROUPPROFILEOPERATIONS")));
     ckbmenuGroupExtProg = Gtk::manage(new Gtk::CheckButton(M("PREFERENCES_MENUGROUPEXTPROGS")));
 
 
-    menuGrid->attach (*ckbmenuGroupRank, 0, 0, 1, 1);
-    menuGrid->attach (*ckbmenuGroupLabel, 1, 0, 1, 1);
-    menuGrid->attach (*ckbmenuGroupFileOperations, 0, 1, 1, 1);
-    menuGrid->attach (*ckbmenuGroupProfileOperations, 1, 1, 1, 1);
-    menuGrid->attach (*ckbmenuGroupExtProg, 0, 2, 1, 1);
+    menuGrid->attach (*ckbmenuGroupFileOperations, 0, 0, 1, 1);
+    menuGrid->attach (*ckbmenuGroupExtProg, 0, 1, 1, 1);
 
     frmnu->add (*menuGrid);
 
@@ -1879,74 +2158,27 @@ Gtk::Widget* Preferences::getFileBrowserPanel()
 
     fre->add(*vbre);
 
-    // Cache
-
-    Gtk::Frame* frc = Gtk::manage (new Gtk::Frame(M("PREFERENCES_CACHEOPTS")));
-    Gtk::Box* vbc = Gtk::manage (new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
-    frc->add(*vbc);
-
-    Gtk::Grid* cacheGrid = Gtk::manage(new Gtk::Grid());
-    cacheGrid->get_style_context()->add_class("grid-spacing");
-    setExpandAlignProperties(cacheGrid, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
-
-    Gtk::Label* maxThumbHeightLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHETHUMBHEIGHT")));
-    setExpandAlignProperties(maxThumbHeightLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
-    maxThumbHeightSB = Gtk::manage (new Gtk::SpinButton());
-    maxThumbHeightSB->set_digits (0);
-    maxThumbHeightSB->set_increments (1, 10);
-    maxThumbHeightSB->set_range (40, 800);
-
-    Gtk::Label* maxCacheEntriesLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHEMAXENTRIES")));
-    setExpandAlignProperties(maxCacheEntriesLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
-    maxCacheEntriesSB = Gtk::manage (new Gtk::SpinButton());
-    maxCacheEntriesSB->set_digits (0);
-    maxCacheEntriesSB->set_increments (1, 10);
-    maxCacheEntriesSB->set_range (10, 100000);
-
-    // Separation is needed so that a button is not accidentally clicked when one wanted
-    // to click a spinbox. Ideally, the separation wouldn't require attaching a widget, but how?
-    Gtk::Separator *cacheSeparator = Gtk::manage (new Gtk::Separator(Gtk::ORIENTATION_HORIZONTAL));
-    cacheSeparator->get_style_context()->add_class("grid-row-separator");
-
-    Gtk::Label* clearThumbsLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHECLEAR_ALLBUTPROFILES")));
-    setExpandAlignProperties(clearThumbsLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
-    Gtk::Button* clearThumbsBtn = Gtk::manage (new Gtk::Button(M("PREFERENCES_CACHECLEAR")));
-
-    Gtk::Label* clearProfilesLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHECLEAR_ONLYPROFILES")));
-    setExpandAlignProperties(clearProfilesLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
-    Gtk::Button* clearProfilesBtn = Gtk::manage (new Gtk::Button(M("PREFERENCES_CACHECLEAR")));
-
-    Gtk::Label* clearAllLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHECLEAR_ALL")));
-    setExpandAlignProperties(clearAllLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
-    Gtk::Button* clearAllBtn = Gtk::manage (new Gtk::Button(M("PREFERENCES_CACHECLEAR")));
-
-    cacheGrid->attach (*maxThumbHeightLbl, 0, 0, 1, 1);
-    cacheGrid->attach (*maxThumbHeightSB, 1, 0, 1, 1);
-    cacheGrid->attach (*maxCacheEntriesLbl, 0, 1, 1, 1);
-    cacheGrid->attach (*maxCacheEntriesSB, 1, 1, 1, 1);
-    cacheGrid->attach (*cacheSeparator, 0, 2, 2, 1);
-    cacheGrid->attach (*clearThumbsLbl, 0, 3, 1, 1);
-    cacheGrid->attach (*clearThumbsBtn, 1, 3, 1, 1);
-    if (moptions.saveParamsCache) {
-        cacheGrid->attach (*clearProfilesLbl, 0, 4, 1, 1);
-        cacheGrid->attach (*clearProfilesBtn, 1, 4, 1, 1);
-        cacheGrid->attach (*clearAllLbl, 0, 5, 1, 1);
-        cacheGrid->attach (*clearAllBtn, 1, 5, 1, 1);
-    }
-
-    vbc->pack_start (*cacheGrid, Gtk::PACK_SHRINK, 4);
-
-    Gtk::Label* clearSafetyLbl = Gtk::manage (new Gtk::Label(M("PREFERENCES_CACHECLEAR_SAFETY")));
-    setExpandAlignProperties(clearSafetyLbl, false, false, Gtk::ALIGN_START, Gtk::ALIGN_START);
-    clearSafetyLbl->set_line_wrap(true);
-    vbc->pack_start(*clearSafetyLbl, Gtk::PACK_SHRINK, 4);
-
     Gtk::Box* hb6 = Gtk::manage(new Gtk::Box());
     Gtk::Box* vb6 = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
 
     vb6->pack_start(*fro);
+    auto* culling = Gtk::manage(new Gtk::Frame(M("FILEBROWSER_AUTOCULL")));
+    auto* thresholds = Gtk::manage(new Gtk::Grid());
+    thresholds->get_style_context()->add_class("grid-spacing");
+    const auto addTolerance = [thresholds](const char* key, int& value, int row) {
+        auto* spin = Gtk::manage(new Gtk::SpinButton());
+        spin->set_range(0, 100);
+        spin->set_increments(1, 10);
+        spin->set_value(value);
+        spin->signal_value_changed().connect([spin, &value]() { value = spin->get_value_as_int(); });
+        thresholds->attach(*Gtk::manage(new Gtk::Label(M(key), Gtk::ALIGN_START)), 0, row, 1, 1);
+        thresholds->attach(*spin, 1, row, 1, 1);
+    };
+    addTolerance("FILEBROWSER_AUTOCULL_FOCUS", moptions.autoCullFocusTolerance, 0);
+    addTolerance("FILEBROWSER_AUTOCULL_EXPOSURE", moptions.autoCullExposureTolerance, 1);
+    culling->add(*thresholds);
+    vb6->pack_start(*culling, Gtk::PACK_SHRINK);
     vb6->pack_start(*frmnu);
-    vb6->pack_end(*frc);
     hb6->pack_start(*vb6);
     hb6->pack_start(*fre);
     hb6->set_spacing(4);
@@ -1960,12 +2192,6 @@ Gtk::Widget* Preferences::getFileBrowserPanel()
     delExt->signal_clicked().connect(sigc::mem_fun(*this, &Preferences::delExtPressed));
     moveExtUp->signal_clicked().connect(sigc::mem_fun(*this, &Preferences::moveExtUpPressed));
     moveExtDown->signal_clicked().connect(sigc::mem_fun(*this, &Preferences::moveExtDownPressed));
-
-    clearThumbsBtn->signal_clicked().connect ( sigc::mem_fun (*this, &Preferences::clearThumbImagesPressed) );
-    if (moptions.saveParamsCache) {
-        clearProfilesBtn->signal_clicked().connect(sigc::mem_fun(*this, &Preferences::clearProfilesPressed));
-        clearAllBtn->signal_clicked().connect(sigc::mem_fun(*this, &Preferences::clearAllPressed));
-    }
 
     swFileBrowser->add(*vbFileBrowser);
     return swFileBrowser;
@@ -2125,10 +2351,7 @@ void Preferences::storePreferences()
     moptions.fbShowDateTime = showDateTime->get_active();
     moptions.fbShowBasicExif = showBasicExif->get_active();
     moptions.fbShowExpComp = showExpComp->get_active();
-    moptions.menuGroupRank = ckbmenuGroupRank->get_active();
-    moptions.menuGroupLabel = ckbmenuGroupLabel->get_active();
     moptions.menuGroupFileOperations = ckbmenuGroupFileOperations->get_active();
-    moptions.menuGroupProfileOperations = ckbmenuGroupProfileOperations->get_active();
     moptions.menuGroupExtProg = ckbmenuGroupExtProg->get_active();
     moptions.highlightThreshold = (int)hlThresh->get_value();
     moptions.shadowThreshold = (int)shThresh->get_value();
@@ -2275,6 +2498,17 @@ void Preferences::storePreferences()
     moptions.maxRecentFolders = (int)maxRecentFolders->get_value();
     moptions.maxThumbnailHeight = (int)maxThumbHeightSB->get_value ();
     moptions.maxCacheEntries = (int)maxCacheEntriesSB->get_value ();
+    const auto maskDir = moptions.rtSettings.aiMaskCacheDir.raw();
+    const auto limit = static_cast<unsigned>(maskLimit_->get_value_as_int());
+    if (limit != steep::maskstorage::limitMiB(maskDir)) {
+        if (steep::maskstorage::setLimit(maskDir, limit)) {
+            steep::runBackground([maskDir]() {
+                steep::maskstorage::maintain(maskDir, steep::maskstorage::Action::Prune);
+            });
+        } else {
+            Gtk::MessageDialog(*this, M("PREFERENCES_MASK_ERROR"), false, Gtk::MESSAGE_ERROR).run();
+        }
+    }
     moptions.overlayedFileNames = overlayedFileNames->get_active();
     moptions.adjusterPillScale = pillScaleSB->get_value();
     moptions.filmStripOverlayedFileNames = filmStripOverlayedFileNames->get_active();
@@ -2491,10 +2725,7 @@ void Preferences::fillPreferences()
     showDateTime->set_active(moptions.fbShowDateTime);
     showBasicExif->set_active(moptions.fbShowBasicExif);
     showExpComp->set_active(moptions.fbShowExpComp);
-    ckbmenuGroupRank->set_active(moptions.menuGroupRank);
-    ckbmenuGroupLabel->set_active(moptions.menuGroupLabel);
     ckbmenuGroupFileOperations->set_active(moptions.menuGroupFileOperations);
-    ckbmenuGroupProfileOperations->set_active(moptions.menuGroupProfileOperations);
     ckbmenuGroupExtProg->set_active(moptions.menuGroupExtProg);
 
     hlThresh->set_value(moptions.highlightThreshold);
@@ -2547,6 +2778,7 @@ void Preferences::fillPreferences()
     maxRecentFolders->set_value(moptions.maxRecentFolders);
     maxThumbHeightSB->set_value (moptions.maxThumbnailHeight);
     maxCacheEntriesSB->set_value (moptions.maxCacheEntries);
+    maskLimit_->set_value(steep::maskstorage::limitMiB(moptions.rtSettings.aiMaskCacheDir.raw()));
     overlayedFileNames->set_active(moptions.overlayedFileNames);
     pillScaleSB->set_value(moptions.adjusterPillScale);
     filmStripOverlayedFileNames->set_active(moptions.filmStripOverlayedFileNames);
@@ -2721,6 +2953,24 @@ void Preferences::okPressed()
 {
     auto& options = App::get().mut_options();
     storePreferences();
+    const bool stripsChanged = options.hiddenPreviewStrips != moptions.hiddenPreviewStrips;
+    const bool paletteChanged = options.filmstripRatingStars != moptions.filmstripRatingStars
+        || options.filmstripRatingLabels != moptions.filmstripRatingLabels;
+    const bool previewsChanged = options.folderPreviews != moptions.folderPreviews
+        || options.folderPreviewCount != moptions.folderPreviewCount
+        || options.folderPreviewSize != moptions.folderPreviewSize
+        || options.folderPreviewsPreferRated != moptions.folderPreviewsPreferRated;
+    const bool resort = options.folderOrder != moptions.folderOrder;
+    const bool placesChanged = options.hiddenDriveRoots != moptions.hiddenDriveRoots
+        || options.favoriteDirs != moptions.favoriteDirs;
+    const bool layoutChanged = resort || placesChanged
+        || options.folderShowCount != moptions.folderShowCount
+        || options.folderShowStars != moptions.folderShowStars
+        || options.folderShowFlags != moptions.folderShowFlags
+        || options.folderShowRejects != moptions.folderShowRejects
+        || options.folderShowLabels != moptions.folderShowLabels;
+    const bool widthChanged = options.dirBrowserWidth != moptions.dirBrowserWidth;
+    const bool cleanupChanged = options.cleanupPreferFolders != moptions.cleanupPreferFolders;
     workflowUpdate();
     options.copyFrom(&moptions);
     options.filterOutParsedExtensions();
@@ -2737,7 +2987,15 @@ void Preferences::okPressed()
     }
 
     dynProfilePanel->save();
-    DirBrowser::previewSettingsChanged().emit();
+    // A badge, sort or unrelated settings change should not discard
+    // every folder's preview strip and start a new disk scan.
+    if (stripsChanged) steep::editorvisibility::stripsChanged().emit();
+    if (paletteChanged) steep::editorvisibility::paletteChanged().emit();
+    if (placesChanged) DirBrowser::favoritesChanged().emit();
+    if (layoutChanged) DirBrowser::folderLayoutChanged().emit(resort);
+    if (widthChanged) DirBrowser::sidebarWidthRequested().emit(options.dirBrowserWidth);
+    if (previewsChanged) DirBrowser::previewSettingsChanged().emit();
+    if (cleanupChanged) DirCleanupWindow::preferencesChanged();
     hide();
 }
 
@@ -3183,10 +3441,25 @@ void Preferences::moveExtDownPressed()
     }
 }
 
+namespace
+{
+// Cache-only presets can be the sole copy of an edit. Keep destructive
+// commands out of the Steep menu and identify the scope before clearing.
+bool confirmPresetRemoval(Gtk::Window& parent, const char* question)
+{
+    Gtk::MessageDialog dialog(parent, M(question), false, Gtk::MESSAGE_WARNING, Gtk::BUTTONS_NONE, true);
+    dialog.set_secondary_text(M("PREFERENCES_CACHE_PRESET_WARNING"));
+    dialog.add_button(M("GENERAL_CANCEL"), Gtk::RESPONSE_CANCEL);
+    auto* clear = dialog.add_button(M("PREFERENCES_CACHECLEAR"), Gtk::RESPONSE_OK);
+    clear->get_style_context()->add_class("destructive-action");
+    dialog.set_default_response(Gtk::RESPONSE_CANCEL);
+    return dialog.run() == Gtk::RESPONSE_OK;
+}
+}
+
 void Preferences::clearProfilesPressed()
 {
-
-    cacheMgr->clearProfiles();
+    if (confirmPresetRemoval(*this, "PREFERENCES_CLEAR_PRESETS")) cacheMgr->clearProfiles();
 }
 
 
@@ -3196,10 +3469,31 @@ void Preferences::clearThumbImagesPressed()
     cacheMgr->clearImages();
 }
 
+void Preferences::refreshMaskUsage(bool clear)
+{
+    const auto dir = moptions.rtSettings.aiMaskCacheDir.raw();
+    auto result = std::make_shared<std::atomic<long long>>(-1);
+    maskUsageTimer_.disconnect();
+    maskUsage_->set_text("...");
+    steep::runBackground([dir, clear, result]() {
+        using namespace steep::maskstorage;
+        *result = maintain(dir, clear ? Action::Clear : Action::Inspect);
+    });
+    maskUsageTimer_ = Glib::signal_timeout().connect([this, result]() {
+        const auto bytes = result->load();
+        if (bytes < 0) {
+            return true;
+        }
+        auto* size = g_format_size_full(bytes, G_FORMAT_SIZE_IEC_UNITS);
+        maskUsage_->set_text(Glib::ustring::compose(M("PREFERENCES_MASK_USAGE"), size));
+        g_free(size);
+        return false;
+    }, 150);
+}
+
 void Preferences::clearAllPressed()
 {
-
-    cacheMgr->clearAll();
+    if (confirmPresetRemoval(*this, "PREFERENCES_CLEAR_ALL")) cacheMgr->clearAll();
 }
 
 void Preferences::darkFrameChanged()

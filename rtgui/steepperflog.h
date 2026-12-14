@@ -9,7 +9,7 @@
 #pragma once
 
 // Diagnostic trace shared by the file browser and the Auto Edit pipeline.
-// Enabled by setting STEEP_FILESEL_LOG; writes to %USERPROFILE%\steep-fileSel.log.
+// STEEP_FILESEL_LOG enables steep-fileSel.log in the home directory.
 // Both live behind one sink so an Auto Edit trace and the browser timings it
 // came from interleave in a single file, which is how they get read.
 // No printf format attribute: the existing call sites use C99 %zu/%lld, which

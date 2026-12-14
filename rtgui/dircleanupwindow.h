@@ -26,6 +26,7 @@ class DirCleanupWindow final : public Gtk::Window
 {
 public:
     static void open (Gtk::Window* parent);
+    static void preferencesChanged ();
 
     // Emitted on the GUI thread after photos were moved (or moved back).
     static sigc::signal<void>& filesMoved ();

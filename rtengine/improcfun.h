@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -86,6 +87,7 @@ class wavelet_decomposition;
 class ImageSource;
 class ColorTemp;
 struct PartnerDepth;
+class AIMaskCache;
 
 namespace procparams
 {
@@ -143,6 +145,10 @@ struct FilmLabContext {
     // stage on its settled pass.
     bool interactive = false;
     mutable bool reducedOptics = false;
+
+    // Set only on interruptible detail refinements. Consult on the render
+    // thread at stage boundaries, never from a parallel pixel loop.
+    std::function<bool()> superseded;
 
     // One full-size render with no next pass (an export): nothing is kept
     // for later (the optics cache), and no plane is spent to save time.
@@ -229,6 +235,8 @@ class ImProcFunctions
 //   static cmsUInt8Number* Mempro = NULL;
 
 public:
+    // Only set by an export. Editor passes follow the active photo.
+    std::shared_ptr<AIMaskCache> exportMasks;
     enum class Median {
         TYPE_3X3_SOFT,
         TYPE_3X3_STRONG,

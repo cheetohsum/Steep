@@ -103,6 +103,7 @@ bool runSteepPanelShot()
     }
 
     Gtk::IconTheme::get_default()->append_search_path(Glib::build_filename(App::get().argv0(), "icons"));
+    Gtk::Settings::get_default()->property_gtk_icon_theme_name() = "rawtherapee";
     loadTheme();
 
     // One offscreen window per state, each saved as <out>-<n>.png.

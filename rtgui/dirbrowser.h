@@ -28,6 +28,7 @@
 #include <gtkmm.h>
 #include <giomm.h>
 
+#include "browserwork.h"
 #include "guiutils.h"
 #include "motion.h"
 
@@ -115,9 +116,13 @@ private:
     Gtk::TreePath expandToDir (const Glib::ustring& dirName);
     Glib::ustring highlightDirInternal (const Glib::ustring& dirName, bool collapseTree);
     void updateDir (const Gtk::TreeModel::iterator& iter);
-    void scheduleUpdateDir (const Gtk::TreeModel::iterator& iter);
+    void scheduleUpdateDir (const Gtk::TreeModel::iterator& iter, const std::string& removedName = {});
     void flushPendingDirUpdates ();
-    std::map<std::string, Gtk::TreeRowReference> pendingDirUpdates_;
+    struct PendingDirUpdate {
+        Gtk::TreeRowReference row;
+        steep::browser::FolderChanges changes;
+    };
+    std::map<std::string, PendingDirUpdate> pendingDirUpdates_;
     sigc::connection dirUpdateConn_;
     void countPhotosInChildren (const Gtk::TreeModel::iterator& parent, bool withStats = true);
     // GUI thread: the row for a folder, by path when it still matches,
@@ -165,6 +170,7 @@ private:
     // changed, tree rebuilt); workers compare it before every folder.
     std::atomic<int> previewGeneration_{0};
     void refreshFolderPreviews ();
+    void refreshFolderLayout (bool resort);
 
     // Preview strips fading in, by folder: when each one arrived (monotonic
     // us). One frame-clock tick redraws the tree while any are in flight.
@@ -264,6 +270,7 @@ public:
 
     void fillDirTree ();
     void on_sort_column_changed() const;
+    static Glib::ustring chooseFolder (Gtk::Window& parent);
     void browseForFolder ();
     void row_expanded   (const Gtk::TreeModel::iterator& iter, const Gtk::TreeModel::Path& path);
     void row_collapsed  (const Gtk::TreeModel::iterator& iter, const Gtk::TreeModel::Path& path);
@@ -282,6 +289,7 @@ public:
 
     // Emitted when the folder preview options change (Preferences).
     static sigc::signal<void>& previewSettingsChanged ();
+    static sigc::signal<void, bool>& folderLayoutChanged ();
 
     // Emitted after ratings / flags / colour labels / trash change for
     // files in a folder, so the tree refreshes that folder's chips.

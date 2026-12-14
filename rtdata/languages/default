@@ -3,6 +3,7 @@
 #02 Translators please append a comment here with the current date and your name(s) as used in the RawTherapee forum or GitHub page, e.g.:
 #03 2525-12-24 Zager and Evans
 ABOUT_TAB_BUILD;Version
+ABOUT_COPY_DIAGNOSTICS;Copy diagnostics
 ALBUM_ADD_CURRENT;Add image to this album
 ALBUM_CLOSE_VIEW;Close album view
 ALBUM_CREATE_ALBUM;New album…
@@ -46,6 +47,10 @@ ALBUM_VIEW_MODE_GRID;Grid view
 ALBUM_VIEW_PHOTOS;%1 photos
 ALBUM_VIEW_SELECT;Select an album from the sidebar
 BATCHQUEUE_DESTFILENAME;Output file
+BATCHQUEUE_REPAIR_FAILED;Could not render a repair. Check the selection, model availability and patch size. The image remains in the queue.
+BATCHQUEUE_MASK_FAILED;Could not prepare the requested AI mask. The image remains in the queue.
+BATCHQUEUE_DEPTH_FAILED;Could not prepare scene depth. The image remains in the queue.
+BATCHQUEUE_SIDECAR_FAILED;Image saved. Could not save its processing profile.
 CROPWINDOW_ZOOM100;Zoom to 100%
 CROPWINDOW_ZOOMIN;Zoom in
 CROPWINDOW_ZOOMOUT;Zoom out
@@ -298,6 +303,7 @@ FILEBROWSER_MOVETODARKFDIR;Move to dark-frames folder
 FILEBROWSER_MOVETOFLATFIELDDIR;Move to flat-fields folder
 FILEBROWSER_NEW_NAME;New name:
 FILEBROWSER_OPENDEFAULTVIEWER;Windows default viewer (queue-processed)
+FILEBROWSER_OPENPROCESSED;Open processed photo in default viewer
 FILEBROWSER_PARTIALPASTEPROFILE;Paste - partial
 FILEBROWSER_PASTEPROFILE;Paste
 FILEBROWSER_POPUPCANCELJOB;Cancel job
@@ -339,6 +345,23 @@ GENERAL_INITIALVALUES;Initial values
 GENERAL_REMOVED;Removed
 GENERAL_RESET_TO_DEFAULT;Reset to default
 GENERAL_SEARCH;Search
+MAIN_MENU_TOOLTIP;Steep menu · Preferences, tools and preview
+MAIN_MENU_LIBRARY;Library
+MAIN_MENU_TOOLS;Tools
+MAIN_MENU_CLEANUP_HINT;Review suggested moves and duplicates in starred folders
+PREFERENCES_TAB_PLACES;Places & folders
+PREFERENCES_TAB_CACHE;Cache management
+PREFERENCES_FOLDER_DETAILS;Folder details
+PREFERENCES_SHOW_PREVIEWS;Show photos under folder names
+PREFERENCES_STARRED_FOLDERS;Starred folders
+PREFERENCES_RESTORE;Show again
+PREFERENCES_NONE_SAVED;None saved
+PREFERENCES_ADD_FOLDER;Add folder…
+PREFERENCES_PREFERRED_EDITS;Keep edits from
+PREFERENCES_CLEANUP_HINT;When duplicates have different edits, the most recently added folder takes priority. Removing a preference leaves the files untouched.
+PREFERENCES_CONFIRM_DELETE;Ask before deleting photos
+PREFERENCES_CONFIRM_SCAN;Warn before scanning all folders without a filter
+PREFERENCES_PROCESSED_RAW;Upgrade to processed RAW previews in the background
 MAIN_MENU_SEC_COLOUR;Colour management
 MAIN_MENU_SEC_OVERLAYS;Overlays
 MAIN_MENU_SEC_WINDOWS;Windows
@@ -348,6 +371,41 @@ PREFERENCES_FOUND;Found:
 QUEUE_EXPORT_BUTTON;Export queue
 QUICKEDIT_AUTO;Auto
 QUICKEDIT_AUTOEDIT;Auto edit
+QUICKEDIT_SETTINGS;Auto Edit settings
+FILEBROWSER_LOOK_MENU;Preview unedited photos
+FILEBROWSER_LOOK_OFF;Off
+FILEBROWSER_LOOK_HINT;Right-click to toggle previews for unedited photos. Opening one saves the look as a new PP3.
+FILEBROWSER_LOOK_OPEN;Opening saves a new PP3
+FILEBROWSER_LOOK_FAILED;Could not apply the preview or save its PP3
+QUICKEDIT_LIGHT;Lighting
+QUICKEDIT_AUTO_LIGHT;Auto · Follow the light
+QUICKEDIT_OPEN_LIGHT;Light · Open shadows
+QUICKEDIT_DEEP_LIGHT;Dark · Deep shadows
+QUICKEDIT_LOOK_STRENGTH;Creative strength (%)
+QUICKEDIT_TONE;Tone
+QUICKEDIT_MIDTONES;Midtone bias
+QUICKEDIT_WB;White balance (%)
+QUICKEDIT_SHADOWS;Shadow lift (%)
+QUICKEDIT_HIGHLIGHTS;Highlight recovery (%)
+QUICKEDIT_CURVE;Master curve (%)
+QUICKEDIT_GRADE_AMOUNT;Grade strength (%)
+QUICKEDIT_SPLIT;RGB curve separation (%)
+QUICKEDIT_SKIN;Skin protection (%)
+QUICKEDIT_FILM_AMOUNT;Film strength (%)
+QUICKEDIT_HALATION;Halation (%)
+QUICKEDIT_STYLE;Grade style
+QUICKEDIT_ADAPTIVE;Adaptive
+QUICKEDIT_NATURAL;Natural
+QUICKEDIT_PORTRAIT;Portrait
+QUICKEDIT_GOLDEN;Golden hour
+QUICKEDIT_LANDSCAPE;Landscape
+QUICKEDIT_NIGHT;Night
+QUICKEDIT_URBAN;Urban
+QUICKEDIT_WHEELS_HINT;Analyze this edit and replace only the grading wheels, luminance, blending and balance. Keep all other adjustments.
+QUICKEDIT_WHEELS_AMOUNT;Grade strength for this pane (%)
+QUICKEDIT_WHEELS_STYLE;Grade style for this pane
+QUICKEDIT_SETTINGS_HINT;Applies to future Auto Edits. Creative strength controls the lighting look, grade and film. Tone settings still apply at zero.
+QUICKEDIT_SETTINGS_SAVE_ERROR;Could not save Auto Edit settings.
 QUICKEDIT_AUTOGRADE;Auto grade
 QUICKEDIT_AUTOGRADE_FILMLAB;Auto grade + Film Lab
 QUICKEDIT_AUTO_OPTIONS;Auto options
@@ -442,7 +500,25 @@ FILEBROWSER_AUTOCULL;Auto-cull
 FILEBROWSER_AUTOCULL_FOCUS;Focus strictness
 FILEBROWSER_AUTOCULL_EXPOSURE;Exposure strictness
 FILEBROWSER_AUTOCULL_RUN;Run auto-cull on this folder
+FILEBROWSER_AUTOCULL_LAST;View last auto-cull results…
 FILEBROWSER_AUTOCULL_UNDO;Undo last auto-cull
+FILEBROWSER_CULL_TITLE;Auto-cull results
+FILEBROWSER_CULL_SUMMARY;%1 reviewed   ·   %2 rejected   ·   %3 unchanged
+FILEBROWSER_CULL_SKIPPED;%1 skipped   ·   %2 could not be analyzed
+FILEBROWSER_CULL_HINT;%1 still rejected. Select one or more photos to restore their previous flags.
+FILEBROWSER_CULL_RESTORE;Restore selected
+FILEBROWSER_CULL_REASON;Reason
+FILEBROWSER_CULL_PRIOR;Previous flag
+FILEBROWSER_CULL_PICKED;Picked
+FILEBROWSER_CULL_UNFLAGGED;Unflagged
+FILEBROWSER_CULL_BLACK;Nearly black
+FILEBROWSER_CULL_WHITE;Nearly white
+FILEBROWSER_CULL_SOFT;Low sharpness
+FILEBROWSER_CULL_HIGHLIGHTS;Clipped highlights
+FILEBROWSER_CULL_DARK;Underexposed
+FILEBROWSER_CULL_NO_ELIGIBLE;No new photos to review. Already rejected photos were skipped.
+FILEBROWSER_CULL_NONE;No photos were rejected.
+FILEBROWSER_CULL_RESTORED;No rejections from this run remain.
 FILEBROWSER_AUTOCULL_RESULT;%1 photo(s) rejected
 FILEBROWSER_AUTOCULL_UNDONE;%1 photo(s) restored
 FILEBROWSER_SHOWEDITEDHINT;Show edited images.\nShortcut: <b>Shift-7</b>
@@ -2619,9 +2695,12 @@ PREFERENCES_BROWSERECURSIVEDEPTH;Browse sub-folders depth
 PREFERENCES_BROWSERECURSIVEFOLLOWLINKS;Follow symbolic links when browsing sub-folders
 PREFERENCES_BROWSERECURSIVEMAXDIRS;Maximum sub-folders
 PREFERENCES_CACHECLEAR;Clear
-PREFERENCES_CACHECLEAR_ALL;Clear all cached files:
-PREFERENCES_CACHECLEAR_ALLBUTPROFILES;Clear all cached files except for cached presets:
-PREFERENCES_CACHECLEAR_ONLYPROFILES;Clear only cached presets:
+PREFERENCES_CACHECLEAR_ALL;All cached files, including generated masks
+PREFERENCES_CLEAR_PRESETS;Clear cached presets and album previews?
+PREFERENCES_CLEAR_ALL;Clear all cached files, including generated masks?
+PREFERENCES_CACHE_PRESET_WARNING;Edits saved only in the cache will be lost. Your originals and presets saved beside them will stay in place.
+PREFERENCES_CACHECLEAR_ALLBUTPROFILES;Image previews and thumbnails
+PREFERENCES_CACHECLEAR_ONLYPROFILES;Cached presets and album previews
 PREFERENCES_CACHECLEAR_SAFETY;Only files in the cache are cleared. Presets stored alongside the source images are not touched.
 PREFERENCES_CACHEMAXENTRIES;Maximum number of cache entries
 PREFERENCES_CACHEOPTS;Cache options
@@ -2804,7 +2883,8 @@ PREFERENCES_STARTUPIMDIR;Image folder at startup
 PREFERENCES_TAB_BROWSER;File browser
 PREFERENCES_TAB_COLORMGR;Color management
 PREFERENCES_TAB_DYNAMICPROFILE;Dynamic profile rules
-PREFERENCES_TAB_FAVORITES;Favorites
+PREFERENCES_TAB_FAVORITES;Editor tools
+PREFERENCES_RATING_PALETTE;Filmstrip rating palette
 PREFERENCES_TAB_GENERAL;General
 PREFERENCES_TAB_IMPROC;Image processing
 PREFERENCES_TAB_AIMODELS;AI models
@@ -2894,6 +2974,7 @@ PROGRESSBAR_LOADPNG;Loading PNG file…
 PROGRESSBAR_LOADTIFF;Loading TIFF file…
 PROGRESSBAR_NOIMAGES;No images found
 PROGRESSBAR_PROCESSING;Processing image…
+PROGRESSBAR_REFINING;Refining preview…
 PROGRESSBAR_PROCESSING_PROFILESAVED;Preset saved
 PROGRESSBAR_RAWCACORR;Raw CA correction…
 PROGRESSBAR_READY;Ready
@@ -3391,7 +3472,7 @@ MASKPAINT_CLEAR;Clear all
 MASKPAINT_EXCLUDE;Paint out
 MASKPAINT_EMPTY;This selection is empty — the automatic one found nothing here. Paint it in by hand, or close this and try another class.
 MASKPAINT_HARDNESS;Hardness
-MASKPAINT_HINT;Drag to paint. The right mouse button paints the opposite way. Scroll to zoom, drag with the middle button to move around, Ctrl+scroll to resize the brush. Strokes are kept as brush marks, not as a fixed picture, so they follow the selection if you change its settings afterwards.
+MASKPAINT_HINT;Drag to paint or right-drag to reverse. Use [ and ] or Ctrl+scroll to resize. Scroll to zoom, hold Space and drag to pan, and press F to fit. Hold H to hide the overlay.
 MASKPAINT_INCLUDE;Paint in
 MASKPAINT_NOSTROKES;Nothing painted
 MASKPAINT_SHOWMASK;Show selection
@@ -3400,6 +3481,9 @@ MASKPAINT_STRENGTH;Strength
 MASKPAINT_STROKES;%1 strokes
 MASKPAINT_TITLE;Refine selection by hand
 MASKPAINT_UNDO;Undo stroke
+MASKPAINT_REDO;Redo stroke
+MASK_CLASS_EMPTY;No matching area detected
+MASK_CLASS_UNKNOWN;Preview unavailable. Select to request this mask.
 TP_DOUBLEEXPOSURE_LABEL;Double exposure
 TP_DOUBLEEXPOSURE_LATITUDE;Highlight latitude
 TP_DOUBLEEXPOSURE_LATITUDE_TOOLTIP;How the combined exposures roll off towards white, like film. Bright areas take little of the second frame while shadows take all of it, for the classic silhouette look. 0 lets bright areas clip; higher values start the roll-off earlier.
@@ -4058,6 +4142,7 @@ TP_LENSBLUR_DEPTH_TOOLTIP;Distance kept sharp, from near to far, on the photo's 
 TP_LENSBLUR_NEAR;Near
 TP_LENSBLUR_FAR;Far
 TP_LENSBLUR_RANGE;Depth of field
+TP_LENSBLUR_RANGE_TOOLTIP;Lower values keep a narrow band sharp. Raise this to bring more of the scene into focus.
 TP_LENSBLUR_LENS;Lens
 TP_LENSBLUR_LENS_CUSTOM;Custom
 TP_LENSBLUR_LENSGROUP_CINESPECIAL;Cine and special
@@ -4070,13 +4155,13 @@ Custom uses the shape and cat eye below.
 TP_LENSBLUR_AMOUNT_TOOLTIP;Overall size of the blur. Around 50 is what the chosen lens gives a head-and-shoulders portrait.
 TP_LENSBLUR_APERTURE;Aperture (f/)
 TP_LENSBLUR_APERTURE_TOOLTIP;Stopping down shrinks the discs, lets the blades show and opens the cat eye, as on the lens. A lens cannot open wider than its own maximum.
-TP_LENSBLUR_PICKFOCUS;Pick focus on photo
-TP_LENSBLUR_PICKFOCUS_TOOLTIP;Click or drag on the photo to place focus there. The distance at that point stays sharp.
+TP_LENSBLUR_PICKFOCUS;Pick focus
+TP_LENSBLUR_PICKFOCUS_TOOLTIP;Click or drag to place focus. In Tilted plane mode, drag either end handle to rotate around the focus point.
 TP_LENSBLUR_CLEARFOCUS;Clear
 TP_LENSBLUR_CLEARFOCUS_TOOLTIP;Remove the focus point; Focus Depth decides again.
 TP_LENSBLUR_FOCUSPOINT_NONE;None
 TP_LENSBLUR_FOCUSMODE_DEPTH;Scene depth
-TP_LENSBLUR_FOCUSMODE_PLANE;Tilted plane (miniature)
+TP_LENSBLUR_FOCUSMODE_PLANE;Tilted plane
 TP_LENSBLUR_FOCUSMODE_TOOLTIP;Scene depth: each part of the photo is blurred by its distance from the focus distance, on the photo's depth map.
 Tilted plane: a tilt lens. Sharp along a line through the focus point (the middle of the frame without one), blur growing with distance from the line, with the far side behind focus. Needs no depth map.
 TP_LENSBLUR_PLANEANGLE;Plane angle
@@ -5566,16 +5651,46 @@ TP_SPOT_METHOD_CLONE;Clone
 TP_SPOT_METHOD_HEAL;Heal
 TP_SPOT_METHOD_ERASE;Erase
 TP_SPOT_METHOD_REDEYE;Red eye
-TP_SPOT_METHOD_TOOLTIP;Clone: copies source. Heal: matches luminance. Erase: fills with surrounding average. Red Eye: auto-corrects red eyes.
+TP_MASK_FAST_PEEK;Hover a mask thumbnail to preview it. Shift shows coverage in black and white, Alt shows edges, Ctrl strengthens the tint. Middle-click to pin or release.
+TP_PICK_REVIEW;Review selection before filling
+TP_PICK_REVIEW_LAST;Edit selection
+TP_PICK_REVIEW_TIP;Amber marks the object, red the blend margin and blue protected areas. Ctrl-drag to add or Alt-drag to protect. Choose Apply to fill.
+TP_PICK_CHOICES;Other outlines are available under Selection.
+TP_PICK_APPLY;Apply
+TP_PICK_DAB;Use brush dab
+TP_PICK_DISCARD;Discard
+TP_PICK_MISSED;No usable object outline. Check the selection model, add another point or use a brush dab.
+TP_REPAIR_DETAILS;Repair diagnostics
+TP_REPAIR_NEED_MEMORY;This patch needs about %1 GiB of working memory. Only %2 GiB is available. Try a smaller area.
+TP_PICK_LIMIT;This repair exceeds the 9 megapixel working area. Try separate strokes or a smaller selection.
+TP_PICK_WIDE;High-quality reconstruction
+TP_PICK_TEXTURE;Matched nearby texture
+TP_PICK_STANDARD;Standard reconstruction
+TP_PICK_PROGRESS;Rebuilding detail · %1 of %2 tiles
+TP_REPAIR_OPACITY;Repair opacity
+TP_REPAIR_COMPARE;Hold to compare
+TP_REPAIR_COMPARE_TIP;Hold while editing to hide the selected or most recent repair.
+TP_SAMPLE_ALIGN;Aligned
+TP_SAMPLE_LOCK;Lock source
+TP_SAMPLE_HELP;Drag from a target to set its source. Shift-click a repair to cycle nearby sources in view. Aligned keeps the offset. Lock source samples the same place on each click.
+TP_DUST_REVIEW;Review dust before applying
+TP_DUST_REUSE;Review last sensor map
+TP_DUST_REUSE_TIP;Revisit the last accepted set in this editing session for the same camera body, orientation and dimensions. Check each mark before applying.
+TP_DUST_COUNT;Dust %1 of %2 · magnified contrast
+TP_DUST_NEXT;Next
+TP_DUST_REJECT;Reject
+TP_DUST_APPLY;Apply all
+TP_DUST_CANCEL;Cancel
+TP_SPOT_METHOD_TOOLTIP;Clone copies a source. Heal matches its texture to the surrounding color. Erase searches nearby for a clean patch.
 TP_SPOT_AI_SECTION;Smart tools
 TP_SPOT_AI_OBJECT;Remove object
-TP_SPOT_AI_REFLECTION;Remove reflections
+TP_SPOT_AI_REFLECTION;Reduce glare
 TP_SPOT_AI_DUST;Remove dust
 TP_SPOT_AI_GENERATIVE;Generative fill
 TP_SMART_CANCEL;Cancel pending repair
 TP_SMART_RETRY;Retry repair
-TP_SMART_UPGRADE;Recompute existing smart repairs with improved edge blending
-TP_SMART_UPGRADE_HISTORY;Recompute smart repairs
+TP_SMART_UPGRADE;Upgrade existing repairs to the current rendering method
+TP_SMART_UPGRADE_HISTORY;Upgrade existing repairs
 TP_SMART_FAILED;Repair failed or exceeds the processing limit. Retry or use a smaller region.
 TP_SMART_CANCELLED;Repair cancelled
 TP_SMART_WORKING;Preparing the final repair
@@ -5606,7 +5721,7 @@ TP_SPOT_AI_COMING_SOON;Coming soon
 TP_SPOT_AI_OBJECT_TIP;Click an object to remove all of it, or paint over it — the removal applies by itself the moment you release. Click picks the whole object, drag paints a freeform stroke.
 TP_SPOT_AI_UNAVAILABLE;The AI inpainting model is not installed.
 TP_SPOT_AI_RESET_TIP;Remove every edit this tool has made to the photo.
-TP_SPOT_AI_DUST_TIP;Scan the photo for sensor dust and heal every speck found. Each spot stays reviewable — click one and press Delete to keep it.
+TP_SPOT_AI_DUST_TIP;Scan for sensor dust. Review the high-contrast samples, skip false positives and apply the remaining repairs together.
 TP_SPOT_AI_REFLECTION_TIP;Paint over a hazy reflection or veiling glare to lift it — include some clean area in the stroke as the reference. For solid blown-out reflections, use Remove Object instead.
 TP_SPOT_AI_GENERATIVE_TIP;Paint an area — it fills from its surroundings by itself the moment you release the stroke (the thin line marks where, while it processes). Built for larger regions than Remove Object.
 TP_TM_FATTAL_AMOUNT;Dynamic range
@@ -6144,3 +6259,19 @@ TP_DOUBLEEXPOSURE_ASEDITED;As edited
 TP_DOUBLEEXPOSURE_ASEDITED_TOOLTIP;Use this photograph as its own edits render it (crop, tone, film look) instead of a neutral camera decode. Its own double exposure is not applied.
 MASKPAINT_LASSO;Lasso
 MASKPAINT_LASSO_TOOLTIP;Draw around an area to include or exclude it whole; the outline closes back to where it started when you release.
+PROFILE_RETRY_FILE;Sidecar save failed for %1. Retry
+PROFILE_RETRY_CACHE;Profile cache save failed for %1. Retry
+PROFILE_RETRY_BOTH;Sidecar and cache saves failed for %1. Retry
+HISTORY_PIN;Pin as Before
+HISTORY_UNPIN;Before is %1. Click to unpin
+PREFERENCES_MASK_LIMIT;AI mask limit in MiB (0 for unlimited)
+PREFERENCES_MASK_CLEAR;Clear generated masks
+PREFERENCES_MASK_USAGE;Generated masks use %1
+PREFERENCES_MASK_ERROR;Could not save the AI mask cache limit.
+PRESET_SEARCH;Search looks
+PRESET_SEARCH_HELP;Up and Down preview a look. Enter applies it. Escape restores your edit.
+PRESET_RECENT;Recent looks
+PRESET_NO_MATCH;No matching looks
+HISTORY_PINNED;Before · Snapshot %1
+HISTORY_PREVIOUS;Before · Previous edit
+HISTORY_ORIGINAL;Before · Original

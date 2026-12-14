@@ -18,6 +18,7 @@
  */
 
 #include "procparams.h"
+#include "exportfile.h"
 
 #include <memory>
 
@@ -1895,7 +1896,7 @@ bool SpotEntry::operator ==(const SpotEntry& other) const
            other.radius == radius && other.feather == feather && other.opacity == opacity &&
            other.method == method && other.repairVersion == repairVersion && other.strokePoints == strokePoints &&
            other.objectPoints == objectPoints && other.objectGrow == objectGrow && other.objectShadow == objectShadow &&
-           other.objectSize == objectSize &&
+           other.objectSize == objectSize && other.selectionOnly == selectionOnly &&
            other.highQuality == highQuality;
 }
 
@@ -5287,6 +5288,7 @@ int ProcParams::save(const Glib::ustring& fname, const Glib::ustring& fname2, bo
             entry[7] = double (static_cast<int>(spot.entries.at (i).method));
             entry[8] = spot.entries.at(i).repairVersion;
             entry[9] = spot.entries.at(i).highQuality ? 1. : 0.;
+            if (spot.entries.at(i).selectionOnly) entry.push_back(1.);
 
             std::stringstream ss;
             ss << "Spot" << (i + 1);
@@ -5319,7 +5321,7 @@ int ProcParams::save(const Glib::ustring& fname, const Glib::ustring& fname2, bo
                 for (const auto& pt : se.objectPoints) {
                     objectData.push_back(double(pt.x));
                     objectData.push_back(double(pt.y));
-                    objectData.push_back(pt.include ? 1. : 0.);
+                    objectData.push_back(pt.include ? 1. + pt.brush : -double(pt.brush));
                 }
                 std::stringstream objectKey;
                 objectKey << "SpotObject" << (i + 1);
@@ -5626,21 +5628,13 @@ int ProcParams::save(const Glib::ustring& fname, const Glib::ustring& fname2, bo
 
     } catch (Glib::KeyFileError&) {}
 
+    // Bit 0 is the sidecar, bit 1 the optional second destination.
     if (sPParams.empty()) {
-        return 1;
+        return (!fname.empty() ? 1 : 0) | (!fname2.empty() ? 2 : 0);
     }
-
-    int error1, error2;
-    error1 = write(fname, sPParams);
-
-    if (!fname2.empty()) {
-
-        error2 = write(fname2, sPParams);
-        // If at least one file has been saved, it's a success
-        return error1 & error2;
-    } else {
-        return error1;
-    }
+    const int first = write(fname, sPParams);
+    const int second = write(fname2, sPParams);
+    return first | (second << 1);
 }
 
 int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fileExistsKnown)
@@ -6795,6 +6789,7 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
                     // Absent in sidecars written before the option existed:
                     // those repairs keep the fill they were made with.
                     se.highQuality = entry.size() >= 10 && entry.data()[9] > 0.5;
+                    se.selectionOnly = entry.size() >= 11 && entry.data()[10] > 0.5;
 
                     se.sourcePos.set(int(entry.data()[0] + epsilon), int(entry.data()[1] + epsilon));
                     se.targetPos.set(int(entry.data()[2] + epsilon), int(entry.data()[3] + epsilon));
@@ -6833,7 +6828,11 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
                                 SpotEntry::ObjectPoint pt;
                                 pt.x = int(objectData.data()[oi] + epsilon);
                                 pt.y = int(objectData.data()[oi + 1] + epsilon);
-                                pt.include = objectData.data()[oi + 2] > 0.5;
+                                const double label = objectData.data()[oi + 2];
+                                pt.include = label > 0.5;
+                                if (se.repairVersion >= 4 && std::isfinite(label)) {
+                                    pt.brush = int(std::min(2000., std::max(0., pt.include ? label - 1. : -label)));
+                                }
                                 se.objectPoints.push_back(pt);
                             }
                         }
@@ -8576,21 +8575,17 @@ void ProcParams::cleanup()
 
 int ProcParams::write(const Glib::ustring& fname, const Glib::ustring& content) const
 {
-    int error = 0;
-
-    if (fname.length()) {
-        FILE *f;
-        f = g_fopen(fname.c_str(), "wt");
-
-        if (f == nullptr) {
-            error = 1;
-        } else {
-            fprintf(f, "%s", content.c_str());
-            fclose(f);
-        }
+    if (fname.empty()) {
+        return 0;
     }
-
-    return error;
+    return steep::writeExport(fname.raw(), steep::ExportPolicy::Replace, [&](const std::string& path) {
+        FILE* f = g_fopen(path.c_str(), "wt");
+        if (!f) {
+            return false;
+        }
+        const bool ok = std::fwrite(content.c_str(), 1, content.bytes(), f) == content.bytes();
+        return std::fclose(f) == 0 && ok;
+    }).empty() ? 1 : 0;
 }
 
 PartialProfile::PartialProfile(bool createInstance, bool paramsEditedValue)

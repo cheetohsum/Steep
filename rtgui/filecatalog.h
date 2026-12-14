@@ -151,13 +151,14 @@ private:
     Gtk::Box* rejectsButtonBox = nullptr;
     bool rejectsViewActive_ = false;
 
-    // Right-click menu on the rejected-filter button
+    // Shared by the Steep menu and the rejected-filter button.
     Gtk::Popover* rejectsPopover_ = nullptr;
     Gtk::CheckButton* hideRejectsCheck_ = nullptr;
     Gtk::Scale* cullFocusScale_ = nullptr;
     Gtk::Scale* cullExposureScale_ = nullptr;
+    Gtk::Button* cullResultsButton_ = nullptr;
     Gtk::Button* cullUndoButton_ = nullptr;
-    void showRejectsPopover ();
+    Gtk::Button* cullRunButton_ = nullptr;
     void rejectsViewToggled ();
     void deleteAllRejects ();
     Gtk::ToggleButton* bTrash = nullptr;
@@ -469,6 +470,8 @@ public:
     // editor so the filmstrip's filter state doesn't linger) and resumes
     // any paused preview loading.
     void reapplyBrowserFilter ();
+    void showRejectsPopover (Gtk::Widget& anchor);
+    void refreshRejectFilter ();
     void refreshHeight ();
 
     void filterApplied() override;

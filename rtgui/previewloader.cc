@@ -30,13 +30,13 @@
 #include "cachemanager.h"
 #include "filebrowserentry.h"
 #include "previewloader.h"
+#include "rawloadactivity.h"
+#include "editactivity.h"
 #include "guiutils.h"
 #include "thumbnail.h"
 #include "threadutils.h"
 
-#ifdef _WIN32
-#include "rtengine/leanwindows.h"
-#endif
+#include "workerpriority.h"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -65,13 +65,6 @@ bool isRawPreviewPath(const Glib::ustring& path)
     return rawExtensions.count(basename.substr(lastdot + 1).lowercase()) > 0;
 }
 
-}
-
-static void setPreviewWorkerThreadPriority()
-{
-#ifdef _WIN32
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
 }
 
 class PreviewLoader::Impl :
@@ -378,6 +371,15 @@ public:
             ioTarget = maxThreadCount_;
         }
 
+        // Re-evaluated after each job, so the queue ramps back up on its own.
+        // Keep one worker making progress through the folder. Its next
+        // completion automatically re-evaluates the limit after release.
+        if (steep::editActivity().active()) {
+            return 1;
+        }
+        if (!isRawLoadForegroundQuietForMs(250)) {
+            ioTarget = std::min(ioTarget, 2);
+        }
         return std::max(1, std::min(queueTarget, ioTarget));
     }
 
@@ -424,7 +426,7 @@ public:
 
     void processNextJob()
     {
-        setPreviewWorkerThreadPriority();
+        steep::setWorkerPriority(steep::WorkerPriority::Background);
 #ifdef _OPENMP
         // The pool already runs up to eight jobs concurrently. Prevent each
         // worker from retaining its own full OpenMP team on Windows.
@@ -494,8 +496,6 @@ public:
                 DEBUG("processing %s", j.dir_entry_.c_str());
                 DEBUG("%d job(s) remaining", jobs_.size());
             }
-
-            setPreviewWorkerThreadPriority();
 
             // Skip jobs from a previous directory — removeAllJobs() increments
             // the generation counter, so any job queued before the switch has a

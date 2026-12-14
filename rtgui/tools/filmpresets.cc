@@ -87,7 +87,7 @@ FilmPresets::FilmPresets() :
     EvFilmPresetsStrength     = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_STRENGTH");
     EvFilmPresetsModel        = m->newEvent(RGBCURVE, "HISTORY_MSG_FILMPRESETS_MODEL");
     EvFilmPresetsExposure     = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_EXPOSURE");
-    EvFilmPresetsPrintExposure = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_PRINTEXPOSURE");
+    EvFilmPresetsPrintExposure = m->newEvent(EFFECTS, "HISTORY_MSG_FILMPRESETS_PRINTEXPOSURE");
     EvFilmPresetsPushPull     = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_PUSHPULL");
     EvFilmPresetsProcess      = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_PROCESS");
     EvFilmPresetsOutput       = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_OUTPUT");
@@ -96,7 +96,7 @@ FilmPresets::FilmPresets() :
     EvFilmPresetsBacking      = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_BACKING");
     EvFilmPresetsBWFilter      = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_BWFILTER");
     EvFilmPresetsContrast     = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_CONTRAST");
-    EvFilmPresetsSaturation   = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_SATURATION");
+    EvFilmPresetsSaturation   = m->newEvent(EFFECTS, "HISTORY_MSG_FILMPRESETS_SATURATION");
     EvFilmPresetsWarmth       = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_WARMTH");
     EvFilmPresetsTint         = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_TINT");
     EvFilmPresetsFade         = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_FADE");
@@ -114,13 +114,13 @@ FilmPresets::FilmPresets() :
     EvFilmPresetsVibrance     = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_VIBRANCE");
     EvFilmPresetsSkinProtection = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_SKINPROTECTION");
     EvFilmPresetsLayerCoupling = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_LAYERCOUPLING");
-    EvFilmPresetsHalationSize = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_HALATIONSIZE");
+    EvFilmPresetsHalationSize = m->newEvent(EFFECTS, "HISTORY_MSG_FILMPRESETS_HALATIONSIZE");
     EvFilmPresetsHalationThreshold = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_HALATIONTHRESHOLD");
     EvFilmPresetsLightSources = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_LIGHTSOURCES");
     EvFilmPresetsFilmSharpness = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_FILMSHARPNESS");
     EvFilmPresetsHalationColor = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_HALATIONCOLOR");
     EvFilmPresetsBloom = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_BLOOM");
-    EvFilmPresetsOutputSoftness = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_FILMPRESETS_OUTPUTSOFTNESS");
+    EvFilmPresetsOutputSoftness = m->newEvent(EFFECTS, "HISTORY_MSG_FILMPRESETS_OUTPUTSOFTNESS");
 
     // --- Enable checkbox (beside the tool's heading) + preset dropdown ---
     enableCheck_ = Gtk::manage(new Gtk::CheckButton());

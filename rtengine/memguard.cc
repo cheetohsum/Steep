@@ -22,6 +22,9 @@
 #endif
 #include <windows.h>
 #include <psapi.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <sys/sysctl.h>
 #else
 #include <unistd.h>
 #endif
@@ -128,7 +131,7 @@ void storeGauge(const char* name, long long value, bool isBytes)
     s.gauges.push_back(Gauge{name, value, isBytes});
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 // A "Key:   123 kB" line of /proc/meminfo, in bytes.
 unsigned long long procMeminfo(const char* key)
 {
@@ -341,6 +344,14 @@ unsigned long long MemGuard::processPrivateBytes()
         return counters.PrivateUsage;
     }
     return 0;
+#elif defined(__APPLE__)
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS
+        && count >= TASK_VM_INFO_REV1_COUNT) {
+        return info.phys_footprint;
+    }
+    return 0;
 #else
     // Resident pages: the nearest thing statm has to what the process owns.
     unsigned long long total = 0;
@@ -366,6 +377,19 @@ unsigned long long MemGuard::commitHeadroomBytes()
         return status.ullAvailPageFile;
     }
     return kUnknown;
+#elif defined(__APPLE__)
+    // macOS has no fixed commit limit. Estimate available RAM from free
+    // and inactive pages, without adding swap or counting speculative
+    // pages twice (they are already in free_count).
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    const auto host = mach_host_self();
+    const auto result = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (result != KERN_SUCCESS || !vm_page_size) {
+        return kUnknown;
+    }
+    return (static_cast<unsigned long long>(vm.free_count) + vm.inactive_count) * vm_page_size;
 #else
     // Linux overcommits, so the commit limit says little; what can still be
     // had without swapping is the figure that matters there.
@@ -383,6 +407,10 @@ unsigned long long MemGuard::physicalMemoryBytes()
         return status.ullTotalPhys;
     }
     return 0;
+#elif defined(__APPLE__)
+    unsigned long long memory = 0;
+    std::size_t size = sizeof(memory);
+    return sysctlbyname("hw.memsize", &memory, &size, nullptr, 0) == 0 ? memory : 0;
 #elif defined(_SC_PHYS_PAGES)
     const long pages = sysconf(_SC_PHYS_PAGES);
     const long pageSize = sysconf(_SC_PAGESIZE);

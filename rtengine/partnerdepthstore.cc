@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <atomic>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -131,7 +132,9 @@ std::unique_ptr<Imagefloat> estimateWithRetry(std::unique_ptr<DepthEstimator>& e
 struct PartnerDepthStore::Impl {
     std::mutex mutex;                        // the directory, the estimator and its session
     Glib::ustring directory;
-    bool haveModel = false;
+    // The estimator mutex can be held for seconds. Preview requests and
+    // tool availability checks need only the last published capability.
+    std::atomic<bool> haveModel{false};
     std::unique_ptr<DepthEstimator> estimator;
     Cache<Glib::ustring, std::shared_ptr<PartnerDepth>> cache{8};
 
@@ -247,11 +250,20 @@ void PartnerDepthStore::setModelDirectory(const Glib::ustring& directory)
                       && Glib::file_test(Glib::build_filename(directory, "composite_depth.onnx"), Glib::FILE_TEST_EXISTS);
 }
 
+void PartnerDepthStore::warmSceneModel()
+{
+    std::unique_lock<std::mutex> lock(impl->mutex, std::try_to_lock);
+    if (lock.owns_lock() && available() && !impl->estimator) {
+        std::unique_ptr<DepthEstimator> estimator(new DepthEstimator());
+        estimator->prepare(impl->directory.raw());
+        impl->estimator = std::move(estimator);
+    }
+}
+
 bool PartnerDepthStore::available() const
 {
 #ifdef RT_AI_MASKING
-    std::lock_guard<std::mutex> lock(impl->mutex);
-    return impl->haveModel;
+    return impl->haveModel.load(std::memory_order_relaxed);
 #else
     return false;
 #endif
@@ -333,7 +345,8 @@ std::shared_ptr<const PartnerDepth> PartnerDepthStore::getDepth(const Glib::ustr
 }
 
 std::shared_ptr<const PartnerDepth> PartnerDepthStore::getSceneDepth(const std::string& imageId, const Imagefloat& source,
-                                                                     int fullWidth, int fullHeight, const Glib::ustring& workingProfile)
+                                                                     int fullWidth, int fullHeight, const Glib::ustring& workingProfile,
+                                                                     const std::function<void(std::shared_ptr<const PartnerDepth>)>& onBase)
 {
     if (imageId.empty() || source.getWidth() < 8 || source.getHeight() < 8 || !available()) {
         return nullptr;
@@ -366,45 +379,48 @@ std::shared_ptr<const PartnerDepth> PartnerDepthStore::getSceneDepth(const std::
 
     std::unique_ptr<Imagefloat> map;
     float farRatio = 0.f;
-    {
-        std::lock_guard<std::mutex> lock(impl->mutex);
+    const auto convert = [&](const Imagefloat& plane) {
+        auto result = std::make_shared<PartnerDepth>();
+        result->width = plane.getWidth();
+        result->height = plane.getHeight();
+        result->fullWidth = fullWidth;
+        result->fullHeight = fullHeight;
+        result->farRatio = farRatio;
+        result->depth(result->width, result->height);
 
-        {
-            // Another thread may have estimated it while this one waited.
-            std::lock_guard<std::mutex> sceneLock(impl->sceneMutex);
-
-            if (auto hit = find()) {
-                return hit;
+        for (int y = 0; y < result->height; ++y) {
+            for (int x = 0; x < result->width; ++x) {
+                const float d = plane.r(y, x);
+                result->depth[y][x] = std::isfinite(d) && d >= 0.f ? std::min(1.f, d / 65535.f) : -1.f;
             }
         }
-
-        map = estimateWithRetry(impl->estimator, "Scene depth", [&](DepthEstimator& estimator) {
-            return estimator.detailedDepth(source, impl->directory.raw(), workingProfile, 1024, &farRatio);
-        });
-
-        if (!map) {
-            return nullptr;
+        return result;
+    };
+    std::function<void(const Imagefloat&)> preview;
+    if (onBase && !std::getenv("STEEP_NO_DEPTH_PREVIEW")) {
+        // Deliver directly to the requesting worker. Only complete tiled
+        // results may enter the store shared with masks and export.
+        preview = [&](const Imagefloat& plane) { onBase(convert(plane)); };
+    }
+    // Publish before releasing the estimator. Otherwise a waiting mask or
+    // lens job could miss the same map during conversion and repeat all six
+    // tiles. Readers of the finished maps only take sceneMutex.
+    std::lock_guard<std::mutex> estimating(impl->mutex);
+    {
+        std::lock_guard<std::mutex> sceneLock(impl->sceneMutex);
+        if (auto hit = find()) {
+            return hit;
         }
     }
 
+    map = estimateWithRetry(impl->estimator, "Scene depth", [&](DepthEstimator& estimator) {
+        return estimator.detailedDepth(source, impl->directory.raw(), workingProfile, 1024, &farRatio, preview);
+    });
     if (!map || map->getWidth() < 1 || map->getHeight() < 1) {
         return nullptr;
     }
 
-    auto result = std::make_shared<PartnerDepth>();
-    result->width = map->getWidth();
-    result->height = map->getHeight();
-    result->fullWidth = fullWidth;
-    result->fullHeight = fullHeight;
-    result->farRatio = farRatio;
-    result->depth(result->width, result->height);
-
-    for (int y = 0; y < result->height; ++y) {
-        for (int x = 0; x < result->width; ++x) {
-            const float d = map->r(y, x);
-            result->depth[y][x] = std::isfinite(d) && d >= 0.f ? std::min(1.f, d / 65535.f) : -1.f;
-        }
-    }
+    auto result = convert(*map);
 
     std::lock_guard<std::mutex> lock(impl->sceneMutex);
     impl->scenes.insert(impl->scenes.begin(), Impl::SceneEntry{imageId, workingProfile, fingerprint, result});

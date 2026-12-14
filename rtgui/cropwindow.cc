@@ -24,6 +24,8 @@
 #include "cursormanager.h"
 #include "guiutils.h"
 #include "imagearea.h"
+#include "maskdisplay.h"
+#include "retouchview.h"
 #include "lockablecolorpicker.h"
 #include "multilangmgr.h"
 #include "options.h"
@@ -2234,6 +2236,46 @@ void CropWindow::expose (Cairo::RefPtr<Cairo::Context> cr)
                 if (solidCropOverlay_ && cropHandler.cropParams->enabled) {
                     cr->restore();
                 }
+            }
+
+            auto* guide = RetouchView::get(iarea);
+            if (guide && guide->radius > 0 && !solidCropOverlay_) {
+                const auto origin = windowPos + imgAreaPos + imgPos;
+                const auto pos = cropHandler.getPosition();
+                const double device = RTScalable::getScaleForWidget(iarea);
+                const double scale = zoomSteps[cropZoom].zoom / device;
+                const double x = origin.x + (guide->x-pos.x)*scale, y = origin.y + (guide->y-pos.y)*scale;
+                const double r = std::max(3.,guide->radius*scale);
+                cr->save();
+                cr->rectangle(origin.x,origin.y,std::min<double>(imgSize.width/device,imgAreaSize.width-imgPos.x),
+                              std::min<double>(imgSize.height/device,imgAreaSize.height-imgPos.y));
+                cr->clip();
+                if (guide->dust) {
+                    guide->inspect(cr,cropHandler.cropPixbuf,int((x-origin.x)*device),int((y-origin.y)*device),
+                                   int(r*device),origin.x+8,origin.y+8);
+                } else {
+                    cr->save();
+                    cr->arc(x,y,r,0,2*rtengine::RT_PI);
+                    cr->clip();
+                    setSourceCached_(cr,cropHandler.cropPixbuf,origin.x+(guide->x-guide->sx)*scale,
+                                     origin.y+(guide->y-guide->sy)*scale);
+                    cr->paint_with_alpha(.8);
+                    cr->restore();
+                }
+                cr->set_source_rgb(1.,.78,.25);
+                cr->set_line_width(1.5);
+                cr->arc(x,y,r+1,0,2*rtengine::RT_PI);
+                cr->stroke();
+                cr->restore();
+            }
+            if (iarea->maskDisplay && !solidCropOverlay_) {
+                const auto origin = windowPos + imgAreaPos + imgPos;
+                const auto pos = cropHandler.getPosition();
+                const double device = RTScalable::getScaleForWidget(iarea);
+                iarea->maskDisplay->paint(cr, origin.x, origin.y,
+                    std::min<double>(imgSize.width / device, imgAreaSize.width - imgPos.x),
+                    std::min<double>(imgSize.height / device, imgAreaSize.height - imgPos.y),
+                    pos.x, pos.y, zoomSteps[cropZoom].zoom / device);
             }
 
             if (cropHandler.cropParams->enabled && !solidCropOverlay_) {

@@ -248,7 +248,12 @@ inline float planeOffset(double x, double y, double lineX, double lineY, double 
 // Depth of field slider (0..100) to tolerance in inverse distance.
 inline float toleranceOf(int range)
 {
-    return 0.2f * std::min(100, std::max(0, range)) / 100.f;
+    // Keep the established default at 30. Give narrow focus bands finer
+    // control and let the far end reach the entire inverse-depth interval.
+    const float t = std::min(100, std::max(0, range)) / 100.f;
+    if (t <= .30f) return t * (.08f + .4f * t);
+    const float wide = (t - .30f) / .70f;
+    return .06f + wide * (.224f + .716f * wide);
 }
 
 } // namespace lenscharacter

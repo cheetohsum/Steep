@@ -68,7 +68,16 @@ public:
     Gtk::ScrolledWindow* getWidget() const { return scrolledWin_; }
 
     void setProfileChangeListener(ProfileChangeListener* ppl) { tpc_ = ppl; }
-    void setImageProcessor(rtengine::StagedImageProcessor* ipc) { ipc_ = ipc; }
+    void setImageProcessor(rtengine::StagedImageProcessor* ipc)
+    {
+        if (ipc_ != ipc) {
+            hoverTimeout_.disconnect();
+            hasSavedParams_ = false;
+            lastHoveredEntry_ = nullptr;
+            searchIndex_ = -1;
+        }
+        ipc_ = ipc;
+    }
     void setThumbnail(::Thumbnail* thm);
 
     static void init(Gtk::Window* parentWindow);
@@ -161,6 +170,15 @@ private:
     void reapplyPreviews();
 
     // Layout widgets
+    Gtk::Box* quickLooks_ = nullptr;
+    Gtk::SearchEntry* search_ = nullptr;
+    void showQuickLooks();
+    sigc::connection scrollReorder_;
+    std::vector<Glib::ustring> recent_;
+    std::vector<const ProfileStoreEntry*> matches_;
+    int searchIndex_ = -1;
+    void filterLooks();
+    bool searchKey(GdkEventKey* key);
     Gtk::ScrolledWindow* scrolledWin_;
     Gtk::Box* contentBox_;
     Gtk::FlowBox* specialFlowBox_;

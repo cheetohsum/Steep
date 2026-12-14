@@ -15,6 +15,11 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "albumbrowser.h"
+#include "albumpreviewcache.h"
+#include <gio/gio.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "phototags.h"
 
 #include <cmath>
@@ -173,7 +178,7 @@ sigc::signal<void, AlbumBrowser*> AlbumBrowser::albumsChangedOnDisk_;
 
 AlbumBrowser::AlbumBrowser ()
     : selectionChanging_(false), nextNodeId_(0),
-      selectedNodeId_(-1), contextMenuNodeId_(-1), coverLoadSession_(0),
+      selectedNodeId_(-1), contextMenuNodeId_(-1),
       firstTreeLoad_(true)
 {
     set_orientation(Gtk::ORIENTATION_VERTICAL);
@@ -632,7 +637,8 @@ AlbumBrowser::~AlbumBrowser ()
     headerDragApplyConn_.disconnect();
     hoverPopupTimer_.disconnect();
     cycleConn_.disconnect();
-    ++hoverPopupSession_;
+    if (hoverCancel_) hoverCancel_->store(true);
+    if (coverCancel_) coverCancel_->store(true);
     globalChangeConn_.disconnect();
     delete hoverPopup_;
 }
@@ -902,16 +908,26 @@ void AlbumBrowser::saveAlbums ()
     albumsChangedOnDisk_.emit(this);
 }
 
+namespace { Glib::ustring albumCover(const AlbumNode&); }
+
 void AlbumBrowser::refreshTree ()
 {
     saveExpansionState();
+    std::map<int, Glib::ustring> current;
+    for (const auto& node : nodes_) {
+        if (node.type == AlbumNodeType::ALBUM) current.emplace(node.id, albumCover(node));
+    }
+    for (const auto& old : coverFiles_) {
+        const auto found = current.find(old.first);
+        if (found == current.end() || found->second != old.second) coverCache_.erase(old.first);
+    }
+    coverFiles_.swap(current);
     model_->clear();
     addChildrenToTree(-1, nullptr);
     restoreExpansionState();
 
     // Load cover thumbnails in background
-    int session = ++coverLoadSession_;
-    steep::runBackground([this, session]() { loadCoverThumbnails(session); });
+    loadCoverThumbnails();
 }
 
 void AlbumBrowser::saveExpansionState ()
@@ -2134,65 +2150,190 @@ std::vector<Glib::ustring> AlbumBrowser::evaluateSmartAlbum (const AlbumNode& no
 
 // ---- Cover thumbnails ----
 
-void AlbumBrowser::loadCoverThumbnails(int session)
+namespace {
+using PreviewCache = steep::AlbumPreviewCache;
+using Pixbuf = Glib::RefPtr<Gdk::Pixbuf>;
+using Request = std::pair<int, Glib::ustring>;
+using Delivery = std::map<int, Pixbuf>;
+using Cancel = std::shared_ptr<std::atomic<bool>>;
+
+Glib::ustring albumCover(const AlbumNode& node)
 {
-    for (const auto& node : nodes_) {
-        if (session != coverLoadSession_) return;
-        if (node.type != AlbumNodeType::ALBUM) continue;
+    if (!node.coverPath.empty()) return node.coverPath;
+    return node.filePaths.empty() ? Glib::ustring() : node.filePaths.front();
+}
 
-        // Skip if already cached
-        if (coverCache_.find(node.id) != coverCache_.end()) continue;
+std::uint64_t previewStamp(const Glib::ustring& path)
+{
+    // Include the source, sidecar edits and the cache-only processing profile.
+    auto mix = [](std::uint64_t h, const Glib::ustring& file) {
+#ifdef _WIN32
+        std::unique_ptr<gunichar2, decltype(&g_free)> name(
+            g_utf8_to_utf16(file.c_str(), -1, nullptr, nullptr, nullptr), g_free);
+        WIN32_FILE_ATTRIBUTE_DATA data;
+        if (!name || !GetFileAttributesExW(reinterpret_cast<const wchar_t*>(name.get()),
+                                           GetFileExInfoStandard, &data)) return std::uint64_t(0);
+        h = (h ^ data.nFileSizeLow) * 1099511628211ULL;
+        h = (h ^ data.nFileSizeHigh) * 1099511628211ULL;
+        h = (h ^ data.ftLastWriteTime.dwLowDateTime) * 1099511628211ULL;
+        h = (h ^ data.ftLastWriteTime.dwHighDateTime) * 1099511628211ULL;
+#else
+        GStatBuf st;
+        if (g_stat(file.c_str(), &st) != 0) return std::uint64_t(0);
+        h = (h ^ std::uint64_t(st.st_size)) * 1099511628211ULL;
+        h = (h ^ std::uint64_t(st.st_mtime)) * 1099511628211ULL;
+#endif
+        return h ? h : std::uint64_t(1);
+    };
+    auto h = mix(17, path);
+    if (!h) return 0;
+    h ^= mix(31, path + App::PARAM_FILE_EXTENSION);
+    h ^= mix(41, Thumbnail::xmpSidecarPath(path));
+    auto* mgr = CacheManager::getInstance();
+    const auto md5 = mgr->getMD5(path);
+    if (!md5.empty()) h ^= mix(53, mgr->getCacheFileName("profiles", path, App::PARAM_FILE_EXTENSION, md5));
+    return h ? h : 1;
+}
 
-        // Determine cover path
-        Glib::ustring coverFile = node.coverPath;
-        if (coverFile.empty() && !node.filePaths.empty()) {
-            coverFile = node.filePaths.front();
-        }
-        if (coverFile.empty()) continue;
+Pixbuf unpack(const PreviewCache::Image& image, int height)
+{
+    auto pb = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, false, 8, image.width, height);
+    for (int y = 0; y < height; ++y)
+        std::memcpy(pb->get_pixels() + y * pb->get_rowstride(), image.rgb.data() + 3*y*image.width, 3*image.width);
+    return pb;
+}
 
-        Glib::RefPtr<Gdk::Pixbuf> pixbuf;
+Pixbuf renderPreview(const Glib::ustring& file, int height)
+{
+    auto release = [](Thumbnail* thm) { thm->decreaseRef(); };
+    std::unique_ptr<Thumbnail, decltype(release)> thumb(CacheManager::getInstance()->getEntry(file), release);
+    if (!thumb) return {};
+    double scale = 1.;
+    std::unique_ptr<rtengine::IImage8> img(thumb->processThumbImage(height, scale));
+    if (!img || img->getHeight() < 1 || img->getWidth() < 1) return {};
+    auto pb = Gdk::Pixbuf::create_from_data(img->getData(), Gdk::COLORSPACE_RGB, false, 8,
+                                           img->getWidth(), img->getHeight(), img->getWidth()*3);
+    const int w = std::max(1, std::min(192, int(double(img->getWidth()) * height / img->getHeight())));
+    return pb->scale_simple(w, height, Gdk::INTERP_BILINEAR);
+}
+
+// The normal IO queue may already be decoding RAWs on both workers at
+// startup. Use GIO's pool solely for the tiny local restore. All validation
+// and rendering stays on the ordinary, bounded thumbnail workers.
+void restorePreviews(std::function<void()> job)
+{
+    using Job = std::function<void()>;
+    auto* task = g_task_new(nullptr, nullptr, nullptr, nullptr);
+    g_task_set_task_data(task, new Job(std::move(job)), [](gpointer data) {
+        delete static_cast<Job*>(data);
+    });
+    g_task_run_in_thread(task, [](GTask* task, gpointer, gpointer data, GCancellable*) {
         try {
-            Thumbnail* thm = CacheManager::getInstance()->getEntry(coverFile);
-            if (thm) {
-                double scale = 1.0;
-                rtengine::IImage8* img = thm->processThumbImage(32, scale);
-                if (img) {
-                    auto pb = Gdk::Pixbuf::create_from_data(
-                        img->getData(), Gdk::COLORSPACE_RGB, false, 8,
-                        img->getWidth(), img->getHeight(), img->getWidth() * 3);
-                    // Scale to 32px height, preserve aspect ratio
-                    int w = img->getWidth(), h = img->getHeight();
-                    if (w > 0 && h > 0) {
-                        double ratio = 32.0 / h;
-                        int nw = std::max(1, static_cast<int>(w * ratio));
-                        int nh = 32;
-                        pixbuf = pb->scale_simple(nw, nh, Gdk::INTERP_BILINEAR);
-                    } else {
-                        pixbuf = pb->copy();
-                    }
-                    delete img;
-                }
-                thm->decreaseRef();
-            }
-        } catch (...) {}
+            (*static_cast<Job*>(data))();
+            g_task_return_boolean(task, TRUE);
+        } catch (...) {
+            g_task_return_boolean(task, FALSE);
+        }
+    });
+    g_object_unref(task);
+}
 
-        if (!pixbuf) continue;
-
-        int nodeId = node.id;
-        Glib::signal_idle().connect_once([this, session, nodeId, pixbuf]() {
-            if (session != coverLoadSession_) return;
-            coverCache_[nodeId] = pixbuf;
-
-            // Update the tree model row
-            model_->foreach_iter([this, nodeId, pixbuf](const Gtk::TreeModel::iterator& iter) -> bool {
-                if ((*iter)[columns_.nodeId] == nodeId) {
-                    (*iter)[columns_.coverPixbuf] = pixbuf;
-                    return true;
-                }
-                return false;
+// The worker never reads widget state. Deliver every disk hit in one idle
+// before checking the originals, even when an album is on an offline drive.
+void requestAlbumPreviews(std::vector<Request> items, int height, Cancel cancel,
+                          std::function<void(const Delivery&, bool)> deliver)
+{
+    if (items.empty()) return;
+    auto* cache = &PreviewCache::shared(App::get().options().cacheBaseDir.raw());
+    restorePreviews([items = std::move(items), height, cancel, deliver, cache]() mutable {
+        const auto send = [cancel, deliver](Delivery batch, bool done) {
+            Glib::signal_idle().connect_once([cancel, deliver, batch = std::move(batch), done]() {
+                if (!cancel->load()) deliver(batch, done);
             });
+        };
+        Delivery ready;
+        std::vector<PreviewCache::Entry> entries;
+        for (const auto& item : items) {
+            if (cancel->load()) return;
+            const auto hit = cache->get(PreviewCache::key(item.second.raw()), height);
+            entries.push_back(hit);
+            if (hit) ready[item.first] = unpack(*hit, height);
+        }
+        if (!ready.empty()) send(std::move(ready), false);
+
+        steep::runBackground([items = std::move(items), entries = std::move(entries),
+                              height, cancel, send, cache]() {
+            Delivery changed;
+            // Get new covers on screen before rechecking cached files.
+            for (int pass = 0; pass < 2; ++pass) {
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (cancel->load()) { cache->flush(); return; }
+                    const auto& hit = entries[i];
+                    if (bool(hit) != bool(pass)) continue;
+                    const auto& file = items[i].second;
+                    const int index = items[i].first;
+                    try {
+                        const auto stamp = previewStamp(file);
+                        if (hit && (!stamp || stamp == hit->stamp)) continue;
+                        const std::string id = PreviewCache::key(file.raw());
+                        const auto recent = cache->get(id, height);
+                        if (recent && recent->stamp == stamp) {
+                            changed[index] = unpack(*recent, height);
+                        } else {
+                            if (cancel->load()) { cache->flush(); return; }
+                            auto pb = renderPreview(file, height);
+                            if (pb && stamp) {
+                                auto image = std::make_shared<PreviewCache::Image>();
+                                image->stamp = stamp;
+                                image->width = pb->get_width();
+                                for (int y = 0; y < height; ++y)
+                                    image->rgb.append(reinterpret_cast<const char*>(pb->get_pixels() + y*pb->get_rowstride()), 3*image->width);
+                                cache->put(id, height, image);
+                            }
+                            if (pb || !hit) changed[index] = pb;
+                        }
+                    } catch (...) {
+                        if (!hit) changed[index] = {};
+                    }
+                    if (!changed.empty() && (i == 0 || changed.size() >= 4 || height == 48)) {
+                        send(std::move(changed), false);
+                        changed.clear();
+                    }
+                }
+                if (!changed.empty()) {
+                    send(std::move(changed), false);
+                    changed.clear();
+                }
+            }
+            cache->flush();
+            send({}, true);
         });
+    });
+}
+} // namespace
+
+void AlbumBrowser::loadCoverThumbnails()
+{
+    if (coverCancel_) coverCancel_->store(true);
+    coverCancel_ = std::make_shared<std::atomic<bool>>(false);
+    std::vector<Request> jobs;
+    for (const auto& node : nodes_) {
+        if (node.type != AlbumNodeType::ALBUM) continue;
+        const auto file = albumCover(node);
+        if (!file.empty()) jobs.emplace_back(node.id, file);
     }
+    requestAlbumPreviews(std::move(jobs), 32, coverCancel_, [this](const Delivery& batch, bool) {
+        if (batch.empty()) return;
+        model_->foreach_iter([this, &batch](const Gtk::TreeModel::iterator& iter) -> bool {
+            const int id = (*iter)[columns_.nodeId];
+            auto item = batch.find(id);
+            if (item != batch.end() && item->second) {
+                coverCache_[id] = item->second;
+                (*iter)[columns_.coverPixbuf] = item->second;
+            }
+            return false;
+        });
+    });
 }
 
 // ---- Panel sizing (header drag / collapse) ----
@@ -2321,7 +2462,8 @@ void AlbumBrowser::showAlbumHoverPopup(const Gtk::TreeModel::Path& path)
 
     // Restart the preview for this album
     cycleConn_.disconnect();
-    const int session = ++hoverPopupSession_;
+    if (hoverCancel_) hoverCancel_->store(true);
+    hoverCancel_ = std::make_shared<std::atomic<bool>>(false);
     cycleFiles_ = std::move(files);
     cyclePixbufs_.clear();
     cycleLoading_.clear();
@@ -2336,24 +2478,14 @@ void AlbumBrowser::showAlbumHoverPopup(const Gtk::TreeModel::Path& path)
     hoverPopup_->show();
     popupVisible_ = true;
 
-    // Load the visible thumbnails; slow scrolling starts once they are in.
-    const int initial = std::min<int>(5, static_cast<int>(cycleFiles_.size()));
-    std::vector<Glib::ustring> initialPaths(cycleFiles_.begin(), cycleFiles_.begin() + initial);
-    std::vector<int> indices;
-    for (int i = 0; i < initial; i++) {
-        indices.push_back(i);
-        cycleLoading_.insert(i);
-    }
-    steep::runBackground([this, initialPaths, indices, session]() {
-        loadCycleThumbsWorker(initialPaths, indices, session, true);
-    });
+    requestCycleThumbs(0, std::min<int>(5, cycleFiles_.size()), true);
 }
 
 void AlbumBrowser::hideAlbumHoverPopup()
 {
     hoverPopupTimer_.disconnect();
     cycleConn_.disconnect();
-    ++hoverPopupSession_;
+    if (hoverCancel_) hoverCancel_->store(true);
     cycleFiles_.clear();
     cyclePixbufs_.clear();
     cycleLoading_.clear();
@@ -2364,54 +2496,22 @@ void AlbumBrowser::hideAlbumHoverPopup()
     }
 }
 
-void AlbumBrowser::loadCycleThumbsWorker(std::vector<Glib::ustring> files, std::vector<int> indices, int session, bool startCycleWhenDone)
+void AlbumBrowser::requestCycleThumbs(int start, int count, bool startCycleWhenDone)
 {
-    for (size_t i = 0; i < files.size(); ++i) {
-        if (session != hoverPopupSession_) {
-            return;
+    std::vector<Request> jobs;
+    for (int i = start; i < start + count; ++i) {
+        jobs.emplace_back(i, cycleFiles_[i]);
+        cycleLoading_.insert(i);
+    }
+    requestAlbumPreviews(std::move(jobs), 48, hoverCancel_, [this, startCycleWhenDone](const Delivery& batch, bool done) {
+        if (!popupVisible_) return;
+        for (const auto& item : batch) {
+            cycleLoading_.erase(item.first);
+            cyclePixbufs_[item.first] = item.second;
         }
-
-        Glib::RefPtr<Gdk::Pixbuf> pixbuf;
-        try {
-            Thumbnail* thm = CacheManager::getInstance()->getEntry(files[i]);
-            if (thm) {
-                double scale = 1.0;
-                rtengine::IImage8* img = thm->processThumbImage(48, scale);
-                if (img) {
-                    auto pb = Gdk::Pixbuf::create_from_data(
-                        img->getData(), Gdk::COLORSPACE_RGB, false, 8,
-                        img->getWidth(), img->getHeight(), img->getWidth() * 3);
-                    pixbuf = pb->copy();
-                    delete img;
-                }
-                thm->decreaseRef();
-            }
-        } catch (...) {}
-
-        const int idx = indices[i];
-        Glib::signal_idle().connect_once([this, session, idx, pixbuf]() {
-            if (session != hoverPopupSession_) {
-                return;
-            }
-            cycleLoading_.erase(idx);
-            // A null entry marks an unloadable file so the cycle can skip past it
-            cyclePixbufs_[idx] = pixbuf;
-            if (popupVisible_) {
-                applyCycleImages();
-            }
-        });
-    }
-
-    if (startCycleWhenDone) {
-        // Queued after the per-thumb idles above, so the visible thumbnails
-        // have all been delivered by the time this starts the scroll.
-        Glib::signal_idle().connect_once([this, session]() {
-            if (session != hoverPopupSession_ || !popupVisible_) {
-                return;
-            }
-            startCycleTimer();
-        });
-    }
+        if (!batch.empty()) applyCycleImages();
+        if (done && startCycleWhenDone) startCycleTimer();
+    });
 }
 
 void AlbumBrowser::applyCycleImages()
@@ -2460,15 +2560,11 @@ void AlbumBrowser::startCycleTimer()
             // Preload the incoming thumbnail; advance on a later tick once
             // it has finished loading.
             if (!cycleLoading_.count(next)) {
-                cycleLoading_.insert(next);
-                const Glib::ustring nextFile = cycleFiles_[next];
-                const int session = hoverPopupSession_;
-                steep::runBackground([this, nextFile, next, session]() {
-                    loadCycleThumbsWorker({nextFile}, {next}, session, false);
-                });
+                requestCycleThumbs(next, 1, false);
             }
             return true;
         }
+        if (n > 10) cyclePixbufs_.erase(cycleStart_);
         cycleStart_ = (cycleStart_ + 1) % n;
         applyCycleImages();
         return true;

@@ -345,11 +345,8 @@ private:
     std::size_t firstViewportCandidate_(int x, int y) const;
     void rebuildDrawableEntries_();
     void syncEntryOffset_(ThumbBrowserEntryBase* entry);
-    // Periodically release cell surfaces for entries far outside the viewport.
-    // Without this, every entry the user has ever scrolled past keeps its
-    // buffers for the whole folder session.
-    void maybeEvictOffscreenBuffers_(std::size_t firstVisible, std::size_t lastVisible);
-    unsigned evictSweepCounter_ = 0;
+    // Keep an index only. The list may be filtered or reordered between draws.
+    std::size_t evictCursor_ = 0;
     bool onRedrawIdle_ ();
     steep::motion::Handle pulseAnim_;
     unsigned pulseSerial_ = 0;

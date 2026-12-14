@@ -18,6 +18,7 @@
  */
 #include "guiutils.h"
 #include "thumbbrowserentrybase.h"
+#include "autolookpreview.h"
 #include "phototagwidgets.h"
 
 #include "options.h"
@@ -239,7 +240,7 @@ void ThumbBrowserEntryBase::addButtonSet (LWButtonSet* bs)
     buttonSet = bs;
 }
 
-void ThumbBrowserEntryBase::updateBackBuffer ()
+void ThumbBrowserEntryBase::updateBackBuffer (const Glib::RefPtr<Gdk::Pixbuf>& look)
 {
     if (!parent) {
         return;
@@ -267,7 +268,7 @@ void ThumbBrowserEntryBase::updateBackBuffer ()
 
     bbSelected = selected;
     bbFramed = framed;
-    bbPreview = preview.data();
+    bbPreview = look ? look->get_pixels() : preview.data();
 
     Cairo::RefPtr<Cairo::Context> cc = Cairo::Context::create(surface);
 
@@ -311,7 +312,17 @@ void ThumbBrowserEntryBase::updateBackBuffer ()
         hidpi::DeviceCoord deviceOffset = prevPos.scaleToDevice(activeDeviceScale);
         const hidpi::ScaledDeviceSize target = previewSize.scaleToDevice(activeDeviceScale);
 
-        if (previewDataLayout.width == target.width && previewDataLayout.height == target.height) {
+        if (look) {
+            cc->save();
+            cc->rectangle(prevPos.x, prevPos.y, previewSize.width, previewSize.height);
+            cc->clip();
+            cc->translate(prevPos.x, prevPos.y);
+            cc->scale(double(previewSize.width) / look->get_width(),
+                      double(previewSize.height) / look->get_height());
+            Gdk::Cairo::set_source_pixbuf(cc, look, 0, 0);
+            cc->paint();
+            cc->restore();
+        } else if (previewDataLayout.width == target.width && previewDataLayout.height == target.height) {
             // clang-format off
             backBuffer->copyRGBCharData(
                 preview.data(),
@@ -917,6 +928,14 @@ void ThumbBrowserEntryBase::drawSelectionHighlight (Cairo::RefPtr<Cairo::Context
     cc->restore();
 }
 
+void ThumbBrowserEntryBase::requestVisibleLook()
+{
+    MYREADERLOCK(l, lockRW);
+    if (drawable && !filtered && !preview.empty()) {
+        steep::autolook::preview(thumbnail, previewSize.height * activeDeviceScale);
+    }
+}
+
 void ThumbBrowserEntryBase::draw (Cairo::RefPtr<Cairo::Context> cc)
 {
     if (!drawable || !parent) {
@@ -925,6 +944,13 @@ void ThumbBrowserEntryBase::draw (Cairo::RefPtr<Cairo::Context> cc)
 
     MYREADERLOCK(l, lockRW);  // No resizes, position moves etc. inbetween
 
+    // Only visible browser/filmstrip tiles ask for a look. Never put these
+    // temporary pixels in the size slots, editor placeholders or disk cache.
+    Glib::RefPtr<Gdk::Pixbuf> look;
+    if (steep::autolook::mode() != steep::autolook::Off && !preview.empty()
+            && parent->getLocation() != ThumbBrowserBase::THLOC_BATCHQUEUE) {
+        look = steep::autolook::preview(thumbnail, previewSize.height * activeDeviceScale);
+    }
     bool shouldUpdateBackBuffer = [&]() -> bool {
         if (!backBuffer || backBuffer->isDirty()) return true;
 
@@ -937,7 +963,7 @@ void ThumbBrowserEntryBase::draw (Cairo::RefPtr<Cairo::Context> cc)
         int bbHeight = backBuffer->getHeight();
         hidpi::ScaledDeviceSize device = expected.scaleToDevice(activeDeviceScale);
         if (device.width != bbWidth || device.height != bbHeight
-                || preview.data() != bbPreview) {
+                || (look ? look->get_pixels() : preview.data()) != bbPreview) {
             return true;
         }
 
@@ -945,7 +971,7 @@ void ThumbBrowserEntryBase::draw (Cairo::RefPtr<Cairo::Context> cc)
     }();
 
     if (shouldUpdateBackBuffer) {
-        updateBackBuffer();
+        updateBackBuffer(look);
     }
     if (!backBuffer->surfaceCreated()) return;
 

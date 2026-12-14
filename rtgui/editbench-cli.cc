@@ -10,10 +10,16 @@
  *    STEEP_CLI_EDIT_BENCH=<raw file>     run the bench instead of the CLI
  *    STEEP_CLI_EDIT_BENCH_TARGET=<name>  locallab (default) | lensblur | chmixer |
  *                                        vibrance | exposure | spotsel | pan |
- *                                        wb | grain | gradient
+ *                                        wb | grain | gradient | lensdepth |
+ *                                        locallab2 | filmprint | filmsaturation |
+ *                                        filmsize | filmsoftness | aimask
  *    STEEP_CLI_EDIT_BENCH_STEPS=<n>      edits to time (default 30)
  *    STEEP_CLI_EDIT_BENCH_SKIP=<n>       crop subsampling, 4 ~ fit zoom
  *    STEEP_CLI_EDIT_BENCH_PP3=<file>     profile applied on top of defaults
+ *    STEEP_CLI_EDIT_BENCH_CHECK_AI=1     fail on a threshold flip, a delta
+ *                                        over one 16-bit code or unstable export
+ *    STEEP_CLI_EDIT_BENCH_INTERVAL_MS=N  tone, local, lens or film burst (crop gaps)
+ *    STEEP_CLI_EDIT_BENCH_INTERRUPT_MS=N  start refinement N ms before edit 2
  *    STEEP_CLI_EDIT_BENCH_OUT=<dir>      write the settled crop as PPM
  *
  *  A/B in one binary: STEEP_LEGACY_TONE, STEEP_LEGACY_SETTLE (engine switches).
@@ -56,8 +62,10 @@
 #endif
 
 #include <glibmm/miscutils.h>
+#include <glib/gstdio.h>
 
 #include "options.h"
+#include "maskdisplay.h"
 #include "rtengine/fullqualitytwin.h"
 #include "rtengine/image8.h"
 #include "rtengine/imagesource.h"
@@ -70,7 +78,9 @@
 #include "rtengine/rtengine.h"
 #ifdef RT_AI_MASKING
 #include "rtengine/aimaskcache.h"
+#include "rtengine/aiidlereaper.h"
 #include "rtengine/aimaskinput.h"
+#include "rtengine/partnerdepthstore.h"
 #include "rtengine/aisegmentation.h"
 #include "rtengine/aisubjectmodel.h"
 #endif
@@ -136,6 +146,9 @@ public:
                 keptH = image->getHeight();
             }
         }
+        if (recordArrivals) {
+            arrivals.push_back(BenchClock::now());
+        }
         ++published;
         cond.notify_all();
     }
@@ -169,6 +182,8 @@ public:
     std::mutex mutex;
     std::condition_variable cond;
     unsigned long published = 0;
+    bool recordArrivals = false;
+    std::vector<BenchClock::time_point> arrivals;
     bool keepNext = false;
     std::vector<unsigned char> kept;
     int keptW = 0;
@@ -207,7 +222,23 @@ void applyEdit(rtengine::procparams::ProcParams& p, const std::string& target, i
     } else if (target == "exposure") {
         p.toneCurve.expcomp = 0.05 * wave;
         event = rtengine::EvExpComp;
+    } else if (target == "filmprint" || target == "filmsaturation" || target == "filmsize" || target == "filmsoftness") {
+        p.filmPresets.enabled = true;
+        if (target == "filmprint") {
+            p.filmPresets.printExposure = 0.1 * wave;
+        } else if (target == "filmsaturation") {
+            p.filmPresets.saturation = 5 * wave;
+        } else if (target == "filmsize") {
+            p.filmPresets.halationSize = 5 * wave;
+        } else {
+            p.filmPresets.outputSoftness = 5 * wave;
+        }
+        event = -EFFECTS;
+    } else if (target == "filmgrain") {
+        p.filmPresets.grain = 20 + 5 * wave;
+        event = -RGBCURVE;
     } else if (target == "spotsel") {
+        p.locallab.selspot = step % p.locallab.spots.size();
         event = rtengine::EvLocallabSpotSelected;
     } else if (target == "locallab2") {
         p.locallab.spots[2].expcomp = 0.1 * wave + 0.2;
@@ -229,13 +260,12 @@ void applyEdit(rtengine::procparams::ProcParams& p, const std::string& target, i
         p.grain.enabled = true;
         p.grain.strength = 20 + 10 * wave;
         event = -EFFECTS;
-    } else if (target == "lensblur") {
-        // Lens Blur's Amount dragged, on a tilted plane (no depth map to
-        // wait for): every step redraws the blur. The panel's events map to
-        // RGBCURVE.
+    } else if (target == "lensblur" || target == "lensdepth") {
+        // Lens Blur Amount on a tilted plane or estimated depth field.
+        // STEEP_LENSBLUR_DEPTH supplies a repeatable probe for lensdepth.
         p.lensBlur.enabled = true;
         p.lensBlur.model = 2;
-        p.lensBlur.focusMode = 1;
+        p.lensBlur.focusMode = target == "lensdepth" ? 0 : 1;
         p.lensBlur.amount = 30 + 5 * wave;
         event = -RGBCURVE;
     } else if (target == "gradient") {
@@ -254,6 +284,34 @@ int runHeadlessEditBench(const char* file)
 {
     const std::string target = std::getenv("STEEP_CLI_EDIT_BENCH_TARGET") ? std::getenv("STEEP_CLI_EDIT_BENCH_TARGET") : "locallab";
     const int steps = std::max(1, envInt("STEEP_CLI_EDIT_BENCH_STEPS", 30));
+
+    if (target == "profilesave") {
+        // Exercise real profile serialization without touching a user's
+        // sidecar or creating a profile in their cache.
+        char* folder = g_dir_make_tmp("steep-profile-XXXXXX", nullptr);
+        if (!folder) {
+            return 2;
+        }
+        const auto sidecar = Glib::build_filename(folder, "image.pp3");
+        const auto cache = Glib::build_filename(folder, "cache.pp3");
+        const auto missing = Glib::build_filename(folder, "missing", "image.pp3");
+        rtengine::procparams::ProcParams p, loaded;
+        p.toneCurve.expcomp = 0.5;
+        bool ok = p.save(sidecar, cache) == 0;
+        p.toneCurve.expcomp = 1.;
+        ok = ok && p.save(missing, cache) == 1 && !loaded.load(cache) && loaded.toneCurve.expcomp == 1.;
+        ok = ok && !loaded.load(sidecar) && loaded.toneCurve.expcomp == 0.5;
+        p.toneCurve.expcomp = 1.5;
+        ok = ok && p.save(sidecar, missing) == 2 && !loaded.load(sidecar) && loaded.toneCurve.expcomp == 1.5;
+        ok = ok && p.save(missing, missing) == 3 && p.save("", missing) == 2;
+        ok = ok && p.save(sidecar, cache) == 0 && !loaded.load(cache) && loaded.toneCurve.expcomp == 1.5;
+        g_remove(sidecar.c_str());
+        g_remove(cache.c_str());
+        ok = g_rmdir(folder) == 0 && ok;
+        g_free(folder);
+        std::printf("[cliEditBench] profile save, partial failures and retry passed=%d\n", int(ok));
+        return ok ? 0 : 2;
+    }
 
     const Glib::ustring path(file);
     const Glib::ustring ext = path.substr(path.rfind('.') + 1).lowercase();
@@ -312,7 +370,18 @@ int runHeadlessEditBench(const char* file)
         spot.expexpose = true;
         spot.visiexpose = true;
         spot.expcomp = 0.2;
-        if (target == "aimask") {
+        if (target == "spotsel") {
+            const int count = std::max(1, std::min(100, envInt("STEEP_CLI_EDIT_BENCH_SPOTS", 2)));
+            const auto firstSpot = spot;
+            params.locallab.spots.resize(count, firstSpot);
+            for (int i = 0; i < count; ++i) {
+                params.locallab.spots[i].expcomp = 0.1 * (1 + (i % 4));
+                if (std::getenv("STEEP_CLI_MASK_FRAME")) {
+                    params.locallab.spots[i].centerX = -300 + i * 10;
+                    params.locallab.spots[i].shape = (i%2 == 0) ? "ELI" : "RECT";
+                }
+            }
+        } else if (target == "aimask") {
             spot.useAIMask = true;
             spot.aiMaskClass = envInt("STEEP_CLI_EDIT_BENCH_AICLASS", 8);
         }
@@ -418,6 +487,30 @@ int runHeadlessEditBench(const char* file)
         cropListener.keepNext = false;
     }
 
+#ifdef RT_AI_MASKING
+    if (target == "lensdepth" && envInt("STEEP_CLI_DEPTH_LEAD_MS", 0) > 0) {
+        rtengine::warmSceneDepthModel();
+        std::this_thread::sleep_for(std::chrono::milliseconds(envInt("STEEP_CLI_DEPTH_LEAD_MS", 0)));
+    }
+#endif
+    if (target == "lensdepth" && !std::getenv("STEEP_LENSBLUR_DEPTH")
+            && !std::getenv("STEEP_CLI_LENS_COLD")) {
+        bool ready = false;
+#ifdef RT_AI_MASKING
+        const auto depthStart = BenchClock::now();
+        auto* source = ii->getImageSource();
+        ready = bool(rtengine::prepareSceneDepth(source, params, source->getWB(), true));
+        std::printf("[cliEditBench] lens depth ready=%d setup=%.1fms\n", int(ready),
+                    std::chrono::duration<double, std::milli>(BenchClock::now() - depthStart).count());
+#endif
+        if (!ready) {
+            std::fprintf(stderr, "Lens depth benchmark requires an available map\n");
+            crop->setListener(nullptr);
+            rtengine::StagedImageProcessor::destroy(ipc);
+            return 2;
+        }
+    }
+
     if (target == "pan") {
         cropListener.skip = 1;
         cropListener.winW = std::min(1920, cropListener.fullW);
@@ -508,14 +601,17 @@ int runHeadlessEditBench(const char* file)
         crop->setListener(nullptr);
         crop->destroy();
         rtengine::StagedImageProcessor::destroy(ipc);
-        ii->decreaseRef();
+        // create() transferred the image reference to the processor.
         return 0;
     }
 
     const std::string imageId = path.raw();
     const auto masksReady = [&]() {
 #ifdef RT_AI_MASKING
-        return rtengine::AIMaskCache::getInstance().hasCachedMasks(imageId);
+        const auto key = rtengine::aiMaskGeometryKey(params);
+        auto& cache = rtengine::AIMaskCache::getInstance();
+        return cache.hasCachedMasks(imageId, key)
+            && (!rtengine::aiMasksNeedDepth(params) || cache.hasDepthClasses(imageId, key));
 #else
         return false;
 #endif
@@ -537,9 +633,7 @@ int runHeadlessEditBench(const char* file)
         crop->destroy();
         rtengine::StagedImageProcessor::destroy(ipc);
         std::fprintf(stderr, "[cliEditBench] aiswitch first processor destroyed\n");
-        // ii is left alone: releasing it here segfaults with the AI mask
-        // worker idle too (STEEP_AIMASK_SYNC=1) -- this bench's teardown
-        // problem, the reason the other paths leave through _Exit.
+        // Destroying the processor released its image source.
 
         const Glib::ustring path2(second);
         rtengine::InitialImage* ii2 = rtengine::InitialImage::load(path2, isRaw, &error, nullptr);
@@ -573,25 +667,81 @@ int runHeadlessEditBench(const char* file)
                     open2, static_cast<int>(rtengine::AIMaskCache::getInstance().hasCachedMasks(id2)), ready2,
                     static_cast<int>(repainted), static_cast<int>(masksReady()));
         std::fflush(stdout);
-        std::_Exit(0);
+        crop2->setListener(nullptr);
+        crop2->destroy();
+        rtengine::StagedImageProcessor::destroy(ipc2);
+        return 0;
     }
 #endif
 
+    const bool plainSelection = target == "spotsel" && !std::getenv("STEEP_BENCH_RENDER_SELECTION");
+    const auto framesAtStart = cropListener.count();
     std::vector<double> passes;
     std::vector<double> pendingPasses;
+    const int intervalMs = (target == "exposure" || target == "locallab" || target == "locallab2"
+                            || target == "lensblur" || target == "lensdepth" || target.rfind("film", 0) == 0)
+        ? std::max(0, envInt("STEEP_CLI_EDIT_BENCH_INTERVAL_MS", 0)) : 0;
+    const int interruptMs = intervalMs ? 0 : envInt("STEEP_CLI_EDIT_BENCH_INTERRUPT_MS", 0);
+    if (intervalMs) {
+        std::lock_guard<std::mutex> lock(cropListener.mutex);
+        cropListener.recordArrivals = true;
+    }
+    const auto burstStart = BenchClock::now();
+    bool burstOK = true;
+    bool lastMaskPending = false;
     for (int step = 1; step <= steps; ++step) {
+        if (intervalMs) {
+            std::this_thread::sleep_until(burstStart + std::chrono::milliseconds(intervalMs) * (step - 1));
+        }
+        const bool interrupt = step == 2 && interruptMs > 0 && (target == "exposure" || target == "lensblur"
+            || target == "lensdepth" || target.rfind("film", 0) == 0);
+        if (interrupt) {
+            ipc->startProcessing(M_HIGHQUAL | M_MONITOR);
+            std::this_thread::sleep_for(std::chrono::milliseconds(interruptMs));
+        }
         seen = cropListener.count();
         start = BenchClock::now();
         const bool readyBefore = masksReady();
+        lastMaskPending = aiBench && !readyBefore;
         rtengine::procparams::ProcParams* p = ipc->beginUpdateParams();
         int event = rtengine::EvExpComp;
         applyEdit(*p, target, step, event);
+        if (plainSelection) {
+            rtengine::endSpotSelection(ipc);
+            passes.push_back(std::chrono::duration<double, std::milli>(BenchClock::now() - start).count());
+            continue;
+        }
         if (event < 0) {
             ipc->endUpdateParams(-event);   // raw refresh flags
         } else {
             ipc->endUpdateParams(rtengine::ProcEvent(event));
         }
+        if (intervalMs && step < steps) {
+            continue;
+        }
         const double ms = timePass(ipc, cropListener, seen, start);
+        if (intervalMs) {
+            std::lock_guard<std::mutex> lock(cropListener.mutex);
+            cropListener.recordArrivals = false;
+            const auto& frames = cropListener.arrivals;
+            burstOK = ms >= 0 && !frames.empty();
+            if (burstOK) {
+                const auto elapsed = [](BenchClock::duration d) {
+                    return std::chrono::duration<double, std::milli>(d).count();
+                };
+                for (size_t i = 1; i < frames.size(); ++i) {
+                    passes.push_back(elapsed(frames[i] - frames[i-1]));
+                }
+                std::printf("[cliEditBench] burst steps=%d interval=%dms frames=%zu first=%.1fms maxGap=%.1fms\n",
+                            steps, intervalMs, frames.size(), elapsed(frames.front() - burstStart),
+                            passes.empty() ? 0. : *std::max_element(passes.begin(), passes.end()));
+            }
+            continue;
+        }
+        if (interrupt) {
+            std::printf("[cliEditBench] interrupt delay=%dms firstFrame=%.1fms frames=%lu\n",
+                        interruptMs, ms, cropListener.count() - seen);
+        }
         if (ms >= 0) {
             passes.push_back(ms);
             if (aiBench && !readyBefore) {
@@ -614,7 +764,11 @@ int runHeadlessEditBench(const char* file)
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         const double readyMs = std::chrono::duration<double, std::milli>(BenchClock::now() - benchStart).count();
-        const bool repainted = wasReady || cropListener.waitBeyond(quiet, 3000);
+        // The depth cache can become readable during the last edit's drain,
+        // before the AI worker finishes refining and posts its repaint.
+        // Account for that frame before counting overlay-only requests.
+        const bool waitForRepaint = !wasReady || (lastMaskPending && quiet == seen + 1);
+        const bool repainted = !waitForRepaint || cropListener.waitBeyond(quiet, 3000);
         while (cropListener.waitBeyond(cropListener.count(), 250)) {
         }
         double pendingMax = 0.0;
@@ -627,18 +781,152 @@ int runHeadlessEditBench(const char* file)
                     static_cast<int>(repainted));
     }
 
+    if (std::getenv("STEEP_CLI_MASK_FRAME") && (plainSelection || aiBench)) {
+        const auto before = cropListener.count();
+        MaskDisplay overlay;
+        const int rows = int(params.locallab.spots.size());
+        int hits = 0;
+        std::vector<double> samples;
+        std::vector<unsigned char> alpha;
+        for (int i = 0; i < 32; ++i) {
+            const int index = i % 2 ? rows-1 : 0;
+            const auto begin = BenchClock::now();
+            auto frame = rtengine::MaskFrame::capture(ipc, index, 1600);
+            // Selection commits are asynchronous. As in the GUI, retry a
+            // busy parameter lock without holding it across a render.
+            while (!frame && BenchClock::now()-begin < std::chrono::seconds(1)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                frame = rtengine::MaskFrame::capture(ipc, index, 1600);
+            }
+            if (!frame) {
+                std::fprintf(stderr, "[maskFrame] could not snapshot %d\n", index);
+                burstOK = false;
+                break;
+            }
+            overlay.hide();
+            overlay.request(frame,0);
+            if (overlay.ready()) {
+                ++hits;
+                samples.push_back(std::chrono::duration<double,std::milli>(BenchClock::now()-begin).count());
+            }
+            while (!overlay.ready() && BenchClock::now()-begin < std::chrono::seconds(5)) {
+                overlay.poll();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!overlay.ready()) { burstOK = false; break; }
+            if (i < 2) {
+                const double ms = std::chrono::duration<double,std::milli>(BenchClock::now()-begin).count();
+                if (!frame->render(alpha) || alpha.empty()) { burstOK = false; break; }
+                std::printf("[maskFrame] index=%d first=%.2fms peak=%d\n", index, ms, int(*std::max_element(alpha.begin(),alpha.end())));
+            }
+        }
+        if (burstOK) {
+            // Exercise the same worker and cache with a superseded request.
+            auto first = rtengine::MaskFrame::capture(ipc,0,1600);
+            if (!first) {
+                burstOK = false;
+            } else {
+                auto variant = std::make_shared<rtengine::MaskFrame>(*first);
+                auto& spot = variant->local.spots.front();
+                std::vector<unsigned char> original, changed;
+                bool ok = first->render(original);
+                spot.expcomp += 0.5;
+                ok = ok && first->same(*variant);
+                spot.transit += 1;
+                ok = ok && !first->same(*variant);
+                spot.transit -= 1;
+                if (aiBench) {
+                    spot.aiMaskInvert = !spot.aiMaskInvert;
+                    ok = ok && !first->same(*variant) && variant->render(changed) && changed != original;
+                    spot.aiMaskInvert = !spot.aiMaskInvert;
+                    rtengine::MaskStroke brush;
+                    brush.radius = .1;
+                    brush.hardness = 1.;
+                    brush.points.push_back({.5,.5});
+                    spot.aiMaskPaint.strokes.push_back(brush);
+                    const size_t center = size_t(first->height()/2)*first->width()+first->width()/2;
+                    ok = ok && !first->same(*variant) && variant->render(changed) && changed[center] >= 250;
+                    spot.aiMaskPaint.strokes[0].add = false;
+                    ok = ok && variant->render(changed) && changed[center] <= 5;
+                    spot.aiMaskPaint.strokes.clear();
+                    spot.aiMaskShapeOp = 2;
+                    ok = ok && variant->render(changed) && changed[center] <= 5;
+                } else {
+                    spot.shape = "POLY";
+                    spot.polyMaskPoints = {first->fw/4,first->fh/4, 3*first->fw/4,first->fh/4,
+                        3*first->fw/4,3*first->fh/4, first->fw/4,3*first->fh/4};
+                    ok = ok && !first->same(*variant) && variant->render(changed)
+                        && changed != original && changed.front() == 0
+                        && changed[size_t(first->height()/2)*first->width()+first->width()/2] > 240;
+                }
+                overlay.request(variant,1);
+                overlay.hide();
+                overlay.request(first,2);
+                const auto deadline = BenchClock::now()+std::chrono::seconds(5);
+                while (!overlay.ready() && BenchClock::now()<deadline) {
+                    overlay.poll();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                ok = ok && overlay.ready();
+                std::printf("[maskFrame] coverageAndSwitch=%d\n",int(ok));
+                burstOK = burstOK && ok;
+            }
+        }
+        overlay.hide();
+        std::sort(samples.begin(),samples.end());
+        const double p95 = samples.empty() ? -1. : samples[samples.size()*95/100];
+        const auto frames = cropListener.count()-before;
+        std::printf("[maskFrame] rows=%d hits=%d p95=%.3fms cropFrames=%lu\n",rows,hits,p95,frames);
+        burstOK = burstOK && hits >= 30 && !frames;
+    }
+
+    bool selectionOK = true;
+    if (plainSelection) {
+        cropListener.waitBeyond(framesAtStart, 250);
+        const auto frames = cropListener.count() - framesAtStart;
+        auto* selected = ipc->beginUpdateParams();
+        selectionOK = !frames && selected->locallab.selspot == int(steps % selected->locallab.spots.size());
+        std::printf("[cliEditBench] selection spots=%zu frames=%lu correct=%d\n",
+                    selected->locallab.spots.size(), frames, int(selectionOK));
+        ipc->endUpdateParams(0);
+    }
+
+#ifdef RT_AI_MASKING
+    // A short cold run can end while only the whole-frame estimate is visible.
+    // Wait for the refined store entry before comparing settled pixels.
+    if (target == "lensdepth" && std::getenv("STEEP_CLI_LENS_COLD") && !std::getenv("STEEP_LENSBLUR_DEPTH")) {
+        const auto imageId = ii->getImageSource()->getFileName().raw();
+        const auto deadline = BenchClock::now() + std::chrono::seconds(60);
+        while (!rtengine::PartnerDepthStore::getInstance().peekSceneDepth(
+                    imageId, cropListener.fullW, cropListener.fullH, params.icm.workingProfile)) {
+            if (BenchClock::now() >= deadline) {
+                std::fprintf(stderr, "Timed out waiting for refined scene depth\n");
+                burstOK = false;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        while (cropListener.waitBeyond(cropListener.count(), 300)) {
+        }
+    }
+#endif
+
     // Settle on a fixed final value so two builds compare the same edit.
     {
         rtengine::procparams::ProcParams* p = ipc->beginUpdateParams();
         int event = rtengine::EvExpComp;
         applyEdit(*p, target, 2, event);
         seen = cropListener.count();
-        if (event < 0) {
-            ipc->endUpdateParams(-event);
+        if (plainSelection) {
+            rtengine::endSpotSelection(ipc);
         } else {
-            ipc->endUpdateParams(rtengine::ProcEvent(event));
+            if (event < 0) {
+                ipc->endUpdateParams(-event);
+            } else {
+                ipc->endUpdateParams(rtengine::ProcEvent(event));
+            }
+            timePass(ipc, cropListener, seen, BenchClock::now());
         }
-        timePass(ipc, cropListener, seen, BenchClock::now());
     }
 
     seen = cropListener.count();
@@ -654,39 +942,75 @@ int runHeadlessEditBench(const char* file)
     auto pct = [&](double q) {
         return passes.empty() ? -1.0 : passes[std::min(passes.size() - 1, size_t(q * passes.size()))];
     };
-    std::printf("[cliEditBench] target=%s n=%zu p10=%.1fms p50=%.1fms p90=%.1fms settle=%.1fms\n",
-                target.c_str(), passes.size(), pct(0.1), pct(0.5), pct(0.9), settleMs);
+    std::printf("[cliEditBench] target=%s%s n=%zu p10=%.1fms p50=%.1fms p90=%.1fms settle=%.1fms\n",
+                target.c_str(), intervalMs ? "-frame-gaps" : "", passes.size(), pct(0.1), pct(0.5), pct(0.9), settleMs);
 
 #ifdef RT_AI_MASKING
-    if (aiBench && masksReady()) {
+    bool analysisOK = !aiBench || masksReady();
+    if (aiBench && analysisOK) {
         // The editor's maps against export's: simpleprocess decodes the file
         // again and calls ensureAIMasks() on its own source.
         const unsigned long long editorHash = hashAIMaps();
+        const auto selected = static_cast<rtengine::AISegClass>(params.locallab.spots[0].aiMaskClass);
+        auto before = rtengine::AIMaskCache::getInstance().getMaskSnapshot(selected);
+        // Two simultaneous RAW sources plus the editor's inference arenas
+        // can exhaust the commit limit before the second demosaic starts.
+        rtengine::AIIdleReaper::releaseNow();
         int err = 0;
         rtengine::InitialImage* exportImage = rtengine::InitialImage::load(path, isRaw, &err, nullptr);
         if (exportImage && !err) {
             rtengine::ImageSource* src = exportImage->getImageSource();
-            if (isRaw) {
-                src->precomputeFullQuality(params);
+            const bool decoded = !isRaw || src->precomputeFullQuality(params);
+            if (!decoded) {
+                std::fprintf(stderr, "[cliEditBench] full quality comparison source unavailable\n");
             }
             rtengine::AIMaskCache::getInstance().invalidateAll();
-            const bool ok = rtengine::ensureAIMasks(src, params, src->getWB(), true);
+            const bool ok = decoded && rtengine::ensureAIMasks(src, params, src->getWB(), true, rtengine::aiMasksNeedDepth(params));
             const unsigned long long exportHash = hashAIMaps();
+            auto after = rtengine::AIMaskCache::getInstance().getMaskSnapshot(selected);
+            const bool verifyMasks = envInt("STEEP_CLI_EDIT_BENCH_CHECK_AI", 0);
+            bool parity = false;
+            if (before && after && before.width == after.width && before.height == after.height) {
+                double sum = 0;
+                float peak = 0;
+                int flips = 0;
+                for (int y = 0; y < before.height; ++y) {
+                    for (int x = 0; x < before.width; ++x) {
+                        const float a = (*before.mask)[y][x], b = (*after.mask)[y][x];
+                        const float delta = std::abs(a-b);
+                        sum += delta;
+                        peak = std::max(peak, delta);
+                        flips += (a >= .5f) != (b >= .5f);
+                    }
+                }
+                parity = flips == 0 && peak <= 1.f / 65535.f;
+                std::printf("[cliEditBench] selected class=%d meanAbs=%.9g maxAbs=%.9g thresholdFlips=%d\n",
+                            int(selected), sum / (before.width * before.height), peak, flips);
+            }
             std::printf("[cliEditBench] aimask editorMaps=%016llx exportMaps=%016llx exportOk=%d identical=%d\n",
                         editorHash, exportHash, static_cast<int>(ok), static_cast<int>(editorHash == exportHash));
-            // Tells a different input from a nondeterministic model: the
-            // same export path twice, and the synchronous path on the
-            // editor's own (now idle) source.
-            rtengine::AIMaskCache::getInstance().invalidateAll();
-            rtengine::ensureAIMasks(src, params, src->getWB(), true);
-            const unsigned long long exportAgain = hashAIMaps();
-            rtengine::AIMaskCache::getInstance().invalidateAll();
-            rtengine::ImageSource* editorSource = ii->getImageSource();
-            rtengine::ensureAIMasks(editorSource, params, editorSource->getWB(), true);
-            const unsigned long long editorSync = hashAIMaps();
-            std::printf("[cliEditBench] aimask exportAgain=%016llx (repeatable=%d) editorSourceSync=%016llx (matchesEditor=%d matchesExport=%d)\n",
-                        exportAgain, static_cast<int>(exportAgain == exportHash), editorSync,
-                        static_cast<int>(editorSync == editorHash), static_cast<int>(editorSync == exportHash));
+            before = {};
+            after = {};
+            analysisOK = ok && (!verifyMasks || parity);
+            if (ok && envInt("STEEP_CLI_EDIT_BENCH_REPEAT_AI", 1)) {
+                // Tells a different input from a nondeterministic model: the
+                // same export path twice, and the synchronous path on the
+                // editor's own (now idle) source.
+                rtengine::AIMaskCache::getInstance().invalidateAll();
+                const bool repeated = rtengine::ensureAIMasks(src, params, src->getWB(), true, rtengine::aiMasksNeedDepth(params));
+                const unsigned long long exportAgain = hashAIMaps();
+                rtengine::AIMaskCache::getInstance().invalidateAll();
+                rtengine::ImageSource* editorSource = ii->getImageSource();
+                const bool synced = rtengine::ensureAIMasks(editorSource, params, editorSource->getWB(), true, rtengine::aiMasksNeedDepth(params));
+                analysisOK = analysisOK && repeated && synced && (!verifyMasks || exportAgain == exportHash);
+                const unsigned long long editorSync = hashAIMaps();
+                std::printf("[cliEditBench] aimask exportAgain=%016llx (repeatable=%d) editorSourceSync=%016llx (matchesEditor=%d matchesExport=%d)\n",
+                            exportAgain, static_cast<int>(exportAgain == exportHash), editorSync,
+                            static_cast<int>(editorSync == editorHash), static_cast<int>(editorSync == exportHash));
+            }
+            exportImage->decreaseRef();
+        } else {
+            analysisOK = false;
         }
     }
 #endif
@@ -703,11 +1027,14 @@ int runHeadlessEditBench(const char* file)
         }
     }
 
-    // A measuring tool: leave without tearing the engine down, which crashed
-    // at exit here (the processor's worker tasks outlive this scope).
     std::fflush(stdout);
-    std::fflush(stderr);
-    std::_Exit(0);
+    crop->setListener(nullptr);
+    rtengine::StagedImageProcessor::destroy(ipc);
+#ifdef RT_AI_MASKING
+    return analysisOK && selectionOK && burstOK && settleMs >= 0 ? 0 : 2;
+#else
+    return selectionOK && burstOK && settleMs >= 0 ? 0 : 2;
+#endif
 }
 
 /*

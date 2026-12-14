@@ -1,4 +1,5 @@
 #include "depthestimator.h"
+#include "edittrace.h"
 #include "imagefloat.h"
 #include "iccstore.h"
 #include "color.h"
@@ -80,6 +81,9 @@ std::vector<float> runRegion(Ort::Session &model, const Imagefloat &src, const G
     std::vector<float> input(size * size * 3, 0.f);
     const auto matrix = ICCStore::getInstance()->workingSpaceMatrix(workingProfile);
     const float mean[] = {.485f, .456f, .406f}, stddev[] = {.229f, .224f, .225f};
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(2)
+#endif
     for (int y = 0; y < size; ++y)
         for (int x = 0; x < size; ++x) {
             const int sx = x0 + std::max(0, std::min(cw - 1, int((x - dx + .5) * cw / w)));
@@ -123,15 +127,13 @@ float sampleGrid(const std::vector<float> &g, int w, int h, float x, float y)
 
 DepthEstimator::DepthEstimator() = default;
 DepthEstimator::~DepthEstimator() = default;
-std::unique_ptr<Imagefloat> DepthEstimator::depth(const Imagefloat &src, const std::string &dir,
-                                                const Glib::ustring &workingProfile, float *farRatio)
+void DepthEstimator::prepare(const std::string& dir)
 {
-#ifndef RT_AI_MASKING
-    throw std::runtime_error("This build has no ONNX Runtime support");
-#else
+#ifdef RT_AI_MASKING
     if (!impl)
         impl = Impl::create();
     if (!impl->depthModel) {
+        const auto started = edittrace::nowUs();
         const auto path = Glib::build_filename(dir, "composite_depth.onnx");
 #ifdef _WIN32
         const auto utf16 = Glib::convert(path, "UTF-16LE", "UTF-8");
@@ -141,7 +143,19 @@ std::unique_ptr<Imagefloat> DepthEstimator::depth(const Imagefloat &src, const s
 #else
         impl->depthModel.reset(new Ort::Session(impl->env, path.c_str(), impl->options));
 #endif
+        edittrace::logf("[depth] session provider=%s setup=%.1fms", impl->directml ? "DirectML" : "CPU",
+                        (edittrace::nowUs() - started) / 1000.);
     }
+#endif
+}
+
+std::unique_ptr<Imagefloat> DepthEstimator::depth(const Imagefloat &src, const std::string &dir,
+                                                const Glib::ustring &workingProfile, float *farRatio)
+{
+#ifndef RT_AI_MASKING
+    throw std::runtime_error("This build has no ONNX Runtime support");
+#else
+    prepare(dir);
     constexpr int size = 518;
     const double ratio = double(size) / std::max(src.getWidth(), src.getHeight());
     const int w = std::max(1, int(src.getWidth() * ratio)), h = std::max(1, int(src.getHeight() * ratio));
@@ -149,6 +163,9 @@ std::unique_ptr<Imagefloat> DepthEstimator::depth(const Imagefloat &src, const s
     std::vector<float> input(size * size * 3);
     const auto matrix = ICCStore::getInstance()->workingSpaceMatrix(workingProfile);
     const float mean[] = {.485f, .456f, .406f}, stddev[] = {.229f, .224f, .225f};
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(2)
+#endif
     for (int y = 0; y < size; ++y)
         for (int x = 0; x < size; ++x) {
             const int sx = std::max(0, std::min(src.getWidth() - 1, int((x - dx + .5) * src.getWidth() / w)));
@@ -198,11 +215,13 @@ std::unique_ptr<Imagefloat> DepthEstimator::depth(const Imagefloat &src, const s
 }
 std::unique_ptr<Imagefloat> DepthEstimator::detailedDepth(const Imagefloat &src, const std::string &dir,
                                                         const Glib::ustring &workingProfile, int longEdge,
-                                                        float *farRatio)
+                                                        float *farRatio,
+                                                        const std::function<void(const Imagefloat&)>& onBase)
 {
 #ifndef RT_AI_MASKING
     throw std::runtime_error("This build has no ONNX Runtime support");
 #else
+    const auto started = edittrace::nowUs();
     // the whole frame first: it holds the layout every tile is fitted onto
     auto base = depth(src, dir, workingProfile, farRatio);
     const int bw = base->getWidth(), bh = base->getHeight();
@@ -211,6 +230,10 @@ std::unique_ptr<Imagefloat> DepthEstimator::detailedDepth(const Imagefloat &src,
     const int W = std::max(bw, int(std::lround(sw * s))), H = std::max(bh, int(std::lround(sh * s)));
     if (W <= bw + 32) return base;    // a small source has no more to give
 
+    const auto baseDone = edittrace::nowUs();
+    if (onBase) {
+        onBase(*base);
+    }
     std::vector<float> B(bw * bh);
     for (int y = 0; y < bh; ++y)
         for (int x = 0; x < bw; ++x) {
@@ -263,6 +286,7 @@ std::unique_ptr<Imagefloat> DepthEstimator::detailedDepth(const Imagefloat &src,
                 }
         }
 
+    const auto tilesDone = edittrace::nowUs();
     // The tiles add detail only: their fine structure on top of the whole
     // frame's layout. A tile's fit is good but not exact, and its own
     // large-scale shape would shift whole walls against the next tile's.
@@ -319,6 +343,9 @@ std::unique_ptr<Imagefloat> DepthEstimator::detailedDepth(const Imagefloat &src,
             const float v = 65535.f * std::max(0.f, std::min(1.f, snapped[y][x]));
             map->r(y, x) = map->g(y, x) = map->b(y, x) = v;
         }
+    edittrace::logf("[depth] base=%.1fms tiles=%.1fms finish=%.1fms",
+                    (baseDone - started) / 1000., (tilesDone - baseDone) / 1000.,
+                    (edittrace::nowUs() - tilesDone) / 1000.);
     return map;
 #endif
 }

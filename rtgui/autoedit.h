@@ -8,46 +8,17 @@
  */
 #pragma once
 
-#include <array>
+#include "autoeditlook.h"
 
 #include "rtengine/procparams.h"
 
 class Thumbnail;
+namespace Gtk { class Widget; class ComboBoxText; class Scale; }
 
-enum class SteepAutoEditMode {
-    Neutral,    // technical auto edit only
-    Grade,      // auto edit + color grade
-    GradeFilm,  // auto edit + film stock ("Film Lab")
-    GradedFilm  // auto edit + color grade + film stock, harmonized
-};
-
-// How strongly a frame shows each trait, 0..1, judged independently.
-//
-// These replace a winner-takes-all label. The six scenes were never mutually
-// exclusive -- a portrait can be shot at golden hour, a landscape can be a
-// night scene -- but they were tested in a fixed order by an if/else chain, so
-// whichever came first swallowed the frame whole and the rest of what the
-// picture was got discarded. Scores let a frame be 0.6 of one thing and 0.4 of
-// another, and let the look be blended to match.
-struct AutoSceneScores {
-    double portrait = 0.0;  // faces, present and central
-    double lowSun = 0.0;    // warm light, high in the frame: golden hour
-    double open = 0.0;      // sky and foliage: landscape
-    double dark = 0.0;      // renders low key
-    double urban = 0.0;     // dense edges, little foliage
-
-    // The strongest trait and how far it leads. A frame with nothing above the
-    // noise floor is simply neutral, and should be graded as one.
-    double strongest() const
-    {
-        double best = portrait;
-        best = lowSun > best ? lowSun : best;
-        best = open > best ? open : best;
-        best = dark > best ? dark : best;
-        best = urban > best ? urban : best;
-        return best;
-    }
-};
+const char* steepAutoStyleKey(SteepAutoLook::Style style);
+SteepAutoLook steepAutoLook();
+void configureSteepAutoLook(Gtk::Widget& owner);
+void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Gtk::Scale& amount);
 
 // Kept as the dominant trait, for logging, auto-cull and anything that wants
 // one word for what a picture is. The grading now reads the scores.
@@ -138,6 +109,15 @@ struct AutoEditRender {
     double chimpMove = 0.0;          // EV the render-space correction applied
 };
 
+// Owned by one editor session and used only by its serial Auto Edit worker.
+// Cache the unframed tonal result. Every look still gets its own verification.
+struct SteepAutoPreview {
+    SteepAutoLook look;
+    AutoGradeFeatures features;
+    AutoEditRender render;
+    rtengine::procparams::ProcParams tonal;
+};
+
 // Reads the picture with a neutral profile and describes it. Also used by
 // auto-cull, which judges a frame on the same statistics.
 AutoGradeFeatures analyzeSteepAutoGrade(Thumbnail& thumbnail);
@@ -152,17 +132,23 @@ const char* autoEditModeName(SteepAutoEditMode mode);
 // set; see the definition for the variables it reads.
 void runSteepAutoEditSelfTest();
 
+// Read the current edit without its existing grade. The caller commits only
+// the wheels, preserving edits made while the worker was running.
+bool buildSteepAutoWheels(Thumbnail& thumbnail, rtengine::procparams::ProcParams& source,
+                          const SteepAutoLook& look);
+
 // Produces the same scene-analyzed profile used by the file-browser Auto Edit
 // actions while preserving the source image's framing and alignment.
 void buildSteepAutoEditParams(
     Thumbnail& thumbnail,
     SteepAutoEditMode mode,
     const rtengine::procparams::ProcParams& source,
-    rtengine::procparams::ProcParams& result);
+    rtengine::procparams::ProcParams& result,
+    SteepAutoLook look = {}, SteepAutoPreview* preview = nullptr);
 
 // Same, but hands back what the analysis saw, for callers that report on it.
 AutoGradeFeatures buildSteepAutoEditParamsFeatures(
     Thumbnail& thumbnail,
     SteepAutoEditMode mode,
     const rtengine::procparams::ProcParams& source,
-    rtengine::procparams::ProcParams& result);
+    rtengine::procparams::ProcParams& result, SteepAutoLook look = {});

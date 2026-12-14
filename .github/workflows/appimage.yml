@@ -114,6 +114,9 @@ jobs:
           echo "Recording filtered ref name."
           echo "REF_NAME_FILTERED=$REF_NAME_FILTERED" >> $GITHUB_ENV
 
+      - name: Check Steep build parity
+        run: bash .github/scripts/check-steep-parity.sh build
+
       - name: Build Steep
         working-directory: ./build
         run: |
@@ -217,6 +220,9 @@ jobs:
 
           echo "Recording artifact name."
           echo "ARTIFACT_NAME=$ARTIFACT_NAME" >> $GITHUB_ENV
+
+      - name: Check AppImage assets and runtime
+        run: python3 .github/scripts/check-steep-assets.py build/AppDir
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -342,7 +348,9 @@ jobs:
           echo "SIMDe version is '$SIMDE_VERSION'."
 
           echo "Writing .pc file for SIMDe."
-          SIMDE_PC_FILE_PATH="/usr/share/pkgconfig/simde.pc"
+          mkdir -p "$RUNNER_TEMP/simde-pc"
+          SIMDE_PC_FILE_PATH="$RUNNER_TEMP/simde-pc/simde.pc"
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/simde-pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           cat <<EOF > "${SIMDE_PC_FILE_PATH}"
           prefix=/usr
           includedir=\${prefix}/include
@@ -394,6 +402,9 @@ jobs:
 
           echo "Recording filtered ref name."
           echo "REF_NAME_FILTERED=$REF_NAME_FILTERED" >> $GITHUB_ENV
+
+      - name: Check Steep build parity
+        run: bash .github/scripts/check-steep-parity.sh build
 
       - name: Build Steep
         working-directory: ./build
@@ -496,6 +507,9 @@ jobs:
 
           echo "Recording artifact name."
           echo "ARTIFACT_NAME=$ARTIFACT_NAME" >> $GITHUB_ENV
+
+      - name: Check AppImage assets and runtime
+        run: python3 .github/scripts/check-steep-assets.py build/AppDir
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4

@@ -349,6 +349,16 @@ void Locallab::read(const rtengine::procparams::ProcParams* pp, const ParamsEdit
     // Note: No need to manage pedited as batch mode is deactivated for Locallab
 }
 
+bool Locallab::isPlainSelection(const rtengine::procparams::ProcParams& params)
+{
+    if (!expsettings->hasSelectionEvent() || params.locallab.enabled != getEnabled()
+        || expsettings->getSpotNumber() != static_cast<int>(params.locallab.spots.size())) {
+        return false;
+    }
+    const int index = expsettings->getSelectedSpot();
+    return index >= 0 && index < static_cast<int>(params.locallab.spots.size());
+}
+
 void Locallab::write(rtengine::procparams::ProcParams* pp, ParamsEdited* pedited)
 {
     // A spot being created is already in the spot panel when this runs.
@@ -1312,8 +1322,18 @@ void Locallab::write(rtengine::procparams::ProcParams* pp, ParamsEdited* pedited
                     pp->locallab.spots.at(pp->locallab.selspot).visiaimask = isAI;
                     if (isAI) {
                         pp->locallab.spots.at(pp->locallab.selspot).aiMaskClass = r->aiMaskClass;
-                        pp->locallab.spots.at(pp->locallab.selspot).aiMaskPaint =
-                            rtengine::MaskPaint::decode(r->aiMaskPaint);
+                        // One exact, content-keyed decode per GTK thread. Compare
+                        // the destination too, since selection and undo replace it.
+                        static thread_local Glib::ustring encoded;
+                        static thread_local rtengine::MaskPaint decoded;
+                        if (encoded != r->aiMaskPaint) {
+                            decoded = rtengine::MaskPaint::decode(r->aiMaskPaint);
+                            encoded = r->aiMaskPaint;
+                        }
+                        auto& paint = pp->locallab.spots.at(pp->locallab.selspot).aiMaskPaint;
+                        if (!(paint == decoded)) {
+                            paint = decoded;
+                        }
                         pp->locallab.spots.at(pp->locallab.selspot).aiMaskDepthRange = r->aiMaskDepthRange;
                         pp->locallab.spots.at(pp->locallab.selspot).aiMaskThreshold = r->aiMaskThreshold;
                         pp->locallab.spots.at(pp->locallab.selspot).aiMaskFeather = r->transit;

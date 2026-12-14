@@ -20,7 +20,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -77,6 +79,10 @@ protected:
     /// lensBlurPrev): reused until the crop's image, place, the settings or
     /// the depth map change.
     Imagefloat*  lensBlurCrop = nullptr;
+    bool         lensBlurProvisional_ = false;
+    // Signed defocus at unit radius, for consecutive Amount changes only.
+    std::string lensFieldKey_;
+    std::vector<float> lensField_;
     bool         lensBlurCropValid = false;
     std::string  lensBlurCropKey;
     std::shared_ptr<const PartnerDepth> lensBlurCropDepth;
@@ -134,6 +140,8 @@ protected:
     int upperBorder, leftBorder;            /// extra border size really allocated for image processing
 
     bool cropAllocated;
+    // Detach waits only for a listener callback, never an entire render.
+    std::mutex listenerMutex_;
     std::atomic<DetailedCropListener*> cropImageListener;
 
     MyMutex cropMutex;
@@ -149,7 +157,7 @@ public:
 //   MyMutex* locMutex;
     void setEditSubscriber(EditSubscriber* newSubscriber);
     bool hasListener();
-    void update(int todo);
+    void update(int todo, const std::function<bool()>& superseded = {});
     /// Remember the work of a coordinator pass that skipped this crop.
     void noteSkippedUpdate(int todo)
     {

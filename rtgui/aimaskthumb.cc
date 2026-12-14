@@ -18,6 +18,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <tuple>
 
 #ifdef RT_AI_MASKING
 #include "rtengine/aimaskcache.h"
@@ -130,11 +132,27 @@ Glib::RefPtr<Gdk::Pixbuf> fromEditedImage(int classIndex, float threshold,
         }, classIndex, 0.5f, imW, imH, maxW, maxH);
     }
 
-    return render([&mask, mw, mh](double u, double v) {
+    // One immutable tile per class. Weak ownership keeps old photos releasable.
+    using Key = std::tuple<float, int, int, int, int, int, int>;
+    struct CachedTile {
+        std::weak_ptr<const array2D<float>> owner;
+        Key key;
+        Glib::RefPtr<Gdk::Pixbuf> image;
+    };
+    static thread_local std::map<int, CachedTile> tiles;
+    auto& tile = tiles[classIndex];
+    const Key key(threshold, mw, mh, imW, imH, maxW, maxH);
+    if (tile.key == key && tile.owner.lock() == snapshot.mask) {
+        return tile.image;
+    }
+    tile.owner = snapshot.mask;
+    tile.key = key;
+    tile.image = render([&mask, mw, mh](double u, double v) {
         const int x = std::min(mw - 1, std::max(0, static_cast<int>(u * mw)));
         const int y = std::min(mh - 1, std::max(0, static_cast<int>(v * mh)));
         return mask[y][x];
     }, classIndex, threshold, imW, imH, maxW, maxH);
+    return tile.image;
 }
 
 Glib::RefPtr<Gdk::Pixbuf> fromPartnerView(const rtengine::PartnerClassView& view, int classIndex,

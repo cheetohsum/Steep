@@ -22,8 +22,10 @@
  */
 #include <cmath>
 #include <fftw3.h>
+#include "previewdct.h"
 
 #include "previewquality.h"
+#include "maskframe.h"
 #include "improcfun.h"
 #include "colortemp.h"
 #include "curves.h"
@@ -50,6 +52,9 @@
 #include "cplx_wavelet_dec.h"
 #include "ciecam02.h"
 #include "polymask.h"
+#include "memguard.h"
+#include <cstring>
+#include <mutex>
 // Header-only and used by the Mask pane whether or not AI masking is built.
 #include "perceptualbw.h"
 #include "graincharacter.h"
@@ -2354,6 +2359,220 @@ static inline void calcTransitionShape(const float lox, const float loy, const f
         calcTransitiongrad(lox, loy, ach, lp, zone, localFactor);
         break;
     }
+}
+
+// Editor overlays and the legacy Lab pass sample exactly the same coverage.
+static bool evaluateOverlay(const local_params& lp, array2D<float>& hoverMask, int cx, int cy, int sk,
+                            int xstart, int xend, int ystart, int yend, bool multiThread
+#ifdef RT_AI_MASKING
+                            , AIMaskCache& cache
+#endif
+                            )
+{
+#ifdef RT_AI_MASKING
+    AIMaskSnapshot aiMaskSnapshotOv;
+    const array2D<float>* aiMaskPtrOv = nullptr;
+    int aiMaskWOv = 0, aiMaskHOv = 0;
+    int aiFullWOv = 0, aiFullHOv = 0;
+    if (lp.useaimask) {
+        aiMaskSnapshotOv = cache.getPreparedMask(
+            static_cast<AISegClass>(lp.aimaskclass),
+            lp.aimaskthr, lp.aimaskfeath, lp.aimaskblur, lp.aimasksize, lp.aimaskinv,
+            lp.aimaskrefrad, lp.aimaskrefeps, lp.aimaskpaint, multiThread, lp.aimaskdepth);
+        if (!aiMaskSnapshotOv && !multiThread) return false;
+        if (aiMaskSnapshotOv) {
+            aiMaskPtrOv = aiMaskSnapshotOv.mask.get();
+            aiMaskWOv = aiMaskSnapshotOv.width;
+            aiMaskHOv = aiMaskSnapshotOv.height;
+            aiFullWOv = aiMaskSnapshotOv.fullWidth;
+            aiFullHOv = aiMaskSnapshotOv.fullHeight;
+        }
+    }
+    // Shape add/subtract: evaluate the shape with its true geometry (lp's
+    // extents were repurposed as the AI work bounds above).
+    const bool aiShapeOpActiveOv = lp.useaimask && aiMaskPtrOv && lp.aimaskshapeop != 0;
+    local_params lpAiShapeOv = lp;
+    if (aiShapeOpActiveOv) {
+        lpAiShapeOv.lxL = lp.aishapelxL;
+        lpAiShapeOv.lx = lp.aishapelx;
+        lpAiShapeOv.lyT = lp.aishapelyT;
+        lpAiShapeOv.ly = lp.aishapely;
+    }
+#endif
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16) if(multiThread)
+#endif
+    for (int y = ystart; y < yend; y++) {
+        for (int x = xstart; x < xend; x++) {
+            const int lox = x + cx;
+            const int loy = y + cy;
+            int zone;
+            float localFactor = 1.f;
+            float achm = lp.trans / 100.f;
+            if (lp.fullim == 3) {
+                achm = 1.f;
+            }
+
+#ifdef RT_AI_MASKING
+            // Only gradients modulate a standalone AI mask. Shape addition
+            // and subtraction use the original geometry below.
+            if (aiMaskPtrOv && aiFullWOv > 0 && aiFullHOv > 0 && lp.shapmet != 2) {
+                zone = 1;
+            } else
+#endif
+            {
+                calcTransitionShape(lox, loy, achm, lp, zone, localFactor);
+            }
+
+#ifdef RT_AI_MASKING
+            // When AI mask is active, don't skip zone=0 pixels —
+            // the AI mask is the primary mask, not the geometric shape.
+            if (!lp.useaimask && zone == 0) {
+                continue;
+            }
+#else
+            if (zone == 0) {
+                continue;
+            }
+#endif
+
+            if (lp.fullim == 3) {
+                localFactor = 1.f;
+            }
+
+            float factorx = localFactor;
+#ifdef RT_AI_MASKING
+            // An AI-masked spot with no maps (analysis failed or the
+            // models are missing) edits nothing: falling back to the
+            // geometric shape, whose bounds were widened to the frame,
+            // applied the edit to the whole photo. Add mode keeps its shape.
+            if (lp.useaimask && !(aiMaskPtrOv && aiFullWOv > 0 && aiFullHOv > 0) && lp.aimaskshapeop != 1) {
+                continue;
+            }
+            if (aiMaskPtrOv && aiFullWOv > 0 && aiFullHOv > 0) {
+                const float aiVal = masksampling::atPixel(*aiMaskPtrOv, aiMaskWOv, aiMaskHOv,
+                    double(lox) * sk, double(loy) * sk, aiFullWOv, aiFullHOv, sk);
+                if (aiShapeOpActiveOv) {
+                    int zoneShape = 0;
+                    float shapeFactor = 1.f;
+                    calcTransitionShape(lox, loy, achm, lpAiShapeOv, zoneShape, shapeFactor);
+                    const float shapeVal = zoneShape > 0 ? LIM01(shapeFactor) : 0.f;
+                    if (lp.aimaskshapeop == 1) {
+                        factorx = rtengine::max(lp.aimaskopa * aiVal, shapeVal);
+                    } else {
+                        factorx = lp.aimaskopa * aiVal * (1.f - shapeVal);
+                    }
+                } else {
+                    // Exactly what the effect pass computes, and it is not
+                    // the geometric transition: an AI mask stands on its
+                    // own for every shape but the gradient, which is a
+                    // shaping tool rather than a boundary. Multiplying by
+                    // the transition here drew the selection fading away
+                    // towards the spot's edge while the render was applying
+                    // it at full strength out to the frame.
+                    factorx = lp.aimaskopa * aiVal;
+
+                    if (lp.shapmet == 2) {
+                        factorx *= localFactor;
+                    }
+                }
+            }
+#endif
+            hoverMask[y][x] = LIM01(factorx);
+        }
+    }
+
+    return true;
+}
+
+bool MaskFrame::render(std::vector<unsigned char>& alpha) const
+{
+    if (local.spots.empty() || fw < 1 || fh < 1 || skip < 1) return false;
+    const int oW = width(), oH = height(), sp = 0;
+    local_params lp{};
+    LocwavCurve curve;
+    calcLocalParams(0, oW, oH, local, lp, false, true, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, curve, false);
+    array2D<float> polyMaskBuf;
+    if (lp.shapmet == 3) {
+        const auto& pts = local.spots.at(sp).polyMaskPoints;
+        if (pts.size() >= 6) { // need at least 3 vertices (6 ints)
+            const float scaleX = (fw > 0) ? static_cast<float>(oW) / static_cast<float>(fw) : 1.f;
+            const float scaleY = (fh > 0) ? static_cast<float>(oH) / static_cast<float>(fh) : 1.f;
+            const float feather = static_cast<float>(local.spots.at(sp).polyMaskFeather)
+                                * std::min(scaleX, scaleY);
+
+            {
+                std::vector<std::pair<float, float>> vertices;
+                vertices.reserve(pts.size() / 2);
+                for (size_t i = 0; i + 1 < pts.size(); i += 2) {
+                    vertices.emplace_back(static_cast<float>(pts[i]) * scaleX,
+                                          static_cast<float>(pts[i + 1]) * scaleY);
+                }
+                rasterizePolygonMask(vertices, oW, oH, feather, polyMaskBuf);
+
+            }
+            lp.polyMask = polyMaskBuf;
+            lp.polyMaskW = oW;
+            lp.polyMaskH = oH;
+
+            // Override bounding box with polygon bounds + feather.
+            // For polygon masks the center point may be outside the polygon,
+            // so we must ensure the bbox fully covers the polygon regardless
+            // of center position.
+            float minPx = static_cast<float>(oW), minPy = static_cast<float>(oH);
+            float maxPx = 0.f, maxPy = 0.f;
+            for (size_t i = 0; i + 1 < pts.size(); i += 2) {
+                const float vx = static_cast<float>(pts[i]) * scaleX;
+                const float vy = static_cast<float>(pts[i + 1]) * scaleY;
+                minPx = std::min(minPx, vx);
+                minPy = std::min(minPy, vy);
+                maxPx = std::max(maxPx, vx);
+                maxPy = std::max(maxPy, vy);
+            }
+            // Compute absolute bounds with feather margin, clamped to image
+            const float bx0 = std::max(minPx - feather, 0.f);
+            const float by0 = std::max(minPy - feather, 0.f);
+            const float bx1 = std::min(maxPx + feather, static_cast<float>(oW));
+            const float by1 = std::min(maxPy + feather, static_cast<float>(oH));
+            // Express as distances from center (what lp.lx/ly/lxL/lyT represent)
+            lp.lxL = std::max(lp.xc - bx0, 1.f);
+            lp.lx  = std::max(bx1 - lp.xc, 1.f);
+            lp.lyT = std::max(lp.yc - by0, 1.f);
+            lp.ly  = std::max(by1 - lp.yc, 1.f);
+        }
+    }
+
+
+    int x0 = std::max(int(lp.xc - lp.lxL), 0), y0 = std::max(int(lp.yc - lp.lyT), 0);
+    int x1 = std::min(int(lp.xc + lp.lx), oW), y1 = std::min(int(lp.yc + lp.ly), oH);
+#ifdef RT_AI_MASKING
+    auto& cache = AIMaskCache::getInstance();
+    if (lp.useaimask) {
+        if (!cache.hasCachedMasks(image, geometry) || generation != cache.getGeneration()) return false;
+        lp.aishapelxL = lp.lxL;
+        lp.aishapelx = lp.lx;
+        lp.aishapelyT = lp.lyT;
+        lp.aishapely = lp.ly;
+        x0 = y0 = 0;
+        x1 = oW;
+        y1 = oH;
+    }
+#endif
+    array2D<float> mask(oW, oH, ARRAY2D_CLEAR_DATA);
+    if (!evaluateOverlay(lp, mask, 0, 0, skip, x0, x1, y0, y1, false
+#ifdef RT_AI_MASKING
+                         , cache
+#endif
+                         )) return false;
+#ifdef RT_AI_MASKING
+    if (lp.useaimask && generation != cache.getGeneration()) return false;
+#endif
+    alpha.resize(size_t(oW) * oH);
+    for (int y = 0; y < oH; ++y) {
+        for (int x = 0; x < oW; ++x) alpha[size_t(y) * oW + x] = int(mask[y][x] * 255.f + .5f);
+    }
+    return true;
 }
 
 //sigmoid
@@ -5486,6 +5705,26 @@ void ImProcFunctions::softprocess(const LabImage* bufcolorig, array2D<float> &bu
     }
 }
 
+namespace {
+// The standard exposure path smooths the pre-exposure lightness before
+// applying its curves, even at zero Laplacian. Preserve that rendering.
+// One large and two small immutable entries. Even a fit crop can be
+// small for a local spot. Keep the previous small entry so the alternating
+// navigator and crop can both hit. At most 4200000 * 3 floats retained.
+struct ExposureBase {
+    int width, height, threads;
+    float threshold;
+    std::unique_ptr<float[]> light, weights, smoothed;
+
+    bool matches(int w, int h, int team, float lap, const float* input, const float* delta) const {
+        const auto bytes = size_t(w) * h * sizeof(float);
+        return w == width && h == height && team == threads && lap == threshold
+            && !std::memcmp(light.get(), input, bytes)
+            && !std::memcmp(weights.get(), delta, bytes);
+    }
+};
+}
+
 void ImProcFunctions::exlabLocal(local_params& lp, float strlap, int bfh, int bfw, int bfhr, int bfwr, LabImage* bufexporig, LabImage* lab, const LUTf& hltonecurve, const LUTf& shtonecurve, const LUTf& tonecurve, const float hueref, const float lumaref, const float chromaref)
 {
     //BENCHFUN
@@ -5520,9 +5759,10 @@ void ImProcFunctions::exlabLocal(local_params& lp, float strlap, int bfh, int bf
             bh = bfhr;
 
             //Laplacian PDE before exposure to smooth L, algorithm exposure leads to increase L differences
-            const std::unique_ptr<float[]> datain(new float[bfwr * bfhr]);
-            const std::unique_ptr<float[]> dataout(new float[bfwr * bfhr]);
-            const std::unique_ptr<float[]> dE(new float[bfwr * bfhr]);
+            const size_t pixels = size_t(bfwr) * bfhr;
+            std::unique_ptr<float[]> datain(new float[pixels]);
+            std::unique_ptr<float[]> dataout;
+            std::unique_ptr<float[]> dE(new float[pixels]);
 
             deltaEforLaplace(dE.get(), diffde, bfwr, bfhr, bufexporig, hueref, chromaref, lumaref);
 
@@ -5551,18 +5791,58 @@ void ImProcFunctions::exlabLocal(local_params& lp, float strlap, int bfh, int bf
                 }
             }
 
-            MyMutex::MyLock lock(*fftwMutex);
-            ImProcFunctions::retinex_pde(datain.get(), dataout.get(), bfwr, bfhr, lap, 1.f, dE.get(), 0, 1, 1);//350 arbitrary value about 45% strength Laplacian
+            static std::shared_ptr<const ExposureBase> slots[3];
+            const bool small = pixels < 500000;
+            auto& slot = slots[small ? 0 : 2];
+            const bool preview = scale > 1. && pixels >= 4096 && pixels <= 3200000
+                && !std::getenv("STEEP_NO_EXPOSURE_BASE");
+            const bool lowMemory = preview && MemGuard::commitHeadroomBytes() < (2ULL << 30);
+            if (lowMemory) {
+                for (auto& s : slots) std::atomic_store(&s, std::shared_ptr<const ExposureBase>{});
+            }
+            const bool remember = preview && !lowMemory;
+            int team = 1;
+#ifdef _OPENMP
+            if (multiThread) team = omp_get_max_threads();
+#endif
+            auto base = remember ? std::atomic_load(&slot) : nullptr;
+            const auto matches = [&](const std::shared_ptr<const ExposureBase>& entry) {
+                return entry && entry->matches(bfwr, bfhr, team, lap, datain.get(), dE.get());
+            };
+            bool hit = matches(base);
+            if (remember && small && !hit) {
+                base = std::atomic_load(&slots[1]);
+                hit = matches(base);
+            }
+            const auto start = edittrace::enabled() ? edittrace::nowUs() : 0;
+            if (!hit) {
+                base.reset();
+                dataout.reset(new float[pixels]);
+                {
+                    MyMutex::MyLock lock(*fftwMutex);
+                    ImProcFunctions::retinex_pde(datain.get(), dataout.get(), bfwr, bfhr, lap, 1.f, dE.get(), 0, 1, 1);
+                }
+                if (remember) {
+                    base = std::make_shared<ExposureBase>(ExposureBase{bfwr, bfhr, team, lap,
+                        std::move(datain), std::move(dE), std::move(dataout)});
+                    if (small) {
+                        std::atomic_store(&slots[1], std::atomic_exchange(&slot, base));
+                    } else {
+                        std::atomic_store(&slot, base);
+                    }
+                }
+            }
+            const auto* smoothed = base ? base->smoothed.get() : dataout.get();
 #ifdef _OPENMP
             #pragma omp parallel for schedule(dynamic,16) if (multiThread)
 #endif
-
             for (int y = 0; y < bfhr; y++) {
-                for (int x = 0; x < bfwr; x++) {
-                    bufexporig->L[y][x] = dataout[y * bfwr + x];
-                }
+                std::copy_n(smoothed + size_t(y) * bfwr, bfwr, bufexporig->L[y]);
             }
-
+            if (edittrace::enabled()) {
+                edittrace::logf("[exposureBase] size=%dx%d hit=%d solveAndCopy=%.2fms",
+                    bfwr, bfhr, int(hit), (edittrace::nowUs()-start)/1000.);
+            }
         }
 
 #ifdef _OPENMP
@@ -7060,11 +7340,14 @@ void ImProcFunctions::retinex_pde(const float * datain, float * dataout, int bfw
     // BENCHFUN
 
 #ifdef RT_FFTW3F_OMP
+    // Small FFTW teams can spend most of a preview in barriers under
+    // contention. The expensive prime axes use independent parallel lines.
+    const int fftThreads = scale > 1 && !std::getenv("STEEP_FFTW_THREADS")
+        ? 1 : rtengine::fftwThreadCount(omp_get_max_threads());
     if (multiThread) {
         fftwf_init_threads();
-        fftwf_plan_with_nthreads(rtengine::fftwThreadCount(omp_get_max_threads()));
+        fftwf_plan_with_nthreads(fftThreads);
     }
-
 #endif
 
     float *datashow = nullptr;
@@ -7103,10 +7386,61 @@ void ImProcFunctions::retinex_pde(const float * datain, float * dataout, int bfw
         }
     }
 
-    //execute first
-    const auto dct_fw = fftwf_plan_r2r_2d(bfh, bfw, data_tmp, data_fft, FFTW_REDFT10, FFTW_REDFT10, FFTW_ESTIMATE | FFTW_DESTROY_INPUT);
-    fftwf_execute(dct_fw);
-    fftwf_destroy_plan(dct_fw);
+    // On some preview lengths REDFT takes much longer than the equivalent
+    // complex FFT. Split only those axes, retaining the original grid and
+    // boundary conditions. All plans below are made under fftwMutex.
+    std::unique_ptr<previewdct::PreviewRows> rows, columns;
+    if (scale > 1 && dEenable == 1 && !show && size_t(bfw) * bfh <= 3200000
+            && !std::getenv("STEEP_NO_EXPOSURE_DCT")
+            && (previewdct::slowRowLength(bfw) || previewdct::slowRowLength(bfh))) {
+        int team = 1;
+#ifdef _OPENMP
+        if (multiThread) team = rtengine::fftwThreadCount(omp_get_max_threads());
+#endif
+#ifdef RT_FFTW3F_OMP
+        if (multiThread) fftwf_plan_with_nthreads(1);
+#endif
+        const auto makeAxis = [team](int n) {
+            std::unique_ptr<previewdct::PreviewRows> axis;
+            if (previewdct::slowRowLength(n)) {
+                axis.reset(new previewdct::PreviewRows(n, team));
+                if (!axis->valid()) axis.reset();
+            }
+            return axis;
+        };
+        rows = makeAxis(bfw);
+        columns = makeAxis(bfh);
+#ifdef RT_FFTW3F_OMP
+        if (multiThread) fftwf_plan_with_nthreads(fftThreads);
+#endif
+    }
+    const auto transform = [&](float* in, float* out, bool inverse) {
+        const fftwf_r2r_kind kind = inverse ? FFTW_REDFT01 : FFTW_REDFT10;
+        const auto flags = FFTW_ESTIMATE | FFTW_DESTROY_INPUT;
+        if (rows && columns) {
+            rows->apply(in, bfh, inverse);
+            columns->apply<true>(in, bfw, inverse);
+            std::copy_n(in, size_t(bfw) * bfh, out);
+            return;
+        }
+        fftwf_plan plan = nullptr;
+        if (rows || columns) {
+            const int n = rows ? bfh : bfw;
+            const int count = rows ? bfw : bfh;
+            const int stride = rows ? bfw : 1, distance = rows ? 1 : bfw;
+            plan = fftwf_plan_many_r2r(1, &n, count, in, nullptr, stride, distance,
+                                      out, nullptr, stride, distance, &kind, flags);
+        }
+        if (plan) {
+            if (rows) rows->apply(in, bfh, inverse);
+            else columns->apply<true>(in, bfw, inverse);
+        } else {
+            plan = fftwf_plan_r2r_2d(bfh, bfw, in, out, kind, kind, flags);
+        }
+        fftwf_execute(plan);
+        fftwf_destroy_plan(plan);
+    };
+    transform(data_tmp, data_fft, false);
 
     //execute second
     if (dEenable == 1) {
@@ -7120,9 +7454,7 @@ void ImProcFunctions::retinex_pde(const float * datain, float * dataout, int bfw
 
         //second call to laplacian with 40% strength ==> reduce effect if we are far from ref (deltaE)
         discrete_laplacian_threshold(data_tmp04, datain, bfw, bfh, 0.4f * thresh);
-        const auto dct_fw04 = fftwf_plan_r2r_2d(bfh, bfw, data_tmp04, data_fft04, FFTW_REDFT10, FFTW_REDFT10, FFTW_ESTIMATE | FFTW_DESTROY_INPUT);
-        fftwf_execute(dct_fw04);
-        fftwf_destroy_plan(dct_fw04);
+        transform(data_tmp04, data_fft04, false);
         constexpr float exponent = 4.5f;
 
 #ifdef _OPENMP
@@ -7175,9 +7507,10 @@ void ImProcFunctions::retinex_pde(const float * datain, float * dataout, int bfw
         }
     }
 
-    const auto dct_bw = fftwf_plan_r2r_2d(bfh, bfw, data_fft, data_tmp, FFTW_REDFT01, FFTW_REDFT01, FFTW_ESTIMATE | FFTW_DESTROY_INPUT);
-    fftwf_execute(dct_bw);
-    fftwf_destroy_plan(dct_bw);
+    transform(data_fft, data_tmp, true);
+    // FFTW plans must be destroyed before the global cleanup below.
+    rows.reset();
+    columns.reset();
     fftwf_free(data_fft);
 
     if (show != 4 && normalize == 1) {
@@ -7238,11 +7571,6 @@ void ImProcFunctions::maskcalccol(int call, bool invmask, bool pde, int bfw, int
     if(lp.fullim == 3) {
         return;
     }
-    array2D<float> ble(bfw, bfh);
-    array2D<float> blechro(bfw, bfh);
-    array2D<float> hue(bfw, bfh);
-    array2D<float> guid(bfw, bfh);
-    const std::unique_ptr<LabImage> bufreserv(new LabImage(bfw, bfh));
     float meanfab, corfab;
     float maxfab = -1000.f;
     float epsi = 0.001f;
@@ -7267,6 +7595,11 @@ void ImProcFunctions::maskcalccol(int call, bool invmask, bool pde, int bfw, int
     }
 
     if (deltaE || modmask || enaMask || showmaske) {
+        array2D<float> ble(bfw, bfh);
+        array2D<float> blechro(bfw, bfh);
+        array2D<float> hue(bfw, bfh);
+        array2D<float> guid(bfw, bfh);
+        const std::unique_ptr<LabImage> bufreserv(new LabImage(bfw, bfh));
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic,16) if (multiThread)
 #endif
@@ -10063,7 +10396,7 @@ void ImProcFunctions::transit_shapedetect2(int sp, float meantm, float stdtm, in
     int aiMaskW = 0, aiMaskH = 0;
     int aiFullW = 0, aiFullH = 0;
     if (lp.useaimask) {
-        aiMaskSnapshot = AIMaskCache::getInstance().getPreparedMask(
+        aiMaskSnapshot = (exportMasks ? *exportMasks : AIMaskCache::getInstance()).getPreparedMask(
             static_cast<AISegClass>(lp.aimaskclass),
             lp.aimaskthr, lp.aimaskfeath, lp.aimaskblur, lp.aimasksize, lp.aimaskinv,
             lp.aimaskrefrad, lp.aimaskrefeps, lp.aimaskpaint, multiThread, lp.aimaskdepth);
@@ -10128,7 +10461,16 @@ void ImProcFunctions::transit_shapedetect2(int sp, float meantm, float stdtm, in
                 }
 
                 //calculate transition
-                calcTransitionShape(lox, loy, achm, lp, zone, localFactor);
+#ifdef RT_AI_MASKING
+                // Only gradients modulate a standalone AI mask. Shape addition
+                // and subtraction use the original geometry below.
+                if (aiMaskPtr && aiFullW > 0 && aiFullH > 0 && lp.shapmet != 2) {
+                    zone = 1;
+                } else
+#endif
+                {
+                    calcTransitionShape(lox, loy, achm, lp, zone, localFactor);
+                }
                 if(lp.fullim == 3 ) {//disable scope
                     localFactor = 1.f;
                 }
@@ -15936,7 +16278,7 @@ void ImProcFunctions::Lab_Local(
 
         // Use fixed maximum edge controls for the work bounds. The underlying
         // local edit then remains identical while size/feather only change blending.
-        const AIMaskSnapshot aiBounds = AIMaskCache::getInstance().getPreparedMask(
+        const AIMaskSnapshot aiBounds = (exportMasks ? *exportMasks : AIMaskCache::getInstance()).getPreparedMask(
             static_cast<AISegClass>(lp.aimaskclass),
             lp.aimaskthr, 100.f, lp.aimaskblur, 150.f, lp.aimaskinv,
             lp.aimaskrefrad, lp.aimaskrefeps, lp.aimaskpaint, multiThread, lp.aimaskdepth);
@@ -21098,7 +21440,10 @@ void ImProcFunctions::Lab_Local(
 
             const std::unique_ptr<LabImage> bufexporig(new LabImage(bfw, bfh));
             const std::unique_ptr<LabImage> bufexpfin(new LabImage(bfw, bfh));
-            const std::unique_ptr<LabImage> buforig(new LabImage(bfw, bfh));
+            std::unique_ptr<LabImage> buforig;
+            if (lp.softradiusexp > 0.f && lp.expmet == 0) {
+                buforig.reset(new LabImage(bfw, bfh));
+            }
 
             std::unique_ptr<LabImage> bufmaskblurexp;
             std::unique_ptr<LabImage> originalmaskexp;
@@ -21118,7 +21463,7 @@ void ImProcFunctions::Lab_Local(
                 for (int y = 0; y < bfh ; y++) {
                     for (int x = 0; x < bfw; x++) {
                         bufexporig->L[y][x] = original->L[y + ystart][x + xstart];
-                        buforig->a[y][x] = original->a[y + ystart][x + xstart];
+                        if (buforig) buforig->a[y][x] = original->a[y + ystart][x + xstart];
                     }
                 }
 
@@ -24095,109 +24440,11 @@ void ImProcFunctions::Lab_Local(
         const int xend = rtengine::min(static_cast<int>(lp.xc + lp.lx) - cx, original->W);
         array2D<float> hoverMask(original->W, original->H, ARRAY2D_CLEAR_DATA);
 
+        evaluateOverlay(lp, hoverMask, cx, cy, sk, xstart, xend, ystart, yend, true
 #ifdef RT_AI_MASKING
-        AIMaskSnapshot aiMaskSnapshotOv;
-        const array2D<float>* aiMaskPtrOv = nullptr;
-        int aiMaskWOv = 0, aiMaskHOv = 0;
-        int aiFullWOv = 0, aiFullHOv = 0;
-        if (lp.useaimask) {
-            aiMaskSnapshotOv = AIMaskCache::getInstance().getPreparedMask(
-                static_cast<AISegClass>(lp.aimaskclass),
-                lp.aimaskthr, lp.aimaskfeath, lp.aimaskblur, lp.aimasksize, lp.aimaskinv,
-                lp.aimaskrefrad, lp.aimaskrefeps, lp.aimaskpaint, true, lp.aimaskdepth);
-            if (aiMaskSnapshotOv) {
-                aiMaskPtrOv = aiMaskSnapshotOv.mask.get();
-                aiMaskWOv = aiMaskSnapshotOv.width;
-                aiMaskHOv = aiMaskSnapshotOv.height;
-                aiFullWOv = aiMaskSnapshotOv.fullWidth;
-                aiFullHOv = aiMaskSnapshotOv.fullHeight;
-            }
-        }
-        // Shape add/subtract: evaluate the shape with its true geometry (lp's
-        // extents were repurposed as the AI work bounds above).
-        const bool aiShapeOpActiveOv = lp.useaimask && aiMaskPtrOv && lp.aimaskshapeop != 0;
-        local_params lpAiShapeOv = lp;
-        if (aiShapeOpActiveOv) {
-            lpAiShapeOv.lxL = lp.aishapelxL;
-            lpAiShapeOv.lx = lp.aishapelx;
-            lpAiShapeOv.lyT = lp.aishapelyT;
-            lpAiShapeOv.ly = lp.aishapely;
-        }
+                        , exportMasks ? *exportMasks : AIMaskCache::getInstance()
 #endif
-
-#ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 16)
-#endif
-        for (int y = ystart; y < yend; y++) {
-            for (int x = xstart; x < xend; x++) {
-                const int lox = x + cx;
-                const int loy = y + cy;
-                int zone;
-                float localFactor = 1.f;
-                float achm = lp.trans / 100.f;
-                if (lp.fullim == 3) {
-                    achm = 1.f;
-                }
-
-                calcTransitionShape(lox, loy, achm, lp, zone, localFactor);
-
-#ifdef RT_AI_MASKING
-                // When AI mask is active, don't skip zone=0 pixels —
-                // the AI mask is the primary mask, not the geometric shape.
-                if (!lp.useaimask && zone == 0) {
-                    continue;
-                }
-#else
-                if (zone == 0) {
-                    continue;
-                }
-#endif
-
-                if (lp.fullim == 3) {
-                    localFactor = 1.f;
-                }
-
-                float factorx = localFactor;
-#ifdef RT_AI_MASKING
-                // An AI-masked spot with no maps (analysis failed or the
-                // models are missing) edits nothing: falling back to the
-                // geometric shape, whose bounds were widened to the frame,
-                // applied the edit to the whole photo. Add mode keeps its shape.
-                if (lp.useaimask && !(aiMaskPtrOv && aiFullWOv > 0 && aiFullHOv > 0) && lp.aimaskshapeop != 1) {
-                    continue;
-                }
-                if (aiMaskPtrOv && aiFullWOv > 0 && aiFullHOv > 0) {
-                    const float aiVal = masksampling::atPixel(*aiMaskPtrOv, aiMaskWOv, aiMaskHOv,
-                        double(lox) * sk, double(loy) * sk, aiFullWOv, aiFullHOv, sk);
-                    if (aiShapeOpActiveOv) {
-                        int zoneShape = 0;
-                        float shapeFactor = 1.f;
-                        calcTransitionShape(lox, loy, achm, lpAiShapeOv, zoneShape, shapeFactor);
-                        const float shapeVal = zoneShape > 0 ? LIM01(shapeFactor) : 0.f;
-                        if (lp.aimaskshapeop == 1) {
-                            factorx = rtengine::max(lp.aimaskopa * aiVal, shapeVal);
-                        } else {
-                            factorx = lp.aimaskopa * aiVal * (1.f - shapeVal);
-                        }
-                    } else {
-                        // Exactly what the effect pass computes, and it is not
-                        // the geometric transition: an AI mask stands on its
-                        // own for every shape but the gradient, which is a
-                        // shaping tool rather than a boundary. Multiplying by
-                        // the transition here drew the selection fading away
-                        // towards the spot's edge while the render was applying
-                        // it at full strength out to the frame.
-                        factorx = lp.aimaskopa * aiVal;
-
-                        if (lp.shapmet == 2) {
-                            factorx *= localFactor;
-                        }
-                    }
-                }
-#endif
-                hoverMask[y][x] = LIM01(factorx);
-            }
-        }
+                        );
 
 #ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 16)
@@ -24273,7 +24520,7 @@ void ImProcFunctions::Lab_Local(
         const array2D<float>* aiDbPtr = nullptr;
         int aiDbW = 0, aiDbH = 0, aiDbFullW = 0, aiDbFullH = 0;
         if (lp.useaimask) {
-            aiSnapDb = AIMaskCache::getInstance().getPreparedMask(
+            aiSnapDb = (exportMasks ? *exportMasks : AIMaskCache::getInstance()).getPreparedMask(
                 static_cast<AISegClass>(lp.aimaskclass),
                 lp.aimaskthr, lp.aimaskfeath, lp.aimaskblur, lp.aimasksize, lp.aimaskinv,
                 lp.aimaskrefrad, lp.aimaskrefeps, lp.aimaskpaint, multiThread, lp.aimaskdepth);

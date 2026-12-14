@@ -41,6 +41,7 @@
 #include "autoedit.h"
 #include "cachemanager.h"
 #include "delayed.h"
+#include "editactivity.h"
 #include "config.h"
 #include "editorpanel.h"
 #include "extprog.h"
@@ -596,7 +597,6 @@ int main (int argc, char **argv)
     // render was. The 1 ms resolution used to be held for the whole session,
     // waking the process (and the CPU) more often while idle; it is now held
     // only while a drag is feeding the debounce, and released 1.5 s after.
-    delayed_helper::interactiveHook().store(&holdFineTimerWhileInteracting, std::memory_order_relaxed);
     struct TimerResolutionGuard {
         ~TimerResolutionGuard()
         {
@@ -604,6 +604,12 @@ int main (int argc, char **argv)
         }
     } timerResolutionGuard;
 #endif
+    delayed_helper::interactiveHook().store([]() {
+        steep::editActivity().note();
+#ifdef _WIN32
+        holdFineTimerWhileInteracting();
+#endif
+    }, std::memory_order_relaxed);
     setlocale (LC_ALL, "");
     setlocale (LC_NUMERIC, "C"); // to set decimal point to "."
 

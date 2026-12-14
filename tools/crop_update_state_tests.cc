@@ -6,13 +6,15 @@
 #include <iostream>
 #include <thread>
 
-void check(bool ok)
+void checkAt(bool ok, int line)
 {
     if (!ok) {
-        std::cerr << "Crop update handoff failed\n";
+        std::cerr << "Check failed at line " << line << "\n";
         std::exit(1);
     }
 }
+
+#define check(condition) checkAt((condition), __LINE__)
 
 int main()
 {
@@ -23,7 +25,13 @@ int main()
     check(rtengine::previewThreadCount(16) == 4);
     check(rtengine::previewThreadCount(128) == 4);
     check(rtengine::interactiveThreadCount(16, false) == 8);
-    check(rtengine::interactiveThreadCount(16, true) == 4);
+    // Local work gets the full interactive team. Only the DCT is capped.
+    check(rtengine::interactiveThreadCount(16, true) == 8);
+    if (!std::getenv("STEEP_FFTW_THREADS")) {
+        check(rtengine::fftwThreadCount(8) == 4);
+    }
+    check(rtengine::fftwThreadCount(1) == 1);
+    check(rtengine::fftwThreadCount(0) == 1);
     check(rtengine::interactiveThreadCount(128, false) == 8);
     check(rtengine::interactiveThreadCount(12, false) == 6);
     check(rtengine::interactiveThreadCount(6, false) == 4);

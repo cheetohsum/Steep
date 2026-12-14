@@ -20,7 +20,12 @@
 #include "editbuffer.h"
 #include "editcallbacks.h"
 #include "imagearea.h"
+#include "retouchview.h"
+#include "buildidentity.h"
+#include "rtengine/memguard.h"
+#include <sstream>
 #include "spot.h"
+#include "rtengine/samselector.h"
 #include "rtimage.h"
 #include <iomanip>
 #include "rtengine/rt_math.h"
@@ -60,6 +65,58 @@ enum GeometryIndex {
     VISIBLE_OBJECT_COUNT
 };
 
+}
+
+// Rank visible source circles by the colours and detail just outside
+// the target. This is a placement aid only. The renderer still samples
+// full precision pixels at the chosen source position.
+static bool cycleSample(ImageArea* area, SpotEntry& entry)
+{
+    auto* canvas = area ? area->getMainCropWindow() : nullptr;
+    if (!canvas) return false;
+    auto& handler = canvas->cropHandler;
+    Glib::RefPtr<Gdk::Pixbuf> frame;
+    CropHandler::FrameGeometry geo;
+    {
+        MyMutex::MyLock lock(handler.cimg);
+        frame = handler.cropPixbuf;
+        geo = handler.cropPixbufGeometry;
+    }
+    if (!frame || geo.zoom <= 0) return false;
+    const auto pixel = [&](Coord p) -> const unsigned char* {
+        const int x = int(std::round((p.x-geo.x)*geo.zoom)), y = int(std::round((p.y-geo.y)*geo.zoom));
+        if (x < 0 || y < 0 || x >= frame->get_width() || y >= frame->get_height()) return nullptr;
+        return frame->get_pixels() + y*frame->get_rowstride() + x*frame->get_n_channels();
+    };
+    const int r = int(std::ceil(entry.getFeatherRadius())) + 2;
+    const auto offset = [](int i, int radius) {
+        const double angle = i * rtengine::RT_PI / 12;
+        return Coord(int(std::round(radius*std::cos(angle))),int(std::round(radius*std::sin(angle))));
+    };
+    std::vector<std::pair<int,Coord>> choices;
+    for (int distance : {2*r+2, 3*r+2}) {
+        for (int i = 0; i < 24; i+=2) {
+            const auto pos = entry.targetPos + offset(i,distance);
+            if (!pixel(pos-Coord(r,r)) || !pixel(pos+Coord(r,r))) continue;
+            int score = 0, n = 0;
+            for (int j = 0; j < 24; ++j) {
+                const auto delta = offset(j,r);
+                const auto* a = pixel(entry.targetPos+delta);
+                const auto* b = pixel(pos+delta);
+                if (!a || !b) continue;
+                for (int c=0;c<3;++c) score += std::abs(int(a[c])-int(b[c]));
+                ++n;
+            }
+            if (n >= 8) choices.emplace_back(score/n,pos);
+        }
+    }
+    if (choices.empty()) return false;
+    std::stable_sort(choices.begin(),choices.end(),[](const auto& a, const auto& b){return a.first < b.first;});
+    const auto end = choices.begin()+std::min<size_t>(choices.size(),6);
+    auto current = std::find_if(choices.begin(),end,[&](const auto& item){return entry.sourcePos == item.second;});
+    if (current == end || ++current == end) current = choices.begin();
+    entry.sourcePos = current->second;
+    return true;
 }
 
 // ---- Phase 3: SpotSizePreview implementation ----
@@ -267,6 +324,14 @@ void ObjectPickOverlay::setReport (const rtengine::SmartRepairReport& report)
             }
 
             const guint32 a = guint32(alpha * 255. + .5);
+            if (cell == 64) {
+                row[x] = 0xb01897a8u;
+                continue;
+            }
+            if (cell == 128) {
+                row[x] = 0x655c2121u;
+                continue;
+            }
             row[x] = (a << 24) | (guint32(red * a + .5) << 16) | (guint32(green * a + .5) << 8) | guint32(blue * a + .5);
         }
     }
@@ -530,7 +595,7 @@ Spot::Spot() :
     smartRetry_->signal_clicked().connect([this]() { if (retryRepair_) retryRepair_(); startStatusPolling(); });
     smartUpgrade_->signal_clicked().connect([this]() {
         for (auto& entry : spots) {
-            if (int(entry.method) >= int(SpotMethod::AI_REMOVE)) entry.repairVersion = SpotEntry::currentRepairVersion;
+            entry.repairVersion = SpotEntry::currentRepairVersion;
         }
         updateSmartToolIndicators();
         if (listener) listener->panelChanged(EvSpotEntry, M("TP_SMART_UPGRADE_HISTORY"));
@@ -543,6 +608,37 @@ Spot::Spot() :
     reflectionStrength_->setAdjusterListener(this);
     repairFeather_->setAdjusterListener(this);
     aiContent->pack_start(*dustSensitivity_, Gtk::PACK_SHRINK);
+    dustReview_ = Gtk::manage(new Gtk::CheckButton(M("TP_DUST_REVIEW")));
+    dustReview_->set_active(true);
+    aiContent->pack_start(*dustReview_, Gtk::PACK_SHRINK);
+    reuseDust_ = Gtk::manage(new Gtk::Button(M("TP_DUST_REUSE")));
+    reuseDust_->set_tooltip_text(M("TP_DUST_REUSE_TIP"));
+    reuseDust_->set_sensitive(false);
+    reuseDust_->signal_clicked().connect([this]() {
+        if (sensor_.empty() || savedSensor_ != sensor_ + dustOrientation_) return;
+        dustCandidates_ = savedDust_;
+        dustIndex_ = 0;
+        reviewDust(0);
+    });
+    aiContent->pack_start(*reuseDust_, Gtk::PACK_SHRINK);
+    dustBox_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
+    dustNote_ = Gtk::manage(new Gtk::Label());
+    dustBox_->pack_start(*dustNote_, Gtk::PACK_SHRINK);
+    auto* actions = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
+    const auto addDust = [&](const char* key, int step) {
+        auto* b = Gtk::manage(new Gtk::Button(M(key)));
+        b->signal_clicked().connect([this, step]() { reviewDust(step); });
+        actions->pack_start(*b, Gtk::PACK_EXPAND_WIDGET);
+    };
+    addDust("TP_DUST_NEXT",1);
+    addDust("TP_DUST_REJECT",-1);
+    addDust("TP_DUST_APPLY",2);
+    addDust("TP_DUST_CANCEL",3);
+    dustBox_->pack_start(*actions,Gtk::PACK_SHRINK);
+    dustBox_->show_all();
+    dustBox_->set_no_show_all(true);
+    dustBox_->hide();
+    aiContent->pack_start(*dustBox_, Gtk::PACK_SHRINK);
     aiContent->pack_start(*repairFeather_, Gtk::PACK_SHRINK);
     aiContent->pack_start(*reflectionStrength_, Gtk::PACK_SHRINK);
 
@@ -550,6 +646,11 @@ Spot::Spot() :
     // Growth is stored as a percentage of the object's size (slider / 20).
     pickObject_ = Gtk::manage(new Gtk::CheckButton(M("TP_SMART_PICK_OBJECT")));
     pickObject_->set_active(true);
+    pickObject_->signal_toggled().connect([this]() {
+        if (pickObject_->get_active() && getActiveMethod() == 4) {
+            rtengine::SamSelector::getInstance().warmUp();
+        }
+    });
     pickObject_->set_tooltip_text(M("TP_SMART_PICK_OBJECT_TIP"));
     objectGrow_ = Gtk::manage(new Adjuster(M("TP_SMART_OBJECT_GROW"), 0, 100, 1, 30));
     objectGrow_->set_tooltip_text(M("TP_SMART_OBJECT_GROW_TIP"));
@@ -589,6 +690,23 @@ Spot::Spot() :
         }
     });
     aiContent->pack_start(*pickObject_, Gtk::PACK_SHRINK);
+    reviewPick_ = Gtk::manage(new Gtk::CheckButton(M("TP_PICK_REVIEW")));
+    reviewPick_->set_tooltip_text(M("TP_PICK_REVIEW_TIP"));
+    aiContent->pack_start(*reviewPick_, Gtk::PACK_SHRINK);
+    reviewBox_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
+    const auto addPick = [this](const char* key, int action) {
+        auto* b = Gtk::manage(new Gtk::Button(M(key)));
+        b->signal_clicked().connect([this, action]() { setPickState(action); });
+        reviewBox_->pack_start(*b, Gtk::PACK_EXPAND_WIDGET);
+        return b;
+    };
+    applyPick_ = addPick("TP_PICK_APPLY",1);
+    brushPick_ = addPick("TP_PICK_DAB",2);
+    discardPick_ = addPick("TP_PICK_DISCARD",3);
+    reviewBox_->show_all();
+    reviewBox_->set_no_show_all(true);
+    reviewBox_->hide();
+    aiContent->pack_start(*reviewBox_, Gtk::PACK_SHRINK);
     aiContent->pack_start(*objectSizeBox, Gtk::PACK_SHRINK);
     aiContent->pack_start(*objectGrow_, Gtk::PACK_SHRINK);
     aiContent->pack_start(*pickShadow_, Gtk::PACK_SHRINK);
@@ -627,6 +745,17 @@ Spot::Spot() :
     fillNote_->get_style_context()->add_class("smart-repair-note");
     fillNote_->set_no_show_all(true);
     aiContent->pack_start(*fillNote_, Gtk::PACK_SHRINK);
+    details_ = Gtk::manage(new Gtk::Expander(M("TP_REPAIR_DETAILS")));
+    detailsText_ = Gtk::manage(new Gtk::Label("", Gtk::ALIGN_START));
+    detailsText_->set_line_wrap(true);
+    detailsText_->set_line_wrap_mode(Pango::WRAP_WORD_CHAR);
+    detailsText_->set_max_width_chars(32);
+    detailsText_->set_selectable(true);
+    details_->add(*detailsText_);
+    details_->property_expanded().signal_changed().connect([this]() {
+        if (details_->get_expanded()) pollSmartStatus();
+    });
+    aiContent->pack_start(*details_, Gtk::PACK_SHRINK);
 
 #ifdef RT_AI_MASKING
     // The inpainting model is ~200 MB and some builds ship without it, so offer
@@ -689,6 +818,33 @@ Spot::Spot() :
     sizeBox->pack_start(*sizePreview, false, false, 0);
     sizeBox->pack_start(*spotSize, true, true, 0);
     pack_start(*sizeBox);
+    repairOpacity_ = Gtk::manage(new Adjuster(M("TP_REPAIR_OPACITY"),0,100,1,100));
+    repairOpacity_->setAdjusterListener(this);
+    pack_start(*repairOpacity_, Gtk::PACK_SHRINK);
+    auto* sample = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 5));
+    alignSource_ = Gtk::manage(new Gtk::CheckButton(M("TP_SAMPLE_ALIGN")));
+    lockSource_ = Gtk::manage(new Gtk::CheckButton(M("TP_SAMPLE_LOCK")));
+    for (auto* b : {alignSource_,lockSource_}) {
+        b->set_tooltip_text(M("TP_SAMPLE_HELP"));
+        b->signal_toggled().connect([this,b]() {
+            if (b->get_active()) (b == alignSource_ ? lockSource_ : alignSource_)->set_active(false);
+            if (auto* g = RetouchView::get(dynamic_cast<ImageArea*>(getEditProvider()))) g->radius = 0;
+            queueCanvasRedraw();
+        });
+        sample->pack_start(*b,Gtk::PACK_SHRINK);
+    }
+    auto* compare = Gtk::manage(new Gtk::Button(M("TP_REPAIR_COMPARE")));
+    compare->set_tooltip_text(M("TP_REPAIR_COMPARE_TIP"));
+    compare->signal_pressed().connect([this]() {
+        if (!listener || !edit->get_active() || spots.empty()) return;
+        comparing_ = activeSpot >= 0 ? activeSpot : int(spots.size()) - 1;
+        listener->refreshPreview(EvSpotEnabledOPA);
+    });
+    compare->signal_released().connect([this]() {
+        if (comparing_.exchange(-1) >= 0 && listener) listener->refreshPreview(EvSpotEnabledOPA);
+    });
+    sample->pack_end(*compare, Gtk::PACK_SHRINK);
+    pack_start(*sample, Gtk::PACK_SHRINK);
 
     pack_start (*aiSection, Gtk::PACK_SHRINK);
 
@@ -987,6 +1143,9 @@ void Spot::blockMethodButtons(bool block)
 void Spot::onMethodButtonToggled(Gtk::ToggleButton* button, int methodIndex)
 {
     if (blockMethodSignal) return;
+    if (auto* guide = RetouchView::get(dynamic_cast<ImageArea*>(getEditProvider()))) {
+        if (!guide->dust) guide->radius = 0;
+    }
 
     if (!button->get_active()) {
         // User clicked the already-active button → toggle edit mode OFF
@@ -1030,6 +1189,15 @@ void Spot::onMethodButtonToggled(Gtk::ToggleButton* button, int methodIndex)
         subscribe();
     }
 
+#ifdef RT_AI_MASKING
+    if (methodIndex == 4 && pickObject_ && pickObject_->get_active()) {
+        rtengine::SamSelector::getInstance().warmUp();
+    }
+    if ((methodIndex == 4 && !reviewPick_->get_active()) || methodIndex == 7) {
+        rtengine::getAIInpaintingEngine().prepareIfIdle();
+    }
+#endif
+    syncPickActions();
     methodChanged();
 }
 
@@ -1044,6 +1212,18 @@ rtengine::procparams::SpotEntry* Spot::lastPickedObject()
 
 void Spot::adjusterChanged(Adjuster* a, double newval)
 {
+    if (a == repairOpacity_) {
+        const auto method = static_cast<SpotMethod>(getActiveMethod());
+        if (method == SpotMethod::AI_REFLECT || method == SpotMethod::REDEYE) return;
+        auto it = std::find_if(spots.rbegin(),spots.rend(),[method](const SpotEntry& e) {return e.method == method;});
+        SpotEntry* target = activeSpot >= 0 && activeSpot < int(spots.size()) && spots[activeSpot].method == method
+            ? &spots[activeSpot] : it == spots.rend() ? nullptr : &*it;
+        if (target && target->repairVersion >= 4) {
+            target->opacity = float(newval / 100.);
+            if (listener) listener->panelChanged(EvSpotEntry, M("TP_SPOT_ENTRYCHANGED"));
+        }
+        return;
+    }
     if (a == objectGrow_) {
         if (auto* entry = lastPickedObject()) {
             entry->objectGrow = float(newval / 20.);
@@ -1084,6 +1264,14 @@ void Spot::read (const ProcParams* pp, const ParamsEdited* pedited)
 
     size_t oldSize = spots.size();
     spots = pp->spot.entries;
+    dustOrientation_ = "/" + std::to_string(pp->coarse.rotate)
+        + (pp->coarse.hflip ? "H" : "") + (pp->coarse.vflip ? "V" : "");
+    setDustSensor(sensor_);
+    comparing_ = -1;
+    sourceSet_ = false;
+    dustCandidates_.clear();
+    dustBox_->hide();
+    if (auto* g = RetouchView::get(dynamic_cast<ImageArea*>(getEditProvider()))) g->radius = 0;
 
     if (pedited) {
         set_inconsistent (multiImage && !pedited->spot.enabled);
@@ -1148,6 +1336,7 @@ void Spot::updateSmartToolIndicators()
     apply(btnAIDust, btnAIDustReset, "TP_SPOT_AI_DUST", counts[1]);
     apply(btnAIReflect, btnAIReflectReset, "TP_SPOT_AI_REFLECTION", counts[2]);
     apply(btnAIFill, btnAIFillReset, "TP_SPOT_AI_GENERATIVE", counts[3]);
+    syncPickActions();
     pollSmartStatus();
 }
 
@@ -1177,6 +1366,42 @@ void Spot::syncHighQualityAvailability()
     if (!installed && fillNote_) fillNote_->hide();
 }
 
+void Spot::syncPickActions()
+{
+    auto* pick = lastPickedObject();
+    if (!pick || !reviewBox_) {
+        if (reviewBox_) reviewBox_->hide();
+        return;
+    }
+    const bool draft = pick->selectionOnly;
+    const bool failed = smartStatusProvider_ && smartStatusProvider_().stage == SmartRepairStage::Failed;
+    reviewBox_->set_visible(draft || failed || (btnAIRemove && btnAIRemove->get_active()));
+    applyPick_->set_label(M(draft ? "TP_PICK_APPLY" : "TP_PICK_REVIEW_LAST"));
+    brushPick_->set_visible(failed || draft);
+}
+
+void Spot::setPickState(int action)
+{
+    auto* pick = lastPickedObject();
+    if (!pick) return;
+    if (action == 3) {
+        const size_t i = pick - spots.data();
+        spots.erase(spots.begin()+i);
+        activeSpot = lastObject = -1;
+        createGeometry();
+        updateGeometry();
+    } else {
+        pick->repairVersion = SpotEntry::currentRepairVersion;
+        pick->selectionOnly = action == 1 && !pick->selectionOnly;
+        if (action == 2) pick->objectPoints.clear();
+    }
+    objectOverlay_.clear();
+    if (listener) listener->panelChanged(EvSpotEntry,M("TP_SPOT_ENTRYCHANGED"));
+    syncPickActions();
+    startStatusPolling();
+    queueCanvasRedraw();
+}
+
 void Spot::applyRepairReport(const rtengine::SmartRepairReport& report)
 {
     if (report.grid) {
@@ -1187,7 +1412,24 @@ void Spot::applyRepairReport(const rtengine::SmartRepairReport& report)
 
     if (fillNote_) {
         Glib::ustring note;
-        if (report.fill == SmartRepairReport::Fill::WideSkippedMemory) {
+        if (report.fill == SmartRepairReport::Fill::Reviewing) {
+            note = M("TP_PICK_REVIEW_TIP");
+            if (report.hasSmaller || report.hasLarger) note += " " + M("TP_PICK_CHOICES");
+        } else if (report.fill == SmartRepairReport::Fill::Texture) {
+            note = M("TP_PICK_TEXTURE");
+        } else if (report.fill == SmartRepairReport::Fill::NoSelection) {
+            note = M("TP_PICK_MISSED");
+        } else if (report.fill == SmartRepairReport::Fill::TooLarge) {
+            note = report.neededGb > 0
+                ? Glib::ustring::compose(M("TP_REPAIR_NEED_MEMORY"),
+                    Glib::ustring::format(std::fixed,std::setprecision(1),report.neededGb),
+                    Glib::ustring::format(std::fixed,std::setprecision(1),report.freeGb))
+                : M("TP_PICK_LIMIT");
+        } else if (report.fill == SmartRepairReport::Fill::MissingModel) {
+            note = M("TP_SPOT_AI_UNAVAILABLE");
+        } else if (report.fill == SmartRepairReport::Fill::Standard || report.fill == SmartRepairReport::Fill::Wide) {
+            note = M(report.fill == SmartRepairReport::Fill::Wide ? "TP_PICK_WIDE" : "TP_PICK_STANDARD");
+        } else if (report.fill == SmartRepairReport::Fill::WideSkippedMemory) {
             note = report.neededGb > 0.f
                 ? Glib::ustring::compose(M("TP_SMART_HQ_SKIPPED_MEMORY"),
                                          Glib::ustring::format(std::fixed, std::setprecision(0), report.freeGb),
@@ -1217,7 +1459,7 @@ void Spot::pollSmartStatus()
         // The selection shows from the moment the model has drawn it until
         // the fill lands (the object is gone from the picture after that).
         const auto* const picked = lastPickedObject();
-        const bool showPick = busy && objectOverlay_.hasGrid() && picked
+        const bool showPick = picked && (busy || picked->selectionOnly) && objectOverlay_.hasGrid()
             && picked->objectPoints.front().x == objectOverlay_.clickX()
             && picked->objectPoints.front().y == objectOverlay_.clickY();
         if (showPick != objectOverlay_.isVisible()) {
@@ -1240,11 +1482,35 @@ void Spot::pollSmartStatus()
         }
         smartStatusHit_[i]->set_tooltip_text(M(i == 1 && dustScanning_ ? "TP_SMART_DUST_SCANNING" : tip));
     }
+    syncPickActions();
+    if (busy && status.totalTiles > 0) {
+        const auto progress = Glib::ustring::compose(M("TP_PICK_PROGRESS"),status.completedTiles,status.totalTiles);
+        smartStatusHit_[0]->set_tooltip_text(progress);
+        smartStatusHit_[3]->set_tooltip_text(progress);
+    }
+    if (details_ && details_->get_expanded()) {
+        static const char* const stages[] = {"Idle","Queued","Preparing","Generating","Blending",
+            "Presenting","Ready","Failed","Cancelled"};
+        std::ostringstream out;
+        out << "Steep " << steep::buildRevision().raw() << "\n"
+            << stages[static_cast<unsigned>(status.stage)] << "  #" << status.generation;
+        if (status.totalTiles) out << "   " << status.completedTiles << "/" << status.totalTiles;
+#ifdef RT_AI_MASKING
+        auto& lama = getAIInpaintingEngine();
+        out << "\nLaMa / ONNX CPU  " << (lama.isInitialized() ? "ready" : lama.isAvailable() ? "installed" : "unavailable");
+        out << "\nRORem  " << (AIRemoverEngine::getInstance().available() ? "installed" : "unavailable");
+#endif
+        const auto headroom = MemGuard::commitHeadroomBytes();
+        if (headroom != ~0ULL) out << "\nCommit headroom  " << std::fixed << std::setprecision(1)
+            << headroom / double(1ULL << 30) << " GiB";
+        if (fillNote_ && fillNote_->get_visible()) out << "\n" << fillNote_->get_text().raw();
+        if (detailsText_->get_text().raw() != out.str()) detailsText_->set_text(out.str());
+    }
     if (smartCancel_) smartCancel_->set_visible(busy || dustScanning_);
     if (smartRetry_) smartRetry_->set_visible(failed || cancelled);
     if (btnAIDust) btnAIDust->set_sensitive(bool(dustDetector_) && !dustScanning_);
     if (smartUpgrade_) smartUpgrade_->set_visible(std::any_of(spots.begin(), spots.end(), [](const SpotEntry& e) {
-        return int(e.method) >= int(SpotMethod::AI_REMOVE) && e.repairVersion < SpotEntry::currentRepairVersion;
+        return e.repairVersion < SpotEntry::currentRepairVersion;
     }));
     if (awaitingSmartResult_ && (status.stage == SmartRepairStage::Ready || failed || cancelled)) finishSmartResult();
 }
@@ -1300,12 +1566,46 @@ void Spot::onRemoveDustPressed()
     dustPollConn_ = Glib::signal_timeout().connect([this]() {
         if (dustFuture_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return true;
         dustScanning_ = false;
-        try { applyDustCandidates(dustFuture_.get()); }
+        try {
+            dustCandidates_ = dustFuture_.get();
+            dustIndex_ = 0;
+            reviewDust(dustReview_->get_active() ? 0 : 2);
+        }
         catch (...) { btnAIDust->set_tooltip_text(M("TP_SMART_FAILED")); }
         dustFuture_ = {};
         pollSmartStatus();
         return false;
     }, 100);
+}
+
+void Spot::reviewDust(int step)
+{
+    if (step == -1 && !dustCandidates_.empty()) dustCandidates_.erase(dustCandidates_.begin()+dustIndex_);
+    if (step == 1) ++dustIndex_;
+    if (step == 2 || step == 3 || dustCandidates_.empty()) {
+        dustBox_->hide();
+        if (auto* g = RetouchView::get(dynamic_cast<ImageArea*>(getEditProvider()))) g->radius = 0;
+        queueCanvasRedraw();
+        if (step == 2 && !dustCandidates_.empty()) {
+            auto accepted = std::move(dustCandidates_);
+            if (!sensor_.empty()) {
+                savedSensor_ = sensor_ + dustOrientation_;
+                savedDust_ = accepted;
+                reuseDust_->set_sensitive(true);
+            }
+            applyDustCandidates(accepted);
+        }
+        dustCandidates_.clear();
+        return;
+    }
+    dustIndex_ %= int(dustCandidates_.size());
+    dustBox_->show();
+    dustNote_->set_text(Glib::ustring::compose(M("TP_DUST_COUNT"),dustIndex_+1,dustCandidates_.size()));
+    if (auto* g = RetouchView::get(dynamic_cast<ImageArea*>(getEditProvider()),true)) {
+        const auto& spot = dustCandidates_[dustIndex_];
+        *g = {spot.targetPos.x,spot.targetPos.y,0,0,spot.radius,true};
+    }
+    queueCanvasRedraw();
 }
 
 void Spot::applyDustCandidates(const std::vector<SpotEntry>& candidates)
@@ -1390,6 +1690,8 @@ void Spot::resetPressed()
  */
 void Spot::releaseEdit()
 {
+    comparing_ = -1;
+    if (auto* g = RetouchView::get(dynamic_cast<ImageArea*>(getEditProvider()))) g->radius = 0;
     Geometry *loGeom = getVisibleGeometryFromMO (lastObject);
 
     EditSubscriber::action = EditSubscriber::Action::NONE;
@@ -1478,7 +1780,13 @@ void Spot::methodChanged()
     if (activeSpot > -1) {
         SpotMethod newMethod = static_cast<SpotMethod>(getActiveMethod());
         if (spots.at(activeSpot).method != newMethod) {
-            spots.at(activeSpot).method = newMethod;
+            auto& entry = spots.at(activeSpot);
+            entry.method = newMethod;
+            entry.selectionOnly = false;
+            entry.objectPoints.clear();
+            if (newMethod == SpotMethod::CLONE || newMethod == SpotMethod::HEAL || newMethod == SpotMethod::REDEYE) {
+                entry.strokePoints.clear();
+            }
 
             // Everything except Clone/Heal is sourceless: source = target.
             if (newMethod != SpotMethod::CLONE && newMethod != SpotMethod::HEAL) {
@@ -1662,7 +1970,7 @@ void Spot::updateGeometry()
             targetCircle.setVisible(draggedSide != DraggedSide::TARGET);
 
             // Phase 4: show stroke preview for active stroke spot
-            if (spots.at(activeSpot).isStroke()) {
+            if (!isStrokeDragging && spots.at(activeSpot).isStroke()) {
                 strokePreviewLine.points.clear();
                 for (const auto& pt : spots.at(activeSpot).strokePoints) {
                     strokePreviewLine.points.push_back(pt);
@@ -1729,6 +2037,16 @@ void Spot::addNewEntry()
     se.targetPos = editProvider->posImage;
     se.sourcePos = se.targetPos;
     se.method = static_cast<SpotMethod>(getActiveMethod());
+    se.repairVersion = SpotEntry::currentRepairVersion;
+    if (se.method == SpotMethod::CLONE || se.method == SpotMethod::HEAL) {
+        se.opacity = float(repairOpacity_->getValue()/100.);
+        if (sourceSet_ && (alignSource_->get_active() || lockSource_->get_active())) {
+            se.sourcePos = lockSource_->get_active() ? sourceAnchor_ : se.targetPos + sourceOffset_;
+            int w = 0, h = 0;
+            editProvider->getImageSize(w,h);
+            se.sourcePos.clip(w,h);
+        }
+    }
     spots.push_back (se); // this make a copy of se ...
     activeSpot = spots.size() - 1;
     lastObject = MO_SOURCE_DISC;
@@ -1820,6 +2138,9 @@ bool Spot::mouseOver (int modifierKey)
     EditDataProvider* editProvider = getEditProvider();
 
     if (editProvider && editProvider->getObject() != lastObject) {
+        if (auto* guide = RetouchView::get(dynamic_cast<ImageArea*>(editProvider))) {
+            if (!guide->dust) guide->radius = 0;
+        }
         if (lastObject > -1) {
             if (EditSubscriber::mouseOverGeometry.at (lastObject) == &targetMODisc) {
                 getVisibleGeometryFromMO (lastObject)->state = Geometry::ACTIVE;
@@ -1874,6 +2195,17 @@ bool Spot::mouseOver (int modifierKey)
         return true;
     }
 
+    if (editProvider && sourceSet_ && (alignSource_->get_active() || lockSource_->get_active())
+            && (btnClone->get_active() || btnHeal->get_active()) && lastObject < 0) {
+        if (auto* g = RetouchView::get(dynamic_cast<ImageArea*>(editProvider),true)) {
+            const auto p = editProvider->posImage;
+            const auto src = lockSource_->get_active() ? sourceAnchor_ : p + sourceOffset_;
+            if (g->dust && g->radius) return false;
+            const bool changed = !g->radius || g->x != p.x || g->y != p.y;
+            *g = {p.x,p.y,src.x,src.y,spotSize->getIntValue(),false};
+            if (changed) return true;
+        }
+    }
     // Phase 2: Update cursor preview position even when object hasn't changed,
     // but only if the position actually moved (avoid redraw loop)
     if (editProvider && (isBrushMethod() || (lastObject == -1 && activeSpot == -1 && !isStrokeDragging))) {
@@ -1901,8 +2233,26 @@ bool Spot::button1Pressed (int modifierKey)
             cursorPreviewCircle.setActive(false);
         }
 
-        // Interact with existing spot (drag target or source)
-        if (lastObject > -1) {
+        if (auto* guide = RetouchView::get(dynamic_cast<ImageArea*>(editProvider))) {
+            if (!guide->dust) guide->radius = 0;
+        }
+        // An explicit refinement gesture can start over a selected handle.
+        const bool refining = (modifierKey & (GDK_CONTROL_MASK | GDK_MOD1_MASK))
+            && btnAIRemove && btnAIRemove->get_active() && lastPickedObject();
+        if (lastObject > -1 && (modifierKey & GDK_SHIFT_MASK) && activeSpot >= 0 && activeSpot < int(spots.size())) {
+            auto& e = spots[activeSpot];
+            if ((e.method == SpotMethod::CLONE || e.method == SpotMethod::HEAL)
+                    && cycleSample(dynamic_cast<ImageArea*>(editProvider),e)) {
+                sourceSet_ = true;
+                sourceAnchor_ = e.sourcePos;
+                sourceOffset_ = e.sourcePos-e.targetPos;
+                updateGeometry();
+                if (listener) listener->panelChanged(EvSpotEntryOPA, M("TP_SPOT_ENTRYCHANGED"));
+                EditSubscriber::action = EditSubscriber::Action::PICKING;
+                return true;
+            }
+        }
+        if (lastObject > -1 && !refining) {
             draggedSide = lastObject == MO_TARGET_DISK ? DraggedSide::TARGET : lastObject == MO_SOURCE_DISC ? DraggedSide::SOURCE : DraggedSide::NONE;
             getVisibleGeometryFromMO (lastObject)->state = Geometry::DRAGGED;
             EditSubscriber::action = EditSubscriber::Action::DRAGGING;
@@ -1962,6 +2312,11 @@ bool Spot::button1Pressed (int modifierKey)
 // End the drag of a Target point
 bool Spot::button1Released()
 {
+    if (activeSpot >= 0 && activeSpot < int(spots.size()) && draggedSide == DraggedSide::SOURCE) {
+        sourceAnchor_ = spots[activeSpot].sourcePos;
+        sourceOffset_ = sourceAnchor_ - spots[activeSpot].targetPos;
+        sourceSet_ = true;
+    }
     // Phase 4: Handle stroke release
     if (isStrokeDragging) {
         isStrokeDragging = false;
@@ -1983,15 +2338,20 @@ bool Spot::button1Released()
         const bool pickClick = strokeMethod == SpotMethod::AI_REMOVE && pickObject_ && pickObject_->get_active()
             && currentStrokePoints.size() == 1;
         SpotEntry* refined = nullptr;
-        if (pickClick && (strokeModifier_ & (GDK_CONTROL_MASK | GDK_MOD1_MASK))) {
+        if (strokeMethod == SpotMethod::AI_REMOVE && (strokeModifier_ & (GDK_CONTROL_MASK | GDK_MOD1_MASK))) {
             refined = lastPickedObject();
         }
         if (refined) {
-            SpotEntry::ObjectPoint pt;
-            pt.x = currentStrokePoints.front().x;
-            pt.y = currentStrokePoints.front().y;
-            pt.include = !(strokeModifier_ & GDK_MOD1_MASK);
-            refined->objectPoints.push_back(pt);
+            const bool painted = currentStrokePoints.size() > 1;
+            if (painted) refined->repairVersion = SpotEntry::currentRepairVersion;
+            for (const auto& p : currentStrokePoints) {
+                SpotEntry::ObjectPoint pt;
+                pt.x = p.x;
+                pt.y = p.y;
+                pt.include = !(strokeModifier_ & GDK_MOD1_MASK);
+                pt.brush = painted ? spotSize->getIntValue() : 0;
+                refined->objectPoints.push_back(pt);
+            }
             currentStrokePoints.clear();
 
             strokePreviewLine.setActive(false);
@@ -2009,6 +2369,8 @@ bool Spot::button1Released()
             se.method = strokeMethod;
             se.repairVersion = SpotEntry::currentRepairVersion;
             se.highQuality = highQuality_->get_active();
+            se.opacity = float(repairOpacity_->getValue()/100.);
+            se.selectionOnly = pickClick && reviewPick_->get_active();
             se.feather = float(repairFeather_->getValue() / 100.);
             if (strokeMethod == SpotMethod::AI_REFLECT) se.opacity = float(reflectionStrength_->getValue() / 100.);
 
@@ -2176,12 +2538,17 @@ bool Spot::drag1 (int modifierKey)
 
         // Throttle: only add point if far enough from last
         if (!currentStrokePoints.empty()) {
-            const auto& last = currentStrokePoints.back();
-            int dx = pos.x - last.x;
-            int dy = pos.y - last.y;
-            int minSpacing = std::max(spotSize->getIntValue() / 4, 2);
-            if (dx * dx + dy * dy < minSpacing * minSpacing) {
-                return true; // Too close, skip
+            const auto last = currentStrokePoints.back();
+            const double dx = pos.x - last.x, dy = pos.y - last.y;
+            const double distance = std::hypot(dx,dy);
+            const int minSpacing = std::max(spotSize->getIntValue() / 4, 2);
+            if (distance < minSpacing) return true;
+            // Pointer events can be coalesced during a fast drag. Keep the
+            // engine's union of discs continuous like the preview line.
+            const int steps = int(std::ceil(distance / std::max(1.,spotSize->getIntValue()*.65)));
+            for (int i=1; i<steps; ++i) {
+                currentStrokePoints.emplace_back(last.x+int(std::round(dx*i/steps)),
+                                                 last.y+int(std::round(dy*i/steps)));
             }
         }
 
@@ -2327,6 +2694,9 @@ bool Spot::pick3 (bool picked)
 
 void Spot::switchOffEditMode ()
 {
+    if (auto* guide = RetouchView::get(dynamic_cast<ImageArea*>(getEditProvider()))) {
+        if (!guide->dust) guide->radius = 0;
+    }
     if (edit->get_active()) {
         // switching off the hidden edit toggle
         bool wasBlocked = editConn.block (true);
@@ -2353,6 +2723,10 @@ void Spot::switchOffEditMode ()
 
 void Spot::tweakParams(procparams::ProcParams& pparams)
 {
+    const int compare = comparing_.load();
+    if (compare >= 0 && compare < int(pparams.spot.entries.size())) {
+        pparams.spot.entries.erase(pparams.spot.entries.begin()+compare);
+    }
     // Only pixel-MOVING tools are disabled while editing: spots live in
     // pre-transform image coordinates, so the preview must show the
     // untransformed, uncropped frame for clicks to land where the repair

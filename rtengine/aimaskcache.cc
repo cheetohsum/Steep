@@ -10,6 +10,7 @@
 #ifdef RT_AI_MASKING
 
 #include "aimaskcache.h"
+#include "aimaskcodec.h"
 #include "aisubject.h"
 #include "maskpaint.h"
 
@@ -20,10 +21,12 @@
 #include "imagefloat.h"
 #include "samselector.h"
 #include "partnerdepthstore.h"
+#include "aimaskinput.h"
 #include "depthscale.h"
 #include "aisubjectmodel.h"
 #include "settings.h"
 #include "rt_math.h"
+#include "aimaskstorage.h"
 
 #include <algorithm>
 #include <array>
@@ -215,6 +218,33 @@ AIMaskCache& AIMaskCache::getInstance()
 {
     static AIMaskCache instance;
     return instance;
+}
+
+std::shared_ptr<AIMaskCache> AIMaskCache::pinForExport(const std::string& imageId, std::uint64_t inputKey,
+                                                       const std::string& workingProfile, bool needDepth) const
+{
+    MyMutex::MyLock lock(mutex_);
+    if (pending_ || !cachedMasks_ || cachedImageId_ != imageId || cachedInputKey_ != inputKey
+        || cachedWorkingProfile_ != workingProfile || cachedSubjectModel_ != getAISubjectEngine().isInitialized()
+        || (needDepth && !cachedDepthReady_)) {
+        return {};
+    }
+    auto copy = std::shared_ptr<AIMaskCache>(new AIMaskCache);
+    copy->cachedImageId_ = cachedImageId_;
+    copy->cachedWorkingProfile_ = cachedWorkingProfile_;
+    copy->cachedInputKey_ = cachedInputKey_;
+    copy->cachedDepthReady_ = cachedDepthReady_;
+    copy->cachedDepthSplit_ = cachedDepthSplit_;
+    copy->cachedSubjectModel_ = cachedSubjectModel_;
+    copy->cachedMasks_ = cachedMasks_;
+    copy->cachedGuide_ = cachedGuide_;
+    copy->cachedSamSource_ = cachedSamSource_;
+    copy->cachedWidth_ = cachedWidth_;
+    copy->cachedHeight_ = cachedHeight_;
+    copy->fullW_ = fullW_;
+    copy->fullH_ = fullH_;
+    copy->generation_ = generation_.load();
+    return copy;
 }
 
 bool AIMaskCache::PreparedKey::operator==(const PreparedKey& other) const
@@ -518,14 +548,12 @@ namespace
  * a reopened photo, in this session or a later one, skips the models. The key
  * covers everything the maps depend on: the file (path, size, mtime), the
  * input geometry and size, the working profile and the exact models in use.
- * Stored as 8-bit probabilities, zlib-compressed: a few hundred KB a photo.
+ * Store a single 16-bit probability or depth plane per compressed block.
  */
 constexpr char DISK_MAGIC[4] = {'S', 'A', 'I', 'M'};
-// 2: twelve classes, depth flag. 3: depth is the log-distance scale and
-// rides behind the class planes at 16 bits (8 bits put visible steps into a
-// feathered depth mask); a version 2 file still serves its class maps, and
-// its depth is estimated again.
-constexpr std::uint32_t DISK_VERSION = 3;
+// Version 4 has independent blocks, with one shared depth plane. The
+// version is part of the filename, so stale entries are cache misses.
+constexpr std::uint32_t DISK_VERSION = steep::maskstorage::version;
 
 std::string diskCachePath(const std::string& imageId, std::uint64_t inputKey, const std::string& workingProfile,
                           int width, int height, int fullW, int fullH)
@@ -561,58 +589,54 @@ bool loadMapsFromDisk(const std::string& path, int width, int height,
     if (path.empty()) {
         return false;
     }
-    std::FILE* f = g_fopen(path.c_str(), "rb");
-    if (!f) {
-        return false;
-    }
+    steep::maskstorage::InUse reading(path);
+    using File = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+    File file(g_fopen(path.c_str(), "rb"), &std::fclose);
     char magic[4] = {};
     std::uint32_t header[5] = {};
-    bool ok = std::fread(magic, 1, 4, f) == 4 && std::equal(magic, magic + 4, DISK_MAGIC)
-              && std::fread(header, sizeof(header[0]), 5, f) == 5
-              && (header[0] == DISK_VERSION || header[0] == 2) && static_cast<int>(header[1]) == width
-              && static_cast<int>(header[2]) == height
-              && header[3] == static_cast<std::uint32_t>(AISegClass::TOTAL_CLASSES);
-    std::vector<unsigned char> packed;
-    if (ok) {
-        packed.resize(header[4]);
-        ok = std::fread(packed.data(), 1, packed.size(), f) == packed.size();
-    }
-    std::fclose(f);
-    if (!ok) {
+    if (!file || std::fread(magic, 1, 4, file.get()) != 4 || !std::equal(magic, magic + 4, DISK_MAGIC)
+            || std::fread(header, sizeof(header[0]), 5, file.get()) != 5
+            || header[0] != DISK_VERSION || header[1] != static_cast<unsigned>(width)
+            || header[2] != static_cast<unsigned>(height)
+            || header[3] != static_cast<unsigned>(AISegClass::TOTAL_CLASSES) || header[4] > 3) {
         return false;
     }
-    const std::size_t plane = static_cast<std::size_t>(width) * height;
-    const std::size_t classBytes = plane * header[3] + 1;
-    std::vector<unsigned char> bytes(classBytes + plane * 2);
-    uLongf length = bytes.size();
-    if (uncompress(bytes.data(), &length, packed.data(), packed.size()) != Z_OK
-            || (length != classBytes && length != classBytes + plane * 2)) {
-        return false;
-    }
-    const unsigned char flags = bytes[classBytes - 1];
-    usedSubjectModel = (flags & 1) != 0;
-    depthReady = header[0] == DISK_VERSION && (flags & 2) != 0 && length == classBytes + plane * 2;
-    maps.clear();
-    for (std::uint32_t c = 0; c < header[3]; ++c) {
-        maps.emplace_back(width, height);
-        const unsigned char* src = bytes.data() + c * plane;
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                maps.back()[y][x] = src[static_cast<std::size_t>(y) * width + x] / 255.f;
-            }
-        }
-    }
-    for (int c : {static_cast<int>(AISegClass::FOREGROUND_DEPTH), static_cast<int>(AISegClass::BACKGROUND_DEPTH)}) {
-        if (c >= static_cast<int>(maps.size())) {
+    const bool depth = (header[4] & 2) != 0;
+    std::vector<array2D<float>> decoded;
+    decoded.reserve(header[3]);
+    std::vector<unsigned char> bytes(std::size_t(width) * height * 2);
+    std::vector<unsigned char> packed(compressBound(bytes.size()));
+    for (unsigned c = 0; c < header[3]; ++c) {
+        decoded.emplace_back(width, height);
+        if (isDepthClass(c) && !depth) {
+            decoded.back().fill(0.f);
             continue;
         }
-        const unsigned char* src = bytes.data() + classBytes;
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                const std::size_t i = (static_cast<std::size_t>(y) * width + x) * 2;
-                maps[c][y][x] = depthReady ? (src[i] | (src[i + 1] << 8)) / 65535.f : 0.f;
+        if (c == static_cast<unsigned>(AISegClass::BACKGROUND_DEPTH)) {
+            const auto& source = decoded[static_cast<unsigned>(AISegClass::FOREGROUND_DEPTH)];
+            for (int y = 0; y < height; ++y) {
+                std::copy_n(source[y], width, decoded.back()[y]);
             }
+            continue;
         }
+        std::uint32_t size = 0;
+        uLongf length = bytes.size();
+        if (std::fread(&size, sizeof(size), 1, file.get()) != 1 || !size || size > packed.size()
+                || std::fread(packed.data(), 1, size, file.get()) != size
+                || uncompress(bytes.data(), &length, packed.data(), size) != Z_OK || length != bytes.size()) {
+            return false;
+        }
+        for (int y = 0; y < height; ++y) {
+            aimaskcodec::unpack(bytes.data() + std::size_t(y) * width * 2, width, decoded.back()[y]);
+        }
+    }
+    usedSubjectModel = (header[4] & 1) != 0;
+    depthReady = depth;
+    maps.swap(decoded);
+    file.reset();
+    GStatBuf info{};
+    if (!g_stat(path.c_str(), &info) && std::time(nullptr) - info.st_mtime > 60) {
+        g_utime(path.c_str(), nullptr);
     }
     return true;
 }
@@ -623,50 +647,39 @@ void saveMapsToDisk(const std::string& path, const std::vector<array2D<float>>& 
     if (path.empty() || maps.size() != static_cast<std::size_t>(AISegClass::TOTAL_CLASSES)) {
         return;
     }
-    const std::size_t plane = static_cast<std::size_t>(width) * height;
-    const std::size_t classBytes = plane * maps.size() + 1;
-    std::vector<unsigned char> bytes(classBytes + (depthReady ? plane * 2 : 0));
-    for (std::size_t c = 0; c < maps.size(); ++c) {
-        unsigned char* dst = bytes.data() + c * plane;
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                dst[static_cast<std::size_t>(y) * width + x] =
-                    static_cast<unsigned char>(LIM01(maps[c][y][x]) * 255.f + 0.5f);
-            }
-        }
-    }
-    bytes[classBytes - 1] = (usedSubjectModel ? 1 : 0) | (depthReady ? 2 : 0);
-    if (depthReady) {
-        const array2D<float>& depth = maps[static_cast<int>(AISegClass::FOREGROUND_DEPTH)];
-        unsigned char* dst = bytes.data() + classBytes;
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                const unsigned int v = static_cast<unsigned int>(LIM01(depth[y][x]) * 65535.f + 0.5f);
-                const std::size_t i = (static_cast<std::size_t>(y) * width + x) * 2;
-                dst[i] = v & 0xff;
-                dst[i + 1] = v >> 8;
-            }
-        }
-    }
-    uLongf length = compressBound(bytes.size());
-    std::vector<unsigned char> packed(length);
-    if (compress2(packed.data(), &length, bytes.data(), bytes.size(), 6) != Z_OK) {
-        return;
-    }
+    // Bound scratch space to one channel and its compression buffer.
+    std::vector<unsigned char> bytes(std::size_t(width) * height * 2);
+    std::vector<unsigned char> packed(compressBound(bytes.size()));
     g_mkdir_with_parents(Glib::path_get_dirname(path).c_str(), 0755);
-    const std::string temp = path + ".tmp";
-    std::FILE* f = g_fopen(temp.c_str(), "wb");
-    if (!f) {
-        return;
+    std::string published;
+    {
+        steep::maskstorage::InUse writing(path);
+        published = steep::writeExport(path, steep::ExportPolicy::Replace, [&](const std::string& temp) {
+            std::FILE* f = g_fopen(temp.c_str(), "wb");
+            if (!f) {
+                return false;
+            }
+            const std::uint32_t flags = (usedSubjectModel ? 1u : 0u) | (depthReady ? 2u : 0u);
+            const std::uint32_t header[5] = {DISK_VERSION, static_cast<unsigned>(width), static_cast<unsigned>(height),
+                                             static_cast<unsigned>(maps.size()), flags};
+            bool ok = std::fwrite(DISK_MAGIC, 1, 4, f) == 4 && std::fwrite(header, sizeof(header[0]), 5, f) == 5;
+            for (unsigned c = 0; ok && c < maps.size(); ++c) {
+                if ((isDepthClass(c) && !depthReady) || c == static_cast<unsigned>(AISegClass::BACKGROUND_DEPTH)) {
+                    continue;
+                }
+                for (int y = 0; y < height; ++y) {
+                    aimaskcodec::pack(maps[c][y], width, bytes.data() + std::size_t(y) * width * 2);
+                }
+                uLongf length = packed.size();
+                ok = compress2(packed.data(), &length, bytes.data(), bytes.size(), Z_BEST_SPEED) == Z_OK;
+                const auto size = static_cast<std::uint32_t>(length);
+                ok = ok && std::fwrite(&size, sizeof(size), 1, f) == 1 && std::fwrite(packed.data(), 1, size, f) == size;
+            }
+            return std::fclose(f) == 0 && ok;
+        });
     }
-    const std::uint32_t header[5] = {DISK_VERSION, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
-                                     static_cast<std::uint32_t>(maps.size()), static_cast<std::uint32_t>(length)};
-    const bool ok = std::fwrite(DISK_MAGIC, 1, 4, f) == 4
-                    && std::fwrite(header, sizeof(header[0]), 5, f) == 5
-                    && std::fwrite(packed.data(), 1, length, f) == length;
-    std::fclose(f);
-    if (!ok || g_rename(temp.c_str(), path.c_str()) != 0) {
-        g_remove(temp.c_str());
+    if (!published.empty()) {
+        steep::maskstorage::maintain(Glib::path_get_dirname(path), steep::maskstorage::Action::Prune, path);
     }
 }
 
@@ -793,7 +806,7 @@ void AIMaskCache::computeMasks(const std::string& imageId,
                                float* const* rRows, float* const* gRows, float* const* bRows,
                                int width, int height, int fullW, int fullH,
                                const std::string& workingProfile, bool multiThread,
-                               std::uint64_t inputKey)
+                               std::uint64_t inputKey, bool prepareDepth)
 {
     AISegmentationEngine& engine = getAISegmentationEngine();
     if (!engine.isInitialized() || width <= 0 || height <= 0) {
@@ -898,6 +911,11 @@ void AIMaskCache::computeMasks(const std::string& imageId,
 
     const long long traceSegmentUs = edittrace::enabled() ? edittrace::nowUs() : 0;
     if (!fromDisk) {
+        // Only overlap session setup with a real segmentation. A disk hit
+        // may already include all depth classes and needs no GPU session.
+        if (prepareDepth && !PartnerDepthStore::getInstance().peekSceneDepth(imageId, fullW, fullH, workingProfile)) {
+            warmSceneDepthModel();
+        }
         bool segmented = true;
         maps = engine.segment(segmentR, segmentG, segmentB, maskWidth, maskHeight, multiThread, &segmented);
         if (!segmented) {
@@ -945,7 +963,24 @@ void AIMaskCache::computeMasks(const std::string& imageId,
         // A subject model that failed (out of memory) leaves the composed
         // subject in memory for now; never on disk, so the next open retries.
         if (usedSubjectModel || !getAISubjectEngine().isInitialized()) {
-            saveMapsToDisk(diskPath, maps, maskWidth, maskHeight, usedSubjectModel, false);
+            // Publish the same probabilities on first analysis as on a
+            // subsequent disk hit. Keep full floats for uncached analysis.
+            if (!diskPath.empty()) {
+#ifdef _OPENMP
+                #pragma omp parallel for if(multiThread)
+#endif
+                for (int c = 0; c < static_cast<int>(maps.size()); ++c) {
+                    if (!isDepthClass(c)) {
+                        for (int y = 0; y < maskHeight; ++y) {
+                            for (int x = 0; x < maskWidth; ++x) {
+                                float& p = maps[c][y][x];
+                                p = aimaskcodec::decode(aimaskcodec::encode(p));
+                            }
+                        }
+                    }
+                }
+                saveMapsToDisk(diskPath, maps, maskWidth, maskHeight, usedSubjectModel, false);
+            }
         }
     }
 
@@ -1629,7 +1664,8 @@ bool AIMaskCache::hasDepthClasses(const std::string& imageId, std::uint64_t inpu
 
 void AIMaskCache::setDepthClasses(const std::string& imageId, std::uint64_t inputKey, const PartnerDepth& depth)
 {
-    std::vector<array2D<float>> masks;
+    std::shared_ptr<const std::vector<array2D<float>>> sourceMaps;
+    bool persist = false;
     int width = 0;
     int height = 0;
     int fullWidth = 0;
@@ -1641,7 +1677,8 @@ void AIMaskCache::setDepthClasses(const std::string& imageId, std::uint64_t inpu
                 || cachedMasks_->size() != static_cast<std::size_t>(AISegClass::TOTAL_CLASSES)) {
             return;
         }
-        masks = *cachedMasks_;
+        sourceMaps = cachedMasks_;
+        persist = !cachedDiskPath_.empty();
         width = cachedWidth_;
         height = cachedHeight_;
         fullWidth = fullW_;
@@ -1651,6 +1688,12 @@ void AIMaskCache::setDepthClasses(const std::string& imageId, std::uint64_t inpu
     if (!depth.valid() || width <= 0 || height <= 0) {
         return;
     }
+
+    // A 2048 px mask stack can be over 100 MiB. Pin the immutable
+    // snapshot briefly, then copy without blocking interactive readers.
+    // The generation check below rejects a concurrent photo change.
+    auto masks = *sourceMaps;
+    sourceMaps.reset();
 
     // Both depth classes keep the depth scale itself (0 near .. 1 far); each
     // spot reads its own range out of it in getPreparedMask.
@@ -1699,6 +1742,9 @@ void AIMaskCache::setDepthClasses(const std::string& imageId, std::uint64_t inpu
         for (int x = 0; x < width; ++x) {
             if (nearMap[y][x] < 0.f) {
                 nearMap[y][x] = fill;
+            }
+            if (persist) {
+                nearMap[y][x] = aimaskcodec::decode(aimaskcodec::encode(nearMap[y][x]));
             }
             farMap[y][x] = nearMap[y][x];
         }
@@ -1886,8 +1932,7 @@ void AIMaskCache::invalidateAll()
 
 std::uint64_t AIMaskCache::getGeneration() const
 {
-    MyMutex::MyLock lock(mutex_);
-    return generation_;
+    return generation_.load();
 }
 
 int AIMaskCache::getCachedWidth() const

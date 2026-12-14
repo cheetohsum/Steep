@@ -30,6 +30,8 @@
 #include <glib/gstdio.h>
 #include "rt_math.h"
 #include "repairmath.h"
+#include "repairtexture.h"
+#include "memguard.h"
 #include "gauss.h"
 #include "guidedfilter.h"
 #include <algorithm>
@@ -179,6 +181,8 @@ public:
     };
 
 private:
+    float strength = 1.f;
+    bool modern = false;
     Type type;
     Imagefloat* image;
 
@@ -216,6 +220,8 @@ public:
 
     SpotBox (SpotEntry &spot, Type type) :
         method(spot.method),
+        strength(LIM01(spot.opacity)),
+        modern(spot.repairVersion >= 4),
         type(type),
         image(nullptr),
         intersectionArea(),
@@ -373,8 +379,49 @@ public:
         return false;
     }
 
+    bool transfer(SpotBox& dst, bool heal) {
+        if (!image || !dst.image || strength <= 0.f) return false;
+        const float scale = 1.f / std::max(1.f, featherRadius);
+        repairtexture::Correction correction;
+        std::vector<repairtexture::Sample> rim;
+        const float inner = std::max(0.f, featherRadius - std::max(2.f, featherRadius * .15f));
+        for (int pass = heal ? 0 : 1; pass <= 1; ++pass) {
+            for (int y = intersectionArea.y1; y <= intersectionArea.y2; ++y) {
+                const int sy = y - imgArea.y1;
+                const int ty = y - intersectionArea.y1 + dst.intersectionArea.y1 - dst.imgArea.y1;
+                const float dy = y - spotArea.y1 - featherRadius;
+                for (int x = intersectionArea.x1; x <= intersectionArea.x2; ++x) {
+                    const float dx = x - spotArea.x1 - featherRadius;
+                    const float r = std::sqrt(dx*dx + dy*dy);
+                    if (r > featherRadius || (!pass && r < inner)) continue;
+                    const int sx = x - imgArea.x1;
+                    const int tx = x - intersectionArea.x1 + dst.intersectionArea.x1 - dst.imgArea.x1;
+                    if (dst.coveredByPrior(tx+dst.imgArea.x1,ty+dst.imgArea.y1)) continue;
+                    float& red = dst.image->r(ty,tx);
+                    float& green = dst.image->g(ty,tx);
+                    float& blue = dst.image->b(ty,tx);
+                    const float sr = image->r(sy,sx), sg = image->g(sy,sx), sb = image->b(sy,sx);
+                    if (!std::isfinite(sr+sg+sb)) continue;
+                    if (!pass) {
+                        if (std::isfinite(red+green+blue))
+                            rim.push_back({dx*scale,dy*scale,{red-sr, green-sg, blue-sb}});
+                        continue;
+                    }
+                    const float weight = strength * repairmath::feather(r,radius,featherRadius);
+                    red += weight*(sr + correction.at(0,dx*scale,dy*scale) - red);
+                    green += weight*(sg + correction.at(1,dx*scale,dy*scale) - green);
+                    blue += weight*(sb + correction.at(2,dx*scale,dy*scale) - blue);
+                }
+            }
+            if (!pass) correction.fit(rim);
+        }
+        return true;
+    }
+
     bool processIntersectionWith(SpotBox &destBox) {
         using procparams::SpotMethod;
+        if (modern && (method == SpotMethod::HEAL || method == SpotMethod::AI_DUST || method == SpotMethod::CLONE))
+            return transfer(destBox, method != SpotMethod::CLONE);
         switch (method) {
             case SpotMethod::HEAL:    return processHeal(destBox);
             case SpotMethod::ERASE:   return processErase(destBox);
@@ -554,6 +601,7 @@ public:
             avgB /= count;
         }
 
+        if (!count) return false;
         // Fill inner area with average, feather-blend at edges
         dstImgY = destBox.intersectionArea.y1 - destBox.imgArea.y1;
         for (int y = destBox.intersectionArea.y1; y <= destBox.intersectionArea.y2; ++y) {
@@ -777,6 +825,51 @@ void processStrokeErase(Imagefloat* img, const SpotEntry& entry, const PreviewPr
     // Keep the repairs from earlier strokes intact in any overlap
     excludePriorStrokeCoverage(mask, bbW, bbH, bbMinX, bbMinY, cropX, cropY, skip, priorStrokes);
 
+    if (entry.repairVersion >= 4 || featherRadius <= radius + 1.f) {
+        const auto read = [&](int x, int y) {
+            return repairtexture::RGB{img->r(y,x),img->g(y,x),img->b(y,x)};
+        };
+        // Discard distant strokes once rather than visiting their points
+        // for every perimeter sample of every candidate.
+        struct Disc { float x,y,r2; };
+        std::vector<Disc> nearby;
+        for (const auto* prior : priorStrokes) {
+            const float r = float(prior->radius) / skip;
+            for (const auto& pt : prior->strokePoints) {
+                const float x = float(pt.x-cropX)/skip, y = float(pt.y-cropY)/skip;
+                if (x+r < bbMinX-2*bbW-24 || x-r > bbMinX+3*bbW+24
+                        || y+r < bbMinY-2*bbH-24 || y-r > bbMinY+3*bbH+24) continue;
+                nearby.push_back({x,y,r*r});
+            }
+        }
+        const auto excluded = [&](int x, int y) {
+            for (const auto& p : nearby) {
+                const float dx=p.x-x, dy=p.y-y;
+                if (dx*dx+dy*dy <= p.r2) return true;
+            }
+            return false;
+        };
+        const auto patch = repairtexture::search(imgW,imgH,bbMinX,bbMinY,bbW,bbH,read,excluded);
+        if (!patch.valid) {
+            edittrace::logf("[erase] no clean boundary available");
+            return;
+        }
+        for (int y = 0; y < bbH; ++y) {
+            for (int x = 0; x < bbW; ++x) {
+                const float m = mask[size_t(y)*bbW+x] * LIM01(entry.opacity);
+                if (m <= 0.f) continue;
+                const int ix = bbMinX+x, iy = bbMinY+y;
+                const auto src = (patch.dx || patch.dy) ? read(ix+patch.dx,iy+patch.dy) : repairtexture::RGB{};
+                if (!std::isfinite(src[0]+src[1]+src[2])) continue;
+                const float nx = (x+.5f)/bbW-.5f, ny = (y+.5f)/bbH-.5f;
+                img->r(iy,ix) += m*(src[0] + patch.color.at(0,nx,ny) - img->r(iy,ix));
+                img->g(iy,ix) += m*(src[1] + patch.color.at(1,nx,ny) - img->g(iy,ix));
+                img->b(iy,ix) += m*(src[2] + patch.color.at(2,nx,ny) - img->b(iy,ix));
+            }
+        }
+        return;
+    }
+
     // Sample average RGB from boundary pixels (where mask transitions from 0 to >0)
     double avgR = 0.0, avgG = 0.0, avgB = 0.0;
     int count = 0;
@@ -803,6 +896,7 @@ void processStrokeErase(Imagefloat* img, const SpotEntry& entry, const PreviewPr
         avgB /= count;
     }
 
+    if (!count) return;
     // Apply: blend original toward average using mask as opacity
     for (int py = 0; py < bbH; ++py) {
         for (int px = 0; px < bbW; ++px) {
@@ -1000,7 +1094,8 @@ std::uint64_t hashFloats(std::uint64_t h, const float* data, int count, int stri
 // ---------------------------------------------------------------------------
 
 struct AIPatch {
-    std::uint64_t key;
+    std::uint64_t key, parents = 0;
+    SmartRepairReport report;
     int x0, y0, w, h;                       // full-image coordinates, skip 1
     std::vector<float> fillR, fillG, fillB; // the repair, linear [0,65535]
     std::vector<float> mask;                // soft blend mask 0..1
@@ -1064,6 +1159,11 @@ std::uint64_t hashEntryChain(const SpotEntry& entry,
                             static_cast<int>(e.opacity * 1000.f)};
         h = hashInts(h, meta, 4);
         if (e.repairVersion >= 2) h = hashInts(h, &e.repairVersion, 1);
+        if (e.repairVersion >= 4) {
+            h = hashDouble(h,e.feather);
+            h = hashDouble(h,e.opacity);
+            h = hashDouble(h,e.objectGrow);
+        }
         for (const auto& pt : e.strokePoints) {
             const int xy[] = {pt.x, pt.y};
             h = hashInts(h, xy, 2);
@@ -1072,6 +1172,7 @@ std::uint64_t hashEntryChain(const SpotEntry& entry,
             for (const auto& pt : e.objectPoints) {
                 const int v[] = {pt.x, pt.y, pt.include ? 1 : 0};
                 h = hashInts(h, v, 3);
+                if (pt.brush) h = hashInts(h, &pt.brush, 1);
             }
             const int opts[] = {static_cast<int>(e.objectGrow * 1000.f), e.objectShadow ? 1 : 0, e.objectSize};
             h = hashInts(h, opts, 3);
@@ -1084,7 +1185,8 @@ std::uint64_t hashEntryChain(const SpotEntry& entry,
         }
     };
     hashEntry(entry);
-    for (const auto* prior : priorStrokes) {
+    if (entry.selectionOnly) h = hashString(h, "draft");
+    if (entry.repairVersion < 4) for (const auto* prior : priorStrokes) {
         hashEntry(*prior);
     }
     h = hashDouble(h, currWB.getTemp());
@@ -1523,7 +1625,10 @@ bool inpaintTiled(AIInpaintingEngine& engine,
 // ramp can change without running the model again.
 struct ObjectMask {
     std::uint64_t key = 0;
+    procparams::RAWParams raw;
+    procparams::ColorManagementParams icm;
     int skip = 1, w = 0, h = 0;          // grid over the whole frame
+    std::vector<unsigned char> protectedCells;
     std::vector<float> dist;             // distance outside the object in full-res px, 0 inside
     float size = 0.f;                    // sqrt(area) in full-res px
     int x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // object bounds in full-res px
@@ -1751,26 +1856,48 @@ std::shared_ptr<const ObjectMask> getObjectMask(
 {
     if (entry.objectPoints.empty() || !SamSelector::getInstance().available()) return nullptr;
 
-    std::uint64_t key = 14695981039346656037ULL;
+    // The embedding depends on the photograph, the outline on click
+    // prompts, and the final mask on the ordered brush corrections.
+    const auto file = imgsrc->getFileName().raw();
+    SpotEntry source;
+    source.repairVersion = SpotEntry::currentRepairVersion;
+    const auto imageKey = hashEntryChain(source, {}, currWB, tr, params, file);
+    const int flags[] = {entry.objectShadow ? 1 : 0, tr, fw, fh, entry.objectSize, entry.repairVersion};
+    auto outlineKey = hashString(hashInts(imageKey, flags, 6), SamSelector::getInstance().modelTag());
     for (const auto& pt : entry.objectPoints) {
+        if (pt.brush) continue;
         const int v[] = {pt.x, pt.y, pt.include ? 1 : 0};
-        key = hashInts(key, v, 3);
+        outlineKey = hashInts(outlineKey, v, 3);
     }
-    const int flags[] = {entry.objectShadow ? 1 : 0, tr, fw, fh, entry.objectSize};
-    key = hashInts(key, flags, 5);
-    key = hashString(key, SamSelector::getInstance().modelTag());
-    key = hashDouble(key, currWB.getTemp());
-    key = hashDouble(key, currWB.getGreen());
-    key = hashString(key, imgsrc->getFileName().raw());
+    auto key = hashInts(outlineKey, &entry.radius, 1);
+    for (const auto& pt : entry.objectPoints) {
+        const int v[] = {pt.x, pt.y, pt.include ? 1 : 0, pt.brush};
+        key = hashInts(key, v, 4);
+    }
+    struct Outline {
+        std::uint64_t key;
+        procparams::RAWParams raw;
+        procparams::ColorManagementParams icm;
+        std::vector<unsigned char> cells;
+        SamSelector::Candidates offered;
+        int taken;
+    };
+    static std::shared_ptr<const Outline> lastOutline;
+    std::shared_ptr<const Outline> outline;
+    const bool reuseOutline = entry.repairVersion >= 4 && !std::getenv("STEEP_NO_PICK_REUSE");
     {
         std::lock_guard<std::mutex> cacheLock(objectMaskMutex);
         for (auto it = objectMaskCache.begin(); it != objectMaskCache.end(); ++it) {
-            if ((*it)->key == key) {
+            if ((*it)->key == key && (*it)->raw == params->raw && (*it)->icm == params->icm) {
                 auto hit = *it;
                 objectMaskCache.erase(it);
                 objectMaskCache.push_back(hit);
                 return hit->size > 0.f ? hit : nullptr;
             }
+        }
+        if (reuseOutline && lastOutline && lastOutline->key == outlineKey &&
+                lastOutline->raw == params->raw && lastOutline->icm == params->icm) {
+            outline = lastOutline;
         }
     }
 
@@ -1780,125 +1907,149 @@ std::shared_ptr<const ObjectMask> getObjectMask(
     imgsrc->getSize(pp, w, h);
     if (w < 16 || h < 16) return nullptr;
 
-    // The selection model takes linear ProPhoto and encodes it itself.
-    std::unique_ptr<Imagefloat> frame(new Imagefloat(w, h));
-    imgsrc->getImage(currWB, tr, frame.get(), pp, params->toneCurve, params->raw);
-    auto icm = params->icm;
-    icm.workingProfile = "ProPhoto";
-    imgsrc->convertColorSpace(frame.get(), icm, currWB);
-
-    patchLock.unlock();
-    struct Relock {
-        std::unique_lock<std::mutex>& lock;
-        ~Relock() { if (!lock.owns_lock()) lock.lock(); }
-    } relock{patchLock};
-    if (job) job->checkpoint();
-
-    // Raw scene data can sit stops below a normal exposure; bring the median
-    // to mid grey so the model sees an ordinary photograph.
-    std::vector<float> luma(size_t(w) * h);
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            luma[size_t(y) * w + x] = .29f * frame->r(y, x) + .71f * frame->g(y, x);
-        }
-    }
-    {
-        std::vector<float> sorted;
-        sorted.reserve(luma.size() / 16 + 1);
-        for (size_t i = 0; i < luma.size(); i += 16) sorted.push_back(luma[i]);
-        std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
-        const float median = sorted[sorted.size() / 2];
-        const float gain = median > 1.f ? std::max(.25f, std::min(16.f, .18f * 65535.f / median)) : 1.f;
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                frame->r(y, x) *= gain;
-                frame->g(y, x) *= gain;
-                frame->b(y, x) *= gain;
-            }
-        }
-    }
-
-    std::vector<std::array<float, 3>> prompts;
-    std::vector<std::array<int, 2>> clicks;
-    for (const auto& pt : entry.objectPoints) {
-        prompts.push_back({{(pt.x + .5f) / fw, (pt.y + .5f) / fh, pt.include ? 1.f : 0.f}});
-        if (pt.include) {
-            clicks.push_back({{std::max(0, std::min(w - 1, pt.x / skip)), std::max(0, std::min(h - 1, pt.y / skip))}});
-        }
-    }
     const long long traceStartUs = edittrace::enabled() ? edittrace::nowUs() : 0;
-    char samId[64];
-    std::snprintf(samId, sizeof samId, "|spot-object|%d|%dx%d", tr, w, h);
-    // One click is ambiguous between a part, the object and the group it
-    // belongs to (a click on a car door: the door, the car, or the car and
-    // the kerb it stands on). The model offers three nested readings. Its
-    // own favourite is often the part, which leaves the rest of the object
-    // standing; the largest is often the object plus whatever touches it.
-    // Removal wants the whole thing and no more: the largest reading the
-    // model itself rates about as well as its best one, as long as that is
-    // still an object rather than a large share of the frame. The user can
-    // overrule this per pick (objectSize).
     auto result = std::make_shared<ObjectMask>();
     result->key = key;
     long long area = 0;
     int taken = -1;
     std::vector<unsigned char> set;
     SamSelector::Candidates offered;
-    const auto reading = [&](int candidate, std::vector<unsigned char>& trial) -> long long {
-        if (job) job->checkpoint();
-        const array2D<float> selected = SamSelector::getInstance().select(
-            *frame, imgsrc->getFileName().raw() + samId, prompts, candidate, nullptr, &offered);
-        if (selected.getWidth() != w || selected.getHeight() != h) return -1;
-        trial.assign(size_t(w) * h, 0);
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) trial[size_t(y) * w + x] = selected[y][x] > .5f;
-        }
-        return keepClickedPieces(trial, w, h, clicks);
-    };
-    // An explicit "larger" may take more of the frame than a guess may.
-    const float maxShare = entry.objectSize ? .6f : OBJECT_MAX_FRAME_SHARE;
-    const long long maxArea = static_cast<long long>(maxShare * w * h);
-    std::vector<int> order;
-    if (entry.objectSize >= 1 && entry.objectSize <= 3) {
-        // As asked; when that reading is unusable, the next smaller ones.
-        for (int candidate = entry.objectSize - 1; candidate >= 0; --candidate) order.push_back(candidate);
+    result->raw = params->raw;
+    result->icm = params->icm;
+    struct Relock {
+        std::unique_lock<std::mutex>& lock;
+        ~Relock() { if (!lock.owns_lock()) lock.lock(); }
+    } relock{patchLock};
+    if (job) job->checkpoint();
+
+    if (outline && outline->cells.size() == size_t(w)*h) {
+        patchLock.unlock();
+        set = outline->cells;
+        taken = outline->taken;
+        offered = outline->offered;
+        area = std::count(set.begin(), set.end(), 1);
+        edittrace::logf("[aiPatch] reused selection before paint");
     } else {
-        order = {2, 1, 0};
-    }
-    bool judged = false;
-    for (size_t i = 0; i < order.size() && !clicks.empty(); ++i) {
-        const int candidate = order[i];
-        std::vector<unsigned char> trial;
-        const long long trialArea = reading(candidate, trial);
-        if (trialArea < 0) break;
-        if (!entry.objectSize && !judged) {
-            // The scores are known after the first decode: drop the readings
-            // the model trusts clearly less than its best. A much larger
-            // reading needs to be nearly as good as the best to be taken --
-            // that jump in size is where "the object" turns into "the object
-            // and its surroundings".
-            judged = true;
-            const float best = std::max({offered.score[0], offered.score[1], offered.score[2]});
-            std::vector<int> kept;
-            for (int c = 2; c >= 0; --c) {
-                float slack = OBJECT_SCORE_SLACK;
-                if (c > 0 && offered.share[c] > OBJECT_JUMP * std::max(offered.share[c - 1], 1e-5f)) slack *= .35f;
-                if (offered.score[c] >= best - slack) kept.push_back(c);
-            }
-            for (int c = 2; c >= 0; --c) {
-                if (std::find(kept.begin(), kept.end(), c) == kept.end()) kept.push_back(c);
-            }
-            order = kept;
-            if (order[0] != candidate) {
-                i = size_t(-1);   // start over in the judged order
-                continue;
+        // The selection model takes linear ProPhoto and encodes it itself.
+        std::unique_ptr<Imagefloat> frame(new Imagefloat(w, h));
+        imgsrc->getImage(currWB, tr, frame.get(), pp, params->toneCurve, params->raw);
+        auto icm = params->icm;
+        icm.workingProfile = "ProPhoto";
+        imgsrc->convertColorSpace(frame.get(), icm, currWB);
+
+        patchLock.unlock();
+        if (job) job->checkpoint();
+        // Raw scene data can sit stops below a normal exposure; bring the median
+        // to mid grey so the model sees an ordinary photograph.
+        std::vector<float> luma(size_t(w) * h);
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                luma[size_t(y) * w + x] = .29f * frame->r(y, x) + .71f * frame->g(y, x);
             }
         }
-        if (trialArea >= 9 && trialArea <= maxArea) {
-            set = std::move(trial);
-            area = trialArea;
-            taken = candidate;
-            break;
+        {
+            std::vector<float> sorted;
+            sorted.reserve(luma.size() / 16 + 1);
+            for (size_t i = 0; i < luma.size(); i += 16) sorted.push_back(luma[i]);
+            std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+            const float median = sorted[sorted.size() / 2];
+            const float gain = median > 1.f ? std::max(.25f, std::min(16.f, .18f * 65535.f / median)) : 1.f;
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    frame->r(y, x) *= gain;
+                    frame->g(y, x) *= gain;
+                    frame->b(y, x) *= gain;
+                }
+            }
+        }
+
+        std::vector<std::array<float, 3>> prompts;
+        std::vector<std::array<int, 2>> clicks;
+        for (const auto& pt : entry.objectPoints) {
+            if (pt.brush) continue;
+            prompts.push_back({{(pt.x + .5f) / fw, (pt.y + .5f) / fh, pt.include ? 1.f : 0.f}});
+            if (pt.include) {
+                clicks.push_back({{std::max(0, std::min(w - 1, pt.x / skip)), std::max(0, std::min(h - 1, pt.y / skip))}});
+            }
+        }
+        if (clicks.empty()) return {};
+        char samId[96];
+        std::snprintf(samId, sizeof samId, "|spot-object|%d|%dx%d|%llu", tr, w, h, static_cast<unsigned long long>(imageKey));
+        // One click is ambiguous between a part, the object and the group it
+        // belongs to (a click on a car door: the door, the car, or the car and
+        // the kerb it stands on). The model offers three nested readings. Its
+        // own favourite is often the part, which leaves the rest of the object
+        // standing; the largest is often the object plus whatever touches it.
+        // Removal wants the whole thing and no more: the largest reading the
+        // model itself rates about as well as its best one, as long as that is
+        // still an object rather than a large share of the frame. The user can
+        // overrule this per pick (objectSize).
+        const auto reading = [&](int candidate, std::vector<unsigned char>& trial) -> long long {
+            if (job) job->checkpoint();
+            const array2D<float> selected = SamSelector::getInstance().select(
+                *frame, file + samId, prompts, candidate, nullptr, &offered);
+            if (selected.getWidth() != w || selected.getHeight() != h) return -1;
+            trial.assign(size_t(w) * h, 0);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) trial[size_t(y) * w + x] = selected[y][x] > .5f;
+            }
+            return keepClickedPieces(trial, w, h, clicks);
+        };
+        // An explicit "larger" may take more of the frame than a guess may.
+        const float maxShare = entry.objectSize ? .6f : OBJECT_MAX_FRAME_SHARE;
+        const long long maxArea = static_cast<long long>(maxShare * w * h);
+        std::vector<int> order;
+        if (entry.objectSize >= 1 && entry.objectSize <= 3) {
+            // As asked; when that reading is unusable, the next smaller ones.
+            for (int candidate = entry.objectSize - 1; candidate >= 0; --candidate) order.push_back(candidate);
+        } else {
+            order = {2, 1, 0};
+        }
+        bool judged = false;
+        for (size_t i = 0; i < order.size() && !clicks.empty(); ++i) {
+            const int candidate = order[i];
+            std::vector<unsigned char> trial;
+            const long long trialArea = reading(candidate, trial);
+            if (trialArea < 0) break;
+            if (!entry.objectSize && !judged) {
+                // The scores are known after the first decode: drop the readings
+                // the model trusts clearly less than its best. A much larger
+                // reading needs to be nearly as good as the best to be taken --
+                // that jump in size is where "the object" turns into "the object
+                // and its surroundings".
+                judged = true;
+                const float best = std::max({offered.score[0], offered.score[1], offered.score[2]});
+                std::vector<int> kept;
+                for (int c = 2; c >= 0; --c) {
+                    float slack = OBJECT_SCORE_SLACK;
+                    if (c > 0 && offered.share[c] > OBJECT_JUMP * std::max(offered.share[c - 1], 1e-5f)) slack *= .35f;
+                    if (offered.score[c] >= best - slack) kept.push_back(c);
+                }
+                for (int c = 2; c >= 0; --c) {
+                    if (std::find(kept.begin(), kept.end(), c) == kept.end()) kept.push_back(c);
+                }
+                order = kept;
+                if (order[0] != candidate) {
+                    i = size_t(-1);   // start over in the judged order
+                    continue;
+                }
+            }
+            if (trialArea >= 9 && trialArea <= maxArea) {
+                set = std::move(trial);
+                area = trialArea;
+                taken = candidate;
+                break;
+            }
+        }
+        if (area >= 9 && entry.objectShadow) {
+            addAttachedShadow(set, luma, w, h, area);
+            area = std::count(set.begin(), set.end(), 1);
+        }
+        if (job) job->checkpoint();
+        if (area >= 9 && reuseOutline) {
+            auto saved = std::make_shared<Outline>(Outline{outlineKey, params->raw, params->icm, set, offered, taken});
+            std::lock_guard<std::mutex> guard(objectMaskMutex);
+            lastOutline = std::move(saved);
         }
     }
     if (taken >= 0) {
@@ -1909,12 +2060,30 @@ std::shared_ptr<const ObjectMask> getObjectMask(
             if (c > taken && offered.share[c] > 1.25f * mine && offered.share[c] <= .6f) result->hasLarger = true;
         }
     }
-    frame.reset();
     const bool usable = area >= 9;
     if (usable) {
-        if (entry.objectShadow) {
-            addAttachedShadow(set, luma, w, h, area);
-            area = std::count(set.begin(), set.end(), 1);
+        if (entry.repairVersion >= 4) {
+            // Apply painted corrections after segmentation. Protected pixels
+            // also veto dilation, so expansion cannot eat into a kept edge.
+            for (const auto& pt : entry.objectPoints) {
+                if (!pt.brush && pt.include) continue;
+                if (job) job->checkpoint();
+                if (!pt.include && result->protectedCells.empty()) result->protectedCells.resize(size_t(w)*h);
+                const int r = std::max(1, (pt.brush ? pt.brush : std::max(3,entry.radius/3)) / skip);
+                const int px = LIM(pt.x/skip,0,w-1), py = LIM(pt.y/skip,0,h-1);
+                for (int y = std::max(0,py-r); y <= std::min(h-1,py+r); ++y) {
+                    for (int x = std::max(0,px-r); x <= std::min(w-1,px+r); ++x) {
+                        if ((x-px)*(x-px)+(y-py)*(y-py) > r*r) continue;
+                        // Hide the entire object from the fill network. A
+                        // protected island inside it would seed a second
+                        // copy of the object. Protect the original at blend.
+                        if (pt.include) set[size_t(y)*w+x] = 1;
+                        if (!result->protectedCells.empty()) result->protectedCells[size_t(y)*w+x] = !pt.include;
+                    }
+                }
+            }
+            area = std::count(set.begin(),set.end(),1);
+            if (!area) return {};
         }
         result->skip = skip;
         result->w = w;
@@ -1937,9 +2106,9 @@ std::shared_ptr<const ObjectMask> getObjectMask(
         result->size = std::sqrt(float(area)) * skip;
     }
     if (edittrace::enabled()) {
-        edittrace::logf("[aiPatch] object pick points=%zu grid=%dx%d candidate=%d share=%.3f shadow=%d usable=%d %.0fms"
+        edittrace::logf("[aiPatch] object pick points=%d grid=%dx%d candidate=%d share=%.3f shadow=%d usable=%d %.0fms"
                         " offered share=%.4f/%.4f/%.4f score=%.3f/%.3f/%.3f asked=%d",
-                        entry.objectPoints.size(), w, h, taken, double(area) / (double(w) * h),
+                        int(entry.objectPoints.size()), w, h, taken, double(area) / (double(w) * h),
                         entry.objectShadow ? 1 : 0, usable ? 1 : 0,
                         (edittrace::nowUs() - traceStartUs) / 1000.0,
                         offered.share[0], offered.share[1], offered.share[2],
@@ -1972,10 +2141,24 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     bool computeIfMissing, const SmartRepairJob& job)
 {
     auto& engine = rtengine::getAIInpaintingEngine();
-    if (!engine.isAvailable() || entry.strokePoints.empty()) {
+    if ((!engine.isAvailable() && !entry.selectionOnly) || entry.strokePoints.empty()) {
+        if (job) SmartRepairReports::setFill(SmartRepairReport::Fill::MissingModel);
         return nullptr;
     }
 
+    // Include the ordered, transitive inputs inside the context rectangle.
+    // A distant repair cannot change what the model sees for this patch.
+    const auto parents = [&](int x, int y, int w, int h) {
+        std::uint64_t hash = 0;
+        if (entry.repairVersion >= 4) {
+            for (const auto& patch : priorPatches) {
+                if (patch->x0 >= x+w || patch->y0 >= y+h || patch->x0+patch->w <= x || patch->y0+patch->h <= y) continue;
+                hash = (hash ^ patch->key) * 1099511628211ull;
+                hash = (hash ^ patch->parents) * 1099511628211ull;
+            }
+        }
+        return hash;
+    };
     const std::uint64_t key = hashEntryChain(entry, priorStrokes, currWB, tr, params,
                                              imgsrc->getFileName().raw());
 
@@ -1985,12 +2168,17 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
         if (job) job->checkpoint();
         bool waiting = false;
         for (auto it = aiPatchCache.begin(); it != aiPatchCache.end(); ++it) {
-            if ((*it)->key == key && (*it)->raw == params->raw && (*it)->icm == params->icm) {
+            if ((*it)->key == key && (*it)->raw == params->raw && (*it)->icm == params->icm
+                    && (*it)->parents == parents((*it)->x0,(*it)->y0,(*it)->w,(*it)->h)) {
                 // LRU refresh: keep live patches at the back so eviction hits
                 // strokes that are no longer part of the current edit.
                 auto hit = *it;
                 aiPatchCache.erase(it);
                 aiPatchCache.push_back(hit);
+                if (job && computeIfMissing) {
+                    SmartRepairReports::setObject(hit->report);
+                    SmartRepairReports::setFill(hit->report.fill,hit->report.neededGb,hit->report.freeGb);
+                }
                 return hit;
             }
         }
@@ -2032,9 +2220,7 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     if (job) job->setStage(SmartRepairStage::Preparing);
     // The model's working size decides how the region is laid out, and it
     // is only known once the (deferred) load has finished.
-    lock.unlock();
-    engine.ensureLoaded(job);
-    lock.lock();
+    // Resolve the pick and size limit before allocating the fill model.
     const auto abandonPending = [&key]() {
         aiPatchPending.erase(key);
         aiPatchCv.notify_all();
@@ -2050,9 +2236,8 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     const float radius = float(entry.radius);
     const float featherRadius = std::min(entry.getFeatherRadius(), radius * 3.f + 32.f);
 
-    // A picked object replaces the brush discs with its own outline. When
-    // the pick is unusable (no model, nothing found, or it took a large part
-    // of the frame) the entry is repaired as the plain dab it also is.
+    // A picked object replaces the brush discs with its own outline.
+    // Only legacy repairs can substitute a dab for an unusable pick.
     std::shared_ptr<const ObjectMask> object;
     float objectGrow = 0.f, objectRamp = 0.f;
     if (entry.repairVersion >= 2 && !entry.objectPoints.empty()) {
@@ -2060,6 +2245,10 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     }
     if (!object) {
         SmartRepairReports::clearObject();
+        if (entry.repairVersion >= 4 && !entry.objectPoints.empty()) {
+            SmartRepairReports::setFill(SmartRepairReport::Fill::NoSelection);
+            return {};
+        }
     }
     // Until the wide fill says otherwise.
     SmartRepairReports::setFill(SmartRepairReport::Fill::Standard);
@@ -2091,7 +2280,9 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
             for (int y = gy0; y <= gy1; ++y) {
                 for (int x = gx0; x <= gx1; ++x) {
                     const float d = object->dist[size_t(y) * object->w + x];
-                    (*grid)[size_t(y - gy0) * picked.gridWidth + (x - gx0)] = d <= 0.f ? 255 : d <= objectGrow ? 128 : 0;
+                    const bool keep = !object->protectedCells.empty() && object->protectedCells[size_t(y)*object->w+x];
+                    (*grid)[size_t(y - gy0) * picked.gridWidth + (x - gx0)] =
+                        keep ? 64 : d <= 0.f ? 255 : d <= objectGrow + objectRamp ? 128 : 0;
                 }
             }
             picked.grid = grid;
@@ -2099,6 +2290,19 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
             picked.hasSmaller = object->hasSmaller;
             picked.hasLarger = object->hasLarger;
             SmartRepairReports::setObject(picked);
+            if (entry.selectionOnly) {
+                SmartRepairReports::setFill(SmartRepairReport::Fill::Reviewing);
+                auto draft = std::make_shared<AIPatch>();
+                draft->key = key;
+                draft->report = picked;
+                draft->report.fill = SmartRepairReport::Fill::Reviewing;
+                draft->raw = params->raw;
+                draft->icm = params->icm;
+                draft->x0 = draft->y0 = draft->w = draft->h = 0;
+                aiPatchCache.push_back(draft);
+                if (aiPatchCache.size() > MAX_AI_PATCHES) aiPatchCache.pop_front();
+                return draft;
+            }
         }
         bx0 = object->x0 - reach;
         by0 = object->y0 - reach;
@@ -2151,14 +2355,20 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     const int w = bx1 - bx0 + 1;
     const int h = by1 - by0 + 1;
     const long long pixels = static_cast<long long>(w) * h;
-    // One native pass when the region fits the model, tiles otherwise.
-    const int modelSide = engine.tileSize(entry.repairVersion);
-    bool tiled = modelSide > 512 ? std::max(w, h) > modelSide : pixels > 700000;
     if (pixels > MAX_AI_PATCH_PIXELS) {
-        abandonPending();
-        return nullptr; // legacy per-view path takes over
+        SmartRepairReports::setFill(SmartRepairReport::Fill::TooLarge);
+        return {};
     }
-
+    // Reserve for the pulled crop, source and transformed planes, model
+    // result, blended pair and tile scratch. The model has its own budget.
+    const auto required = 96ULL * pixels + (256ULL << 20);
+    const auto headroom = MemGuard::commitHeadroomBytes();
+    if (entry.repairVersion >= 4 && required > headroom) {
+        SmartRepairReports::setFill(SmartRepairReport::Fill::TooLarge,
+            float(required / double(1ULL << 30)), float(headroom / double(1ULL << 30)));
+        edittrace::logf("[aiPatch] low memory need=%llu free=%llu",required,headroom);
+        return {};
+    }
     // Fresh full-resolution pull of the region.
     std::unique_ptr<Imagefloat> crop(new Imagefloat(w, h));
     PreviewProps spp(bx0, by0, w, h, 1);
@@ -2284,6 +2494,70 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     // different-key computes) proceed while this one runs.
     lock.unlock();
 
+    // For a small removal on a predictable surface, a measured match
+    // preserves grain and repeated lines better than invented detail.
+    // Require a good fit around the hole and reject outliers inside the donor.
+    int mx = w, my = h, ex = -1, ey = -1;
+    repairtexture::Patch texture;
+    if (entry.repairVersion >= 4 && entry.method == procparams::SpotMethod::AI_REMOVE
+            && pixels <= 2000000 && !std::getenv("STEEP_NO_SOURCE_MATCH")) {
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                if (mask[size_t(y)*w+x] <= 0.f) continue;
+                mx = std::min(mx,x); my = std::min(my,y);
+                ex = std::max(ex,x); ey = std::max(ey,y);
+            }
+        }
+        const int tw = ex-mx+1, th = ey-my+1;
+        if (tw > 0 && th > 0 && std::max(tw,th) <= 224 && mx >= 2 && my >= 2 && ex+2 < w && ey+2 < h) {
+            auto sample = [&](int x, int y) {
+                const auto i = size_t(y)*w+x;
+                return repairtexture::RGB{inR[i],inG[i],inB[i]};
+            };
+            auto match = repairtexture::search(w,h,mx,my,tw,th,sample,[](int,int){return false;});
+            if (match.valid && (match.dx || match.dy) && match.color.score < 128.f) {
+                // Bound the donor to the range of the untouched perimeter.
+                repairtexture::RGB lo{1e9f,1e9f,1e9f}, hi{-1e9f,-1e9f,-1e9f};
+                // Use a band, not a single line that can fall entirely
+                // between the peaks of a periodic pattern.
+                for (int y=std::max(0,my-6); y<=std::min(h-1,ey+6); ++y) {
+                    for (int x=std::max(0,mx-6); x<=std::min(w-1,ex+6); ++x) {
+                        if (x>=mx && x<=ex && y>=my && y<=ey) continue;
+                        const auto rgb=sample(x,y);
+                        for (int c=0;c<3;++c) {
+                            lo[c]=std::min(lo[c],rgb[c]);
+                            hi[c]=std::max(hi[c],rgb[c]);
+                        }
+                    }
+                }
+                bool clean = true;
+                for (int y=my; clean && y<=ey; ++y) {
+                    for (int x=mx; x<=ex; ++x) {
+                        const auto rgb=sample(x+match.dx,y+match.dy);
+                        for (int c=0;c<3;++c) {
+                            const float v=rgb[c]+match.color.at(c,(x-mx+.5f)/tw-.5f,(y-my+.5f)/th-.5f);
+                            if (!std::isfinite(v) || v < lo[c]-256 || v > hi[c]+256) clean=false;
+                        }
+                    }
+                }
+                if (clean) texture = match;
+            }
+            edittrace::logf("[aiPatch] donor area=%dx%d offset=%d,%d error=%.1f accepted=%d",
+                            tw,th,match.dx,match.dy,match.color.score,int(texture.valid));
+        }
+    }
+    if (job) job->checkpoint();
+    if (!texture.valid) {
+        const auto begin = edittrace::nowUs();
+        if (!engine.ensureLoaded(job)) {
+            SmartRepairReports::setFill(SmartRepairReport::Fill::MissingModel);
+            return {};
+        }
+        edittrace::logf("[aiPatch] model ready wait=%.1fms", (edittrace::nowUs()-begin)/1000.);
+    }
+    const int modelSide = texture.valid ? 0 : engine.tileSize(entry.repairVersion);
+    bool tiled = !texture.valid && (modelSide > 512 ? std::max(w,h) > modelSide : pixels > 700000);
+
     // Run the model in linear sRGB, not camera primaries (greenish fills).
     std::vector<float> mappedR, mappedG, mappedB;
     const auto transformPlanes = [w, h](cmsHTRANSFORM transform, std::vector<float>& r, std::vector<float>& g, std::vector<float>& b) {
@@ -2300,7 +2574,7 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
                 r[i] = image.r(y, x) * 65535.f; g[i] = image.g(y, x) * 65535.f; b[i] = image.b(y, x) * 65535.f;
             }
     };
-    if (colorMapped) {
+    if (!texture.valid && colorMapped) {
         mappedR.resize(pixels);
         mappedG.resize(pixels);
         mappedB.resize(pixels);
@@ -2311,7 +2585,7 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
             mappedB[i] = toSRGB[2][0] * r + toSRGB[2][1] * g + toSRGB[2][2] * b;
         }
     }
-    if (profile.forward) {
+    if (!texture.valid && profile.forward) {
         mappedR = inR; mappedG = inG; mappedB = inB;
         transformPlanes(profile.forward, mappedR, mappedG, mappedB);
     }
@@ -2325,14 +2599,54 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     bool ok;
     // A hole too wide for the model at this size gets its structure from a
     // smaller view first, even when the region itself would fit in one pass.
-    const float thickness = entry.repairVersion >= 3 ? holeThickness(mask, w, h) : 0.f;
+    const float thickness = !texture.valid && entry.repairVersion >= 3 ? holeThickness(mask, w, h) : 0.f;
     if (modelSide > 512 && thickness > MODEL_HOLE_THICKNESS * 1.15f) tiled = true;
-    if (!tiled) {
+    // Cache the last generated result before colour conversion and blending.
+    // The key covers all four input planes, dimensions and inference mode.
+    // Changes to blend strength do not change the noise or the scene seed.
+    struct Generation {
+        std::uint64_t id;
+        std::vector<float> r,g,b;
+        SmartRepairReport::Fill method;
+    };
+    static std::shared_ptr<const Generation> last;
+    std::shared_ptr<const Generation> reuse;
+    std::uint64_t seed = key;
+    const bool cacheable = !texture.valid && entry.repairVersion >= 4 && pixels <= 2000000
+        && !std::getenv("STEEP_NO_REPAIR_CACHE");
+    if (!texture.valid && entry.repairVersion >= 4) {
+        const int meta[] = {w,h,modelSide,int(tiled),int(entry.highQuality),int(AIRemoverEngine::getInstance().available())};
+        seed = hashInts(14695981039346656037ull,meta,6);
+        for (const auto* plane : {srcR.data(),srcG.data(),srcB.data(),static_cast<const float*>(mask.data())})
+            seed = hashFloats(seed,plane,int(pixels),1);
+        if (cacheable) {
+            std::lock_guard<std::mutex> guard(aiPatchMutex);
+            if (last && last->id == seed) reuse = last;
+        }
+    }
+    if (texture.valid) {
+        for (int y = my; y <= ey; ++y) {
+            for (int x = mx; x <= ex; ++x) {
+                const int i = y*w+x, j = (y+texture.dy)*w+x+texture.dx;
+                const float u = (x-mx+.5f)/(ex-mx+1)-.5f, v = (y-my+.5f)/(ey-my+1)-.5f;
+                fillR[i] = inR[j]+texture.color.at(0,u,v);
+                fillG[i] = inG[j]+texture.color.at(1,u,v);
+                fillB[i] = inB[j]+texture.color.at(2,u,v);
+            }
+        }
+        ok = true;
+        SmartRepairReports::setFill(SmartRepairReport::Fill::Texture);
+    } else if (reuse) {
+        fillR = reuse->r; fillG = reuse->g; fillB = reuse->b;
+        SmartRepairReports::setFill(reuse->method);
+        edittrace::logf("[aiPatch] reuse generated pixels");
+        ok = true;
+    } else if (!tiled) {
         ok = engine.inpaint(srcR.data(), srcG.data(), srcB.data(), mask.data(),
                             w, h, fillR.data(), fillG.data(), fillB.data(), entry.repairVersion, job);
     } else {
         ok = inpaintTiled(engine, srcR, srcG, srcB, mask, w, h, fillR, fillG, fillB, entry.repairVersion, job, thickness,
-                          entry.highQuality, static_cast<std::uint32_t>(key ^ (key >> 32)));
+                          entry.highQuality, static_cast<std::uint32_t>(seed ^ (seed >> 32)));
     }
 
     if (edittrace::enabled()) {
@@ -2348,8 +2662,20 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
         return nullptr;
     }
 
+    if (job) job->checkpoint();
+    if (cacheable && !reuse) {
+        const auto method = SmartRepairReports::get().fill;
+        if (method == SmartRepairReport::Fill::Standard || method == SmartRepairReport::Fill::Wide) {
+            auto value = std::make_shared<Generation>();
+            value->id = seed;
+            value->r = fillR; value->g = fillG; value->b = fillB;
+            value->method = method;
+            std::lock_guard<std::mutex> guard(aiPatchMutex);
+            last = std::move(value);
+        }
+    }
     // Bring the fill back to camera space before caching/blitting.
-    if (colorMapped) {
+    if (!texture.valid && colorMapped) {
         for (long long i = 0; i < pixels; ++i) {
             const float r = fillR[i], g = fillG[i], b = fillB[i];
             fillR[i] = fromSRGB[0][0] * r + fromSRGB[0][1] * g + fromSRGB[0][2] * b;
@@ -2358,12 +2684,12 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
         }
     }
 
-    if (profile.inverse) transformPlanes(profile.inverse, fillR, fillG, fillB);
+    if (!texture.valid && profile.inverse) transformPlanes(profile.inverse, fillR, fillG, fillB);
 
     // Grain matching at full resolution — it then downsamples into every
     // view exactly the way the surrounding real grain does.
     std::vector<float> residuals;
-    for (int y = 1; y < h - 1; y += 2) {
+    for (int y = 1; !texture.valid && y < h - 1; y += 2) {
         for (int x = 1; x < w - 1; x += 2) {
             const long long i = static_cast<long long>(y) * w + x;
             if (mask[i] <= 0.01f) {
@@ -2377,7 +2703,7 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
         std::nth_element(residuals.begin(), residuals.begin() + n, residuals.end());
         const float grainSigma = std::min(residuals[n] * (entry.repairVersion >= 2 ? .65f : 1.2f), entry.repairVersion >= 2 ? 400.f : 1200.f);
         if (grainSigma > 0.f) {
-            std::mt19937 rng(static_cast<std::uint32_t>(key));
+            std::mt19937 rng(static_cast<std::uint32_t>(seed));
             std::normal_distribution<float> grain(0.f, grainSigma);
             for (long long i = 0; i < pixels; ++i) {
                 if (mask[i] > 0.f) {
@@ -2390,10 +2716,13 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
         }
     }
 
+    const auto blendBegin = edittrace::nowUs();
     auto patch = std::make_shared<AIPatch>();
     patch->raw = params->raw;
     patch->icm = params->icm;
     patch->key = key;
+    patch->parents = parents(bx0,by0,w,h);
+    patch->report = SmartRepairReports::get();
     patch->x0 = bx0;
     patch->y0 = by0;
     patch->w = w;
@@ -2406,7 +2735,10 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
                 const size_t i = size_t(y) * w + x;
-                const float m = mask[i] * std::max(0.f, std::min(1.f, entry.opacity));
+                const bool keep = object && !object->protectedCells.empty()
+                    && object->protectedCells[size_t(std::min(object->h-1,(by0+y)/object->skip))*object->w
+                        + std::min(object->w-1,(bx0+x)/object->skip)];
+                const float m = keep ? 0.f : mask[i] * LIM01(entry.opacity);
                 original.r(y, x) = inR[i]; original.g(y, x) = inG[i]; original.b(y, x) = inB[i];
                 fillR[i] = m * (fillR[i] - inR[i]);
                 fillG[i] = m * (fillG[i] - inG[i]);
@@ -2438,6 +2770,7 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     patch->fillB = std::move(fillB);
     patch->mask = std::move(mask);
 
+    edittrace::logf("[aiPatch] blend=%.1fms", (edittrace::nowUs()-blendBegin)/1000.);
     lock.lock();
     abandonPending(); // waiters wake and find the patch in the cache
     aiPatchCache.push_back(patch);
@@ -2725,8 +3058,64 @@ void ImProcFunctions::removeSpots (Imagefloat* img, ImageSource* imgsrc, const s
 #ifdef RT_AI_MASKING
     std::vector<std::shared_ptr<const AIPatch>> aiPriorPatches;
 #endif
-    for (const auto& entry : params->spot.entries) {
+    // Split sparse, widely separated brush marks at empty horizontal or
+    // vertical bands. Each sub-job retains its own context. Do not split
+    // connected holes or the prompt list for a single semantic object.
+    std::deque<SpotEntry> groups;
+    std::vector<const SpotEntry*> jobs;
+#ifdef RT_AI_MASKING
+    const auto enqueue = [&](auto&& self, const SpotEntry& e, int depth) -> void {
+        if (depth < 8 && e.repairVersion >= 4 && e.objectPoints.empty() && e.strokePoints.size() > 1
+                && (e.method == SpotMethod::AI_REMOVE || e.method == SpotMethod::AI_FILL)) {
+            const int margin = int(std::ceil(e.getFeatherRadius())) + 1;
+            for (int axis : {0,1}) {
+                const auto project = [axis](const Coord& p){ return axis ? p.y : p.x; };
+                std::vector<int> coords;
+                coords.reserve(e.strokePoints.size());
+                for (const auto& p : e.strokePoints) coords.push_back(project(p));
+                const auto range = std::minmax_element(coords.begin(),coords.end());
+                if (*range.second - *range.first < 1024) continue;
+                std::sort(coords.begin(),coords.end());
+                int largest = 2 * margin + 192, cut = 0;
+                for (size_t i=1; i<coords.size(); ++i) {
+                    const int gap = coords[i]-coords[i-1];
+                    if (gap > largest) { largest = gap; cut = coords[i]; }
+                }
+                if (largest <= 2 * margin + 192) continue;
+                groups.push_back(e);
+                auto& a = groups.back();
+                groups.push_back(e);
+                auto& b = groups.back();
+                a.strokePoints.clear(); b.strokePoints.clear();
+                for (const auto& p : e.strokePoints) (project(p) < cut ? a : b).strokePoints.push_back(p);
+                self(self,a,depth+1);
+                self(self,b,depth+1);
+                return;
+            }
+        }
+        jobs.push_back(&e);
+    };
+    for (const auto& e : params->spot.entries) enqueue(enqueue,e,0);
+#else
+    for (const auto& e : params->spot.entries) jobs.push_back(&e);
+#endif
+    std::deque<SpotEntry> dabs;
+    const auto textureDab = [&](const SpotEntry& e) {
+        return !e.isStroke() && e.method == SpotMethod::ERASE &&
+            (e.repairVersion >= 4 || e.getFeatherRadius() <= e.radius + pp.getSkip());
+    };
+    for (const auto* task : jobs) {
+        const auto& entry = *task;
         if (repairJob) repairJob->checkpoint();
+        if (entry.opacity <= 0 && entry.method != SpotMethod::AI_REFLECT) continue;
+        if (textureDab(entry)) {
+            dabs.push_back(entry);
+            dabs.back().strokePoints.push_back(entry.targetPos);
+            processStrokeErase(img,dabs.back(),pp,priorStrokes);
+            priorStrokes.push_back(&dabs.back());
+            continue;
+        }
+        if (entry.selectionOnly && (!repairJob || entry.objectPoints.empty())) continue;
         if (entry.isStroke()) {
             if (entry.method == SpotMethod::AI_REFLECT) {
                 // Model-free glare reduction; available in every build.
@@ -2735,12 +3124,12 @@ void ImProcFunctions::removeSpots (Imagefloat* img, ImageSource* imgsrc, const s
 #ifdef RT_AI_MASKING
             if (static_cast<int>(entry.method) >= static_cast<int>(SpotMethod::AI_REMOVE)) {
                 // Preferred path: one full-resolution repair in image space,
-                // cached, blended into this view at its own scale. Falls back
-                // to the per-view path for outsized regions.
+                // cached and blended into this view at its own scale.
                 auto patch = getOrComputeAIPatch(imgsrc, entry, priorStrokes,
                                                  aiPriorPatches, currWB, tr, params,
                                                  allowFullResPatch, repairJob);
                 if (patch) {
+                    if (entry.selectionOnly) continue;
                     blitAIPatch(img, pp, *patch, cmp != nullptr);
                     aiPriorPatches.push_back(patch);
                 } else {
@@ -2748,7 +3137,14 @@ void ImProcFunctions::removeSpots (Imagefloat* img, ImageSource* imgsrc, const s
                     if (entry.repairVersion < 2) processStrokeAI(img, entry, pp, priorStrokes);
                     else if (allowFullResPatch) {
                         if (repairJob) repairJob->stage = SmartRepairStage::Failed;
-                        else throw std::runtime_error("Smart repair failed: model unavailable, invalid output, or region exceeds the repair memory limit");
+                        else {
+                            const auto report = SmartRepairReports::get();
+                            if (report.fill == SmartRepairReport::Fill::NoSelection)
+                                throw std::runtime_error("No usable object selection. Check the selection model or refine the pick.");
+                            if (report.fill == SmartRepairReport::Fill::TooLarge)
+                                throw std::runtime_error("Patch exceeds the available memory or 9 megapixel processing limit.");
+                            throw std::runtime_error("The repair model is unavailable or its result is invalid.");
+                        }
                     }
                 }
             } else
@@ -2785,6 +3181,7 @@ void ImProcFunctions::removeSpots (Imagefloat* img, ImageSource* imgsrc, const s
     int i = 0;
 
     for (auto entry : params->spot.entries) {
+        if (textureDab(entry) || entry.opacity <= 0.f) continue;
         // Skip stroke-based entries (already processed above)
         if (entry.isStroke()) {
             continue;  // Don't increment i — it indexes into srcSpotBoxs/dstSpotBoxs

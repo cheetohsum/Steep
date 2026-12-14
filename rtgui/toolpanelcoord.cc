@@ -34,17 +34,25 @@
 #include "rtengine/diagonalcurvetypes.h"
 
 #include "autoedit.h"
+#include <atkmm/object.h>
+#include <gtkmm/comboboxtext.h>
+#include <gtkmm/scale.h>
 #include "imagearea.h"
+#include "maskdisplay.h"
+#include "rtengine/imagedata.h"
 #include "multilangmgr.h"
 #include "smartmaskbar.h"
 #ifdef RT_AI_MASKING
 #include "rtengine/aimaskcache.h"
 #include "rtengine/maskpaint.h"
 #include "rtengine/samselector.h"
+#include "rtengine/editpacing.h"
 #include "rtengine/aisegmentation.h"
 #endif
 #include "rawloadactivity.h"
 #include "toolpanelcoord.h"
+#include "../rtengine/opentrace.h"
+#include "editorvisibility.h"
 
 #include "aimaskthumb.h"
 #include "metadatapanel.h"
@@ -94,12 +102,7 @@ void toolPanelEditLog(const char* fmt, ...)
 
     static FILE* f = nullptr;
     if (!f) {
-        const char* home = std::getenv("USERPROFILE");
-        if (!home) {
-            home = std::getenv("HOME");
-        }
-        const std::string path = home ? std::string(home) + "\\steep-fileSel.log" : "steep-fileSel.log";
-        f = std::fopen(path.c_str(), "a");
+        f = rtengine::openSelectionTrace();
     }
     if (!f) {
         return;
@@ -1122,6 +1125,12 @@ ToolPanelCoordinator::ToolPanelCoordinator (bool batch) : ipc (nullptr), favorit
     if (locallab) {
         locallabPanel->pack_start(*maskingGroup, Gtk::PACK_SHRINK);
         maskingGroup->addHeaderWidget(*locallab->getAddMaskButton());
+        activeMaskLabel_ = Gtk::manage(new Gtk::Label());
+        activeMaskLabel_->set_ellipsize(Pango::ELLIPSIZE_END);
+        activeMaskLabel_->set_max_width_chars(13);
+        maskingGroup->addHeaderWidget(*activeMaskLabel_);
+        activeMaskLabel_->set_no_show_all(true);
+        activeMaskLabel_->hide();
         addPanel(maskingGroup->getContentBox(), locallab, 1);
         locallab->setFlatMode(true);
         locallab->hideSettingsHeader();
@@ -2082,11 +2091,29 @@ void ToolPanelCoordinator::setGlobalOnlyToolsSensitive(bool sensitive)
     }
 }
 
+void ToolPanelCoordinator::updateActiveMaskLabel(const ProcParams* params)
+{
+    if (!activeMaskLabel_) return;
+    const int idx = params && maskModeActive_ ? params->locallab.selspot : -1;
+    if (idx < 0 || idx >= static_cast<int>(params->locallab.spots.size())) {
+        activeMaskLabel_->hide();
+        return;
+    }
+    const auto& spot = params->locallab.spots[idx];
+    const Glib::ustring text = (spot.spotMethod == "exc" ? "− " : "● ") + spot.name;
+    if (activeMaskLabel_->get_text() != text) {
+        activeMaskLabel_->set_text(text);
+        activeMaskLabel_->set_tooltip_text(spot.name);
+    }
+    activeMaskLabel_->show();
+}
+
 void ToolPanelCoordinator::loadSpotIntoGlobalTools()
 {
     if (!ipc || !locallab) return;
 
     ProcParams* params = ipc->beginUpdateParams();
+    updateActiveMaskLabel(params);
     if (params->locallab.spots.empty()) {
         ipc->endUpdateParams(0);
         return;
@@ -2101,7 +2128,36 @@ void ToolPanelCoordinator::loadSpotIntoGlobalTools()
     const auto& spot = params->locallab.spots.at(idx);
 
     // Map spot values to global fields in a temp copy
-    ProcParams tempParams = *params;
+    // The inspector only reads these tools. Copying the complete photo
+    // also used to copy every other spot and every brush point.
+    ProcParams tempParams;
+    tempParams.toneCurve = params->toneCurve;
+    tempParams.vibrance = params->vibrance;
+    tempParams.sharpening = params->sharpening;
+    tempParams.sh = params->sh;
+    tempParams.blackwhite = params->blackwhite;
+    tempParams.wb = params->wb;
+    tempParams.colorGrading = params->colorGrading;
+    tempParams.labCurve = params->labCurve;
+    tempParams.texture = params->texture;
+    tempParams.clarity = params->clarity;
+    tempParams.grain = params->grain;
+    tempParams.dehaze = params->dehaze;
+    // Remaining fields used by the group reset indicators.
+    tempParams.crop = params->crop;
+    tempParams.dirpyrDenoise = params->dirpyrDenoise;
+    tempParams.doubleExposure = params->doubleExposure;
+    tempParams.filmPresets = params->filmPresets;
+    tempParams.hsvequalizer = params->hsvequalizer;
+    tempParams.lensBlur = params->lensBlur;
+    tempParams.lightEffects = params->lightEffects;
+    tempParams.pcvignette = params->pcvignette;
+    tempParams.perspective = params->perspective;
+    tempParams.pointcolor = params->pointcolor;
+    tempParams.rgbCurves = params->rgbCurves;
+    tempParams.rotate = params->rotate;
+    tempParams.softlight = params->softlight;
+    tempParams.spot = params->spot;
     tempParams.toneCurve.expcomp = spot.expcomp;
     tempParams.toneCurve.black = spot.black;
     tempParams.toneCurve.hlcompr = spot.hlcompr;
@@ -2260,6 +2316,7 @@ void ToolPanelCoordinator::loadSpotIntoGlobalTools()
             panel->enableListener();
         }
     }
+    updateResetButtons(&tempParams);
 }
 
 void ToolPanelCoordinator::resetEditGroupsToDefault()
@@ -2336,43 +2393,26 @@ void ToolPanelCoordinator::modeChanged(EditorMode mode)
         imageArea_->setCropPreviewMode(mode == EditorMode::CROPPING);
     }
 
-    // Reparent global ToolGroups between editPanel and locallabPanel
+    // A managed widget can lose its last reference on remove(). Hold it
+    // across the transfer, in the same display order on both panels.
+    const auto transferGroups = [this](Gtk::Box* from, Gtk::Box* to, bool collapse) {
+        for (auto* group : {lightGroup, bwGroup, colorGroup, detailGroup, effectsGroup, calibrationGroup}) {
+            group->reference();
+            from->remove(*group);
+            to->pack_start(*group, Gtk::PACK_SHRINK);
+            group->unreference();
+            if (collapse) {
+                group->setExpanded(false);
+            }
+        }
+    };
     if (mode == EditorMode::MASK && prevMode != EditorMode::MASK) {
         ++editGroupRestoreGeneration_;
         editGroupCollapseConn_.disconnect();
-        editPanel->remove(*lightGroup);
-        editPanel->remove(*colorGroup);
-        editPanel->remove(*detailGroup);
-        editPanel->remove(*bwGroup);
-        editPanel->remove(*effectsGroup);
-        editPanel->remove(*calibrationGroup);
-        locallabPanel->pack_start(*lightGroup, Gtk::PACK_SHRINK);
-        locallabPanel->pack_start(*bwGroup, Gtk::PACK_SHRINK);
-        locallabPanel->pack_start(*colorGroup, Gtk::PACK_SHRINK);
-        locallabPanel->pack_start(*detailGroup, Gtk::PACK_SHRINK);
-        locallabPanel->pack_start(*effectsGroup, Gtk::PACK_SHRINK);
-        locallabPanel->pack_start(*calibrationGroup, Gtk::PACK_SHRINK);
-        // Start all reparented groups collapsed on the Mask pane
-        lightGroup->setExpanded(false);
-        bwGroup->setExpanded(false);
-        colorGroup->setExpanded(false);
-        detailGroup->setExpanded(false);
-        effectsGroup->setExpanded(false);
-        calibrationGroup->setExpanded(false);
+        transferGroups(editPanel, locallabPanel, true);
     }
     if (prevMode == EditorMode::MASK && mode != EditorMode::MASK) {
-        locallabPanel->remove(*lightGroup);
-        locallabPanel->remove(*colorGroup);
-        locallabPanel->remove(*detailGroup);
-        locallabPanel->remove(*bwGroup);
-        locallabPanel->remove(*effectsGroup);
-        locallabPanel->remove(*calibrationGroup);
-        editPanel->pack_start(*lightGroup, Gtk::PACK_SHRINK);
-        editPanel->pack_start(*bwGroup, Gtk::PACK_SHRINK);
-        editPanel->pack_start(*colorGroup, Gtk::PACK_SHRINK);
-        editPanel->pack_start(*detailGroup, Gtk::PACK_SHRINK);
-        editPanel->pack_start(*effectsGroup, Gtk::PACK_SHRINK);
-        editPanel->pack_start(*calibrationGroup, Gtk::PACK_SHRINK);
+        transferGroups(locallabPanel, editPanel, false);
         if (quickEditBar_) {
             editPanel->reorder_child(*quickEditBar_, 0);
         }
@@ -2425,6 +2465,7 @@ void ToolPanelCoordinator::modeChanged(EditorMode mode)
         if (prevMode == EditorMode::MASK && mode != EditorMode::MASK) {
             // Restore original global params and re-read tools
             maskModeActive_ = false;
+            updateActiveMaskLabel(nullptr);
             setGlobalOnlyToolsSensitive(true);
             if (ipc) {
                 ProcParams* p = ipc->beginUpdateParams();
@@ -2727,16 +2768,7 @@ void ToolPanelCoordinator::populateEditPanel()
             if (!ipc || maskModeActive_ || quickAutoEditCommitPending_) return;
             if (quickAutoEditGeneration_) ++*quickAutoEditGeneration_;
             if (commit) {
-                endQuickPreview(true);
-                gradingPreviewActive_ = false;
-                PartialProfile profile(true);
-                profile.set(false);
-                profile.pparams->colorGrading = grade;
-                ParamsEdited all(true);
-                profile.pedited->colorGrading = all.colorGrading;
-                // Preserve tone-curve provenance as well as its numeric values.
-                profileChange(&profile, rtengine::EvProfileChanged, M("TP_GRADING_PRESETS") + ": " + name, nullptr, true);
-                profile.deleteInstance();
+                commitGradeWheels(grade, M("TP_GRADING_PRESETS") + ": " + name);
             } else {
                 ProcParams params;
                 if (quickPreviewActive_) params = quickPreviewRestore_;
@@ -2806,6 +2838,42 @@ void ToolPanelCoordinator::populateEditPanel()
         }
     };
     prepareToolPage(hsvequalizer);
+    // Keep Auto Grade on the grading page, directly above the manual wheels.
+    auto* autoGradeBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2));
+    auto* gradeRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    auto* gradeStyle = Gtk::manage(new Gtk::ComboBoxText());
+    auto* gradeAmount = Gtk::manage(new Gtk::Scale(Gtk::ORIENTATION_HORIZONTAL));
+    auto* applyGrade = Gtk::manage(new Gtk::Button(M("QUICKEDIT_AUTOGRADE")));
+    bindSteepGradeDefaults(*gradeStyle, *gradeAmount);
+    gradeStyle->set_tooltip_text(M("QUICKEDIT_WHEELS_STYLE"));
+    gradeStyle->get_accessible()->set_name(M("QUICKEDIT_WHEELS_STYLE"));
+    gradeAmount->set_value_pos(Gtk::POS_RIGHT);
+    gradeAmount->set_tooltip_text(M("QUICKEDIT_WHEELS_AMOUNT"));
+    gradeAmount->get_accessible()->set_name(M("QUICKEDIT_WHEELS_AMOUNT"));
+    applyGrade->set_tooltip_text(M("QUICKEDIT_WHEELS_HINT"));
+    applyGrade->set_sensitive(gradeAmount->get_value() > 0);
+    gradeAmount->signal_value_changed().connect([gradeAmount, applyGrade]() {
+        applyGrade->set_sensitive(gradeAmount->get_value() > 0);
+    });
+    applyGrade->signal_clicked().connect([this, gradeStyle, gradeAmount]() {
+        if (!ipc || maskModeActive_ || quickAutoEditCommitPending_) return;
+        auto look = steepAutoLook();
+        look.style = static_cast<SteepAutoLook::Style>(gradeStyle->get_active_row_number());
+        look.grade = int(gradeAmount->get_value() + 0.5);
+        if (look.grade <= 0) return;
+        endQuickPreview(true);
+        requestQuickAutoParams(1, M("QUICKEDIT_AUTOGRADE") + " · " + gradeStyle->get_active_text(), true, &look);
+    });
+    gradeRow->pack_start(*gradeStyle, Gtk::PACK_EXPAND_WIDGET);
+    gradeRow->pack_start(*applyGrade, Gtk::PACK_SHRINK);
+    autoGradeBox->pack_start(*gradeRow, Gtk::PACK_SHRINK);
+    auto* amountRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    amountRow->pack_start(*Gtk::manage(new Gtk::Label(M("QUICKEDIT_GRADE_AMOUNT"))), Gtk::PACK_SHRINK);
+    amountRow->pack_start(*gradeAmount, Gtk::PACK_EXPAND_WIDGET);
+    autoGradeBox->pack_start(*amountRow, Gtk::PACK_SHRINK);
+    auto* gradeSummary = colorgrading->getSummaryBox();
+    gradeSummary->pack_start(*autoGradeBox, Gtk::PACK_SHRINK);
+    gradeSummary->reorder_child(*autoGradeBox, 1);
     prepareToolPage(colorgrading);
     prepareToolPage(pointcolor);
 
@@ -3038,6 +3106,8 @@ void ToolPanelCoordinator::populateEditPanel()
     for (ToolGroup* group : {lightGroup, colorGroup, detailGroup, effectsGroup, bwGroup}) {
         group->setHeaderMenuCallback([this](GdkEventButton* event) { showPreviewStripMenu(event); });
     }
+    stripVisibilityConn_ = steep::editorvisibility::stripsChanged().connect(
+        sigc::mem_fun(*this, &ToolPanelCoordinator::applyPreviewStripVisibility));
     applyPreviewStripVisibility();
     addPanel(bwGroup->getContentBox(), blackwhite, 1);
     blackwhite->setFlatMode(true);
@@ -3350,6 +3420,10 @@ void ToolPanelCoordinator::addPanel(Gtk::Box* where, FoldableToolPanel* panel, i
 
 ToolPanelCoordinator::~ToolPanelCoordinator ()
 {
+    stripVisibilityConn_.disconnect();
+    maskPoll_.disconnect();
+    hoverMaskDebounce_.disconnect();
+    hoverMaskWatchdog_.disconnect();
     if (dragPanelChange_) {
         dragPanelChange_->cancel();
     }
@@ -3558,8 +3632,68 @@ void ToolPanelCoordinator::refreshMaskModeGlobals(const ProcParams* params)
     maskGlobalsValid_ = true;
 }
 
+void ToolPanelCoordinator::stopCanvasMask()
+{
+    maskPoll_.disconnect();
+    if (canvasMaskActive_ && imageArea_ && imageArea_->maskDisplay) {
+        imageArea_->maskDisplay->hide();
+        imageArea_->queue_draw();
+    }
+    canvasMaskActive_ = false;
+}
+
+void ToolPanelCoordinator::refreshCanvasMask(int index)
+{
+    GdkModifierType mods = GdkModifierType(0);
+    gtk_get_current_event_state(&mods);
+    const int style = (mods & GDK_SHIFT_MASK) ? 2 : (mods & GDK_MOD1_MASK) ? 1 :
+                      (mods & GDK_CONTROL_MASK) ? 3 : 0;
+    const bool switching = canvasMaskActive_;
+    stopCanvasMask();
+    canvasMaskActive_ = true;
+    if (!imageArea_->maskDisplay) imageArea_->maskDisplay = std::make_shared<MaskDisplay>();
+    auto run = [this, index, style, last = std::shared_ptr<rtengine::MaskFrame>{}, refineAt = gint64(0)](int limit) mutable {
+        if (!imageArea_ || !ipc || !canvasMaskActive_) return;
+        auto frame = rtengine::MaskFrame::capture(ipc, index, limit);
+        if (!frame) return;
+        const auto now = g_get_monotonic_time();
+        if (last && !last->same(*frame)) refineAt = now + 150000;
+        last = frame;
+        // Reuse the last overlay until the worker finishes the new one.
+        // The deadline also triggers refinement if no release event arrives.
+        if (now < refineAt) {
+            frame = std::make_shared<rtengine::MaskFrame>(*last);
+            frame->skip = std::max(1, (std::max(frame->fw, frame->fh) + 849) / 850);
+        }
+        if (imageArea_->maskDisplay->request(frame, style)) imageArea_->queue_draw();
+    };
+    auto start = [this, run]() mutable {
+        if (!canvasMaskActive_ || !imageArea_ || !ipc) return false;
+        run(1600);
+        maskPoll_ = Glib::signal_timeout().connect([this, run, ticks = 0]() mutable {
+            if (!imageArea_ || !ipc || !canvasMaskActive_ || !imageArea_->maskDisplay) return false;
+            ++ticks;
+            if (ticks % 5 == 0 || (ticks < 4 && !imageArea_->maskDisplay->ready())) run(1600);
+            if (imageArea_->maskDisplay->poll()) imageArea_->queue_draw();
+            if (ticks % 30 == 0 && locallab && !locallab->isPointerOverMaskList()) {
+                if (++hoverMissCount_ >= 3) {
+                    stopCanvasMask();
+                    locallab->resetSidebarHover();
+                    return false;
+                }
+            } else if (ticks % 30 == 0) hoverMissCount_ = 0;
+            return true;
+        }, 12);
+        return false;
+    };
+    hoverMissCount_ = 0;
+    if (switching || style) start();
+    else hoverMaskDebounce_ = Glib::signal_timeout().connect(start, 85);
+}
+
 void ToolPanelCoordinator::turnOffMaskOverlay(bool force)
 {
+    stopCanvasMask();
     if (!ipc || !locallab) return;
 
     const bool wasApplied = hoverMaskApplied_;
@@ -3638,6 +3772,12 @@ void ToolPanelCoordinator::hoverMaskChanged(bool hover, bool forceRedraw, int sp
     if (!hover) {
         // Turn off immediately — never debounce "off"
         turnOffMaskOverlay(forceRedraw);
+        return;
+    }
+
+    if (imageArea_ && !hoverMaskApplied_ && !std::getenv("STEEP_LEGACY_MASK_HOVER")) {
+        if (forceRedraw) canvasMaskActive_ = true;
+        refreshCanvasMask(spotIndex);
         return;
     }
 
@@ -4311,6 +4451,19 @@ void ToolPanelCoordinator::buildQuickEditBar()
     };
 
     auto* autoSplit = makeSplit(autoButton, autoDrop);
+    auto* settings = Gtk::manage(new Gtk::Button());
+    settings->set_name("QuickEditDrop");
+    settings->set_relief(Gtk::RELIEF_NONE);
+    settings->set_size_request(24, -1);
+    settings->add(*Gtk::manage(new RTImage("curve-settings", Gtk::ICON_SIZE_MENU)));
+    settings->set_tooltip_text(M("QUICKEDIT_SETTINGS"));
+    settings->get_accessible()->set_name(M("QUICKEDIT_SETTINGS"));
+    settings->signal_clicked().connect([this]() {
+        endQuickPreview(true);
+        configureSteepAutoLook(*quickEditBar_);
+    });
+    autoSplit->pack_start(*settings, Gtk::PACK_SHRINK);
+    autoSplit->reorder_child(*settings, 1);
     auto* bwSplit = makeSplit(bwButton, bwDrop);
 
     quickEditBar_->pack_start(*autoSplit, Gtk::PACK_EXPAND_WIDGET, 0);
@@ -4355,7 +4508,22 @@ void ToolPanelCoordinator::applyQuickEditParams(ProcParams params, const Glib::u
 
 }
 
-void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring& descr, bool commit)
+void ToolPanelCoordinator::commitGradeWheels(const ColorGradingParams& grade, const Glib::ustring& descr)
+{
+    endQuickPreview(true);
+    gradingPreviewActive_ = false;
+    PartialProfile profile(true);
+    profile.set(false);
+    profile.pparams->colorGrading = grade;
+    ParamsEdited all(true);
+    profile.pedited->colorGrading = all.colorGrading;
+    // Preserve tone-curve provenance as well as its numeric values.
+    profileChange(&profile, rtengine::EvProfileChanged, descr, nullptr, true);
+    profile.deleteInstance();
+}
+
+void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring& descr, bool commit,
+                                                 const SteepAutoLook* wheels)
 {
     if (gradingPresets_) gradingPresets_->dismiss();
     toolPanelEditLog(
@@ -4385,6 +4553,9 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
         quickPreviewActive_ = true;
     }
 
+    if (!quickAutoPreview_) {
+        quickAutoPreview_ = std::make_shared<SteepAutoPreview>();
+    }
     quickAutoEditCommitPending_ = commit;
     const unsigned generation = quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto generationState = quickAutoEditGeneration_;
@@ -4398,6 +4569,9 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
         generation,
         thumbnail,
         targetIpc,
+        preview = quickAutoPreview_,
+        look = wheels ? *wheels : steepAutoLook(),
+        wheelsOnly = wheels != nullptr,
         source = std::move(source),
         mode,
         descr,
@@ -4409,13 +4583,20 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
         }
 
         ProcParams params;
-        buildSteepAutoEditParams(
-            *thumbnail,
-            mode >= 3 ? SteepAutoEditMode::GradedFilm
-                      : mode == 2 ? SteepAutoEditMode::GradeFilm
-                      : mode == 1 ? SteepAutoEditMode::Grade : SteepAutoEditMode::Neutral,
-            source,
-            params);
+        const auto previousGrade = source.colorGrading;
+        bool valid = true;
+        if (wheelsOnly) {
+            valid = buildSteepAutoWheels(*thumbnail, source, look);
+            params.colorGrading = source.colorGrading;
+        } else {
+            buildSteepAutoEditParams(
+                *thumbnail,
+                mode >= 3 ? SteepAutoEditMode::GradedFilm
+                          : mode == 2 ? SteepAutoEditMode::GradeFilm
+                          : mode == 1 ? SteepAutoEditMode::Grade : SteepAutoEditMode::Neutral,
+                source,
+                params, look, preview.get());
+        }
         toolPanelEditLog(
             "[quickEdit] analyzed descr=%s commit=%d exposure=%.4f brightness=%d contrast=%d film=%s file=%s\n",
             descr.c_str(),
@@ -4438,6 +4619,9 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
             thumbnail,
             targetIpc,
             params = std::move(params),
+            wheelsOnly,
+            previousGrade,
+            valid,
             descr,
             commit
         ]() mutable -> bool {
@@ -4457,7 +4641,18 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
             } else if (!quickPreviewActive_) {
                 return false;
             }
-            applyQuickEditParams(std::move(params), descr, commit);
+            if (wheelsOnly) {
+                if (valid && !maskModeActive_) {
+                    // A manual wheel edit made during analysis takes priority.
+                    ProcParams current;
+                    ipc->getParams(&current);
+                    if (current.colorGrading == previousGrade) {
+                        commitGradeWheels(params.colorGrading, descr);
+                    }
+                }
+            } else {
+                applyQuickEditParams(std::move(params), descr, commit);
+            }
             return false;
         });
     });
@@ -4578,14 +4773,11 @@ void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const 
 
     noteRawLoadForegroundActivity();
 
-    // Pace sustained drags to one measured pass. Submitting faster can keep
-    // the latest value waiting behind a whole render even after expensive
-    // effects are optimized. Release still flushes immediately; configured
-    // delays remain the floor for fast pipelines.
+    // Account for the next GTK input and submission while the engine is
+    // finishing the current frame. Configured delays still set the minimum.
     {
         const unsigned int passMs = rtengine::getInteractivePassMs(ipc);
-        const unsigned int floorMs =
-            std::min<unsigned int>(passMs, 150u);
+        const unsigned int floorMs = rtengine::editpacing::delay(passMs);
         delayed_helper::maxDelayFloorMs().store(floorMs, std::memory_order_relaxed);
 
         if (rtengine::edittrace::enabled()) {
@@ -4606,6 +4798,38 @@ void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const 
         return;
     }
 
+    if (event == rtengine::EvLocallabSpotSelected || event == rtengine::EvLocallabSpotDeleted
+            || event == rtengine::EvLocallabSpotCreated || event == rtengine::EvLocallabSpotSelectedWithMask) {
+        if (canvasMaskActive_ && locallab) locallab->resetSidebarHover();
+        stopCanvasMask();
+        hoverMaskDebounce_.disconnect();
+    }
+
+    // SpotSelection reads the chosen spot into the inspector. No global
+    // widgets need writing back, and the old spot's sliders must not be
+    // applied to the newly selected spot. Mixed and deferred edits still
+    // go through the complete write/bridge below.
+    if (event == rtengine::EvLocallabSpotSelected && maskModeActive_ && locallab
+        && !hoverMaskApplied_ && hoverPreviewSpot_ < 0 && !deferredPanelChangeTimerActive_
+        && pendingMaskGroupReset_.empty() && !rtengine::isPreviewShowingMask(ipc)
+        && locallab->isPlainSelection(*params)) {
+        hoverMaskDebounce_.disconnect();
+        hoverMaskWatchdog_.disconnect();
+        hoverRestoreSpot_ = -1;
+        locallab->write(params);
+        locallab->resetMaskVisibility();
+        // Selection only moves the inspector. A real overlay transition
+        // still takes the normal notification path.
+        if (rtengine::endSpotSelection(ipc)) {
+            hasChanged = true;
+            for (auto listener : paramcListeners) {
+                listener->procParamsChanged(params, event, descr);
+            }
+        }
+        loadSpotIntoGlobalTools();
+        return;
+    }
+
     refreshMaskModeGlobals(params);
 
     // In mask mode, locallab tool widgets are hidden and have stale/default values.
@@ -4622,6 +4846,10 @@ void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const 
 
     if (maskModeActive_) {
         locallab->setSkipToolWrites(false);
+        // At this point the global fields still contain the mask controls
+        // as displayed. Reuse this write before the bridge restores globals.
+        updateResetButtons(params);
+        updateActiveMaskLabel(params);
     }
 
     // Light Effects' halation stands down while Film Lab draws its own; read()
@@ -4774,6 +5002,7 @@ void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const 
             event == rtengine::EvLocallabSpotSelectedWithMask ||
             event == rtengine::EvLocallabSpotDeleted /*|| event == rtengine::Evlocallabshowreset*/ ||
             event == rtengine::EvlocallabToolRemovedWithRefresh)) {
+        stopCanvasMask();
         locallab->resetMaskVisibility();
         hoverMaskApplied_ = false;
         hoverPreviewSpot_ = -1;
@@ -4803,7 +5032,9 @@ void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const 
     }
 
     // Judge the reset buttons from these params while they are still ours.
-    updateResetButtons(params);
+    if (!maskModeActive_) {
+        updateResetButtons(params);
+    }
 
     ipc->endUpdateParams(changeFlags);    // starts the IPC processing
 
@@ -5057,6 +5288,7 @@ void ToolPanelCoordinator::profileChange(
     }
     logStep("gradient-geometry");
 
+    stopCanvasMask();
     // Reset Locallab mask visibility — overlay off by default (hover-driven)
     if (locallab) {
         locallab->resetMaskVisibility();
@@ -5178,6 +5410,7 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
     // the photograph: black and white, colour toning, the RGB curves, the
     // channel mixer, the HSV equaliser, film simulation, vibrance and the Lab
     // curves all switched off, and iplocallab writing a = 0 over the frame.
+    stopCanvasMask();
     // Left standing across an image change, the next photo opened grey with
     // every colour tool disabled, which is neither a parameter anyone could
     // see in a .pp3 nor anything a relaunch would reproduce.
@@ -5205,6 +5438,12 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
         ipc->setSmartMaskAnalysisWanted(prevMode == EditorMode::MASK);
 
         if (spot) {
+            const auto* data = dynamic_cast<const rtengine::FramesData*>(pMetaData);
+            int sensorW = 0, sensorH = 0;
+            ipc->getInitialImage()->getImageSource()->getFullSize(sensorW, sensorH);
+            spot->setDustSensor(raw && data && !data->getSerialNumber().empty() ?
+                data->getCamera() + "|" + data->getSerialNumber() + "|" + data->getOrientation()
+                    + "|" + std::to_string(sensorW) + "x" + std::to_string(sensorH) : "");
             spot->setDustDetector([this](int maxSpots, double sensitivity) {
                 return ipc ? ipc->requestDustSpots(maxSpots, sensitivity)
                            : std::shared_future<std::vector<rtengine::procparams::SpotEntry>>{};
@@ -5261,11 +5500,15 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
 
 void ToolPanelCoordinator::closeImage()
 {
+    stopCanvasMask();
+    hoverMaskDebounce_.disconnect();
+    if (imageArea_) imageArea_->maskDisplay.reset();
     if (gradingPresets_) gradingPresets_->dismiss();
     if (quickAutoEditGeneration_) {
         quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
     }
     quickAutoEditThumbnail_ = nullptr;
+    quickAutoPreview_.reset();
     quickAutoEditCommitPending_ = false;
     quickPreviewActive_ = false;
     quickPreviewFinalizeConn_.disconnect();
@@ -5786,7 +6029,7 @@ void ToolPanelCoordinator::showPreviewStripMenu(GdkEventButton* event)
     title->set_sensitive(false);
     previewStripMenu_->append(*title);
 
-    const char* const groupKeys[] = {"TOOLGROUP_LIGHT", "TOOLGROUP_COLOR", "TOOLGROUP_DETAIL", "TOOLGROUP_EFFECTS", "TOOLGROUP_BW"};
+    const auto& groupKeys = steep::editorvisibility::groups;
     const int hidden = App::get().options().hiddenPreviewStrips;
 
     for (int i = 0; i < 5; ++i) {
@@ -5800,7 +6043,7 @@ void ToolPanelCoordinator::showPreviewStripMenu(GdkEventButton* event)
             } catch (Options::Error& error) {
                 std::cerr << "Failed to save options: " << error.get_msg() << std::endl;
             }
-            applyPreviewStripVisibility();
+            steep::editorvisibility::stripsChanged().emit();
         });
         previewStripMenu_->append(*item);
     }
@@ -6113,6 +6356,7 @@ void ToolPanelCoordinator::setProcessingActivity(bool inProcessing)
 void ToolPanelCoordinator::setEditProvider(EditDataProvider *provider)
 {
     editDataProvider = provider;
+    stopCanvasMask();
     imageArea_ = dynamic_cast<ImageArea*>(provider);
 
     for (size_t i = 0; i < toolPanels.size(); i++) {
@@ -6293,6 +6537,7 @@ void ToolPanelCoordinator::setThumbnail(Thumbnail* thm)
         quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
     }
     quickAutoEditThumbnail_ = thm;
+    quickAutoPreview_.reset();
     quickAutoEditCommitPending_ = false;
     toolPanelEditLog(
         "[quickEdit] thumbnail=%s\n",
@@ -6537,20 +6782,17 @@ void ToolPanelCoordinator::updateResetButtons(const ProcParams* written)
     if (!lightGroup) return;
     if (suppressResetUpdate_) return;
 
-    // panelChanged() has just written every panel into the params it hands
-    // the engine, so on that path reuse them instead of writing all ~70
-    // panels a second time on every slider tick. Mask mode is the exception:
-    // there the panels show spot values and the globals are restored after
-    // the write, so judge what the panels show, as before.
-    ProcParams ownWrite;
-    const ProcParams* src = written;
-    if (!src || maskModeActive_) {
+    // During a control edit use the panel values before the mask bridge.
+    // Only callers without a live write need a fresh set of parameters.
+    std::unique_ptr<ProcParams> ownWrite;
+    if (!written) {
+        ownWrite.reset(new ProcParams());
         for (auto toolPanel : toolPanels) {
-            toolPanel->write(&ownWrite);
+            toolPanel->write(ownWrite.get());
         }
-        src = &ownWrite;
+        written = ownWrite.get();
     }
-    const ProcParams& current = *src;
+    const ProcParams& current = *written;
 
     // Tool groups are judged against the unedited photograph, geometry against
     // the file as it was opened. An edit is an edit whoever made it -- Auto

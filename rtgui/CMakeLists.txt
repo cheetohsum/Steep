@@ -144,6 +144,7 @@ set(NONCLISOURCEFILES
     alignedmalloc.cc
     aspectratios.cc
     autoedit.cc
+    autolookpreview.cc
     panelshot.cc
     backgroundtasks.cc
     batchqueue.cc
@@ -379,20 +380,21 @@ target_link_libraries(rth-cli PRIVATE
 )
 
 option(STEEP_BUILD_PROFILE_TESTS "Build native film recipe regression tests" OFF)
+include("${PROJECT_SOURCE_DIR}/cmake/SteepParity.cmake")
+
 if(STEEP_BUILD_PROFILE_TESTS)
-    add_executable(steep-mask-sampling-tests ../tools/mask_sampling_tests.cc ../rtengine/maskpaint.cc)
-    target_include_directories(steep-mask-sampling-tests PRIVATE ${PROJECT_SOURCE_DIR})
-    target_link_libraries(steep-mask-sampling-tests PRIVATE PkgConfig::GLIBMM)
-    find_package(Threads REQUIRED)
+    add_executable(steep-crop-frame-tests ../tools/crop_frame_scale_tests.cc)
+    target_include_directories(steep-crop-frame-tests PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(steep-crop-frame-tests PRIVATE PkgConfig::GTKMM)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(steep-crop-frame-tests PRIVATE OpenMP::OpenMP_CXX)
+    endif()
+    add_executable(steep-export-file-tests ../tools/exportfile_tests.cc)
+    target_include_directories(steep-export-file-tests PRIVATE ${PROJECT_SOURCE_DIR})
+    target_link_libraries(steep-export-file-tests PRIVATE PkgConfig::GLIBMM)
     add_executable(steep-dircleanup-tests ../tools/dircleanup_tests.cc dircleanupcore.cc)
     target_include_directories(steep-dircleanup-tests PRIVATE ${PROJECT_SOURCE_DIR})
     target_link_libraries(steep-dircleanup-tests PRIVATE PkgConfig::GLIBMM)
-    add_executable(steep-crop-update-tests ../tools/crop_update_state_tests.cc)
-    target_include_directories(steep-crop-update-tests PRIVATE ${PROJECT_SOURCE_DIR})
-    target_link_libraries(steep-crop-update-tests PRIVATE Threads::Threads)
-    add_executable(steep-interactive-refresh-tests
-        ../tools/interactive_refresh_tests.cc ../rtengine/refreshmap.cc)
-    target_include_directories(steep-interactive-refresh-tests PRIVATE ${PROJECT_SOURCE_DIR})
     add_executable(steep-gradient-geometry-tests ../tools/gradient_geometry_tests.cc)
     target_include_directories(steep-gradient-geometry-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     add_executable(steep-stuck-pixel-tests ../tools/stuck_pixel_tests.cc)
@@ -413,9 +415,6 @@ if(STEEP_BUILD_PROFILE_TESTS)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(steep-halation-convolve-tests PRIVATE OpenMP::OpenMP_CXX)
     endif()
-    add_executable(steep-thumbnail-size-tests ../tools/thumbnail_size_snapshot_tests.cc)
-    target_include_directories(steep-thumbnail-size-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(steep-thumbnail-size-tests PRIVATE Threads::Threads)
     add_executable(steep-histogram-style-tests ../tools/histogram_style_tests.cc)
     target_include_directories(steep-histogram-style-tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(steep-histogram-style-tests PRIVATE PkgConfig::GTKMM)

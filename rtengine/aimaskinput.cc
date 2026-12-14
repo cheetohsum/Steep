@@ -94,6 +94,10 @@ private:
 std::uint64_t aiMaskGeometryKey(const procparams::ProcParams& params)
 {
     Fnv h;
+    // Earlier cache entries could come from a fast preview demosaic.
+    // Keep that input generation separate, including in the disk cache.
+    h.value(std::uint32_t(3));
+    h.text(params.icm.workingProfile);
     h.value(params.coarse.rotate);
     h.value(params.coarse.hflip);
     h.value(params.coarse.vflip);
@@ -209,6 +213,16 @@ std::unique_ptr<Imagefloat> buildAIMaskInput(ImageSource* source,
         }
     }
 
+    if (std::getenv("STEEP_TRACE_MASK_INPUT")) {
+        Fnv hash;
+        for (int y = 0; y < h; ++y) {
+            hash.add(image->r.ptrs[y], w * sizeof(float));
+            hash.add(image->g.ptrs[y], w * sizeof(float));
+            hash.add(image->b.ptrs[y], w * sizeof(float));
+        }
+        std::fprintf(stderr, "[aiMask] input=%dx%d hash=%016llx\n", w, h,
+                     static_cast<unsigned long long>(hash.get()));
+    }
     return image;
 }
 
@@ -257,7 +271,9 @@ bool ensureAIMasks(ImageSource* source, const procparams::ProcParams& params,
     const std::string imageId = source->getFileName().raw();
     const std::uint64_t key = aiMaskGeometryKey(params);
     AIMaskCache& cache = AIMaskCache::getInstance();
-    const bool haveMasks = cache.hasCachedMasks(imageId, key);
+    // A warm editor cache may refer to a different working profile or an
+    // earlier model generation, even when the geometry key is unchanged.
+    const bool haveMasks = bool(cache.pinForExport(imageId, key, params.icm.workingProfile.raw(), false));
     if (haveMasks && (!needDepth || cache.hasDepthClasses(imageId, key))) {
         return true;
     }
@@ -278,7 +294,7 @@ bool ensureAIMasks(ImageSource* source, const procparams::ProcParams& params,
     if (needDepth) {
         computeDepthClasses(imageId, key, *input, fullW, fullH, params.icm.workingProfile);
     }
-    return cache.hasCachedMasks(imageId, key);
+    return cache.hasCachedMasks(imageId, key) && (!needDepth || cache.hasDepthClasses(imageId, key));
 }
 
 namespace
@@ -473,7 +489,8 @@ private:
                 try {
                     cache.computeMasks(job->imageId, job->input->r.ptrs, job->input->g.ptrs, job->input->b.ptrs,
                                        job->input->getWidth(), job->input->getHeight(), job->fullW, job->fullH,
-                                       job->workingProfile, job->multiThread, job->key);
+                                       job->workingProfile, job->multiThread, job->key,
+                                       job->needDepth && !retrying && attempt == 0);
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "AI Masking: analysis threw: %s\n", e.what());
                 } catch (...) {
@@ -688,6 +705,14 @@ public:
         return *worker;
     }
 
+    std::shared_ptr<const PartnerDepth> preview(const std::string& imageId, std::uint64_t key,
+                                                int fullW, int fullH)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return running_ && partial_ && runningId_ == imageId && runningKey_ == key
+            && partial_->fullWidth == fullW && partial_->fullHeight == fullH ? partial_ : nullptr;
+    }
+
     // READY when this photo's map was estimated under this geometry; PENDING
     // (callback attached) while it is queued or running.
     // `haveMap`: the store still holds a map for this frame. It keeps only
@@ -695,7 +720,7 @@ public:
     // since; that is estimated again, but not more often than every few
     // seconds, so a map that can never be found cannot spin the pipeline.
     bool known(const std::string& imageId, std::uint64_t key, bool haveMap, const void* owner,
-               std::function<void()>& onReady, SceneDepthRequest& state)
+               std::function<void(bool)>& onReady, SceneDepthRequest& state)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (doneId_ == imageId && doneKey_ == key) {
@@ -725,7 +750,16 @@ public:
         doneAt_ = std::chrono::steady_clock::now();
     }
 
-    void submit(std::unique_ptr<Job> job, const void* owner, std::function<void()>& onReady)
+    void warm()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!queued_ && !running_ && !warmRequested_) {
+            warmRequested_ = true;
+            wakeLocked();
+        }
+    }
+
+    void submit(std::unique_ptr<Job> job, const void* owner, std::function<void(bool)>& onReady)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (queued_) {
@@ -737,6 +771,11 @@ public:
         }
         addWaiterLocked(job->imageId, job->key, owner, onReady);
         queued_ = std::move(job);
+        wakeLocked();
+    }
+
+    void wakeLocked()
+    {
         if (!started_) {
             started_ = true;
             std::thread([this]() { run(); }).detach();
@@ -759,13 +798,39 @@ private:
         const void* owner;
         std::string imageId;
         std::uint64_t key;
-        std::function<void()> onReady;
+        std::function<void(bool)> onReady;
     };
 
     SceneDepthWorker() = default;
+    bool warmRequested_ = false;
+
+    std::shared_ptr<const PartnerDepth> partial_;
+
+    void publishBase(const Job& job, std::shared_ptr<const PartnerDepth> base, long long startUs)
+    {
+        // Use the same cancellation barrier as completion. Keep the waiters
+        // registered so the detailed map always replaces this first result.
+        std::lock_guard<std::mutex> fire(fireMutex_);
+        std::vector<std::function<void(bool)>> callbacks;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& w : waiters_) {
+                if (w.imageId == job.imageId && w.key == job.key) {
+                    callbacks.push_back(w.onReady);
+                }
+            }
+            partial_ = std::move(base);
+        }
+        if (edittrace::enabled()) {
+            edittrace::logf("[sceneDepth] first map %.1fms", (edittrace::nowUs() - startUs) / 1000.);
+        }
+        for (const auto& callback : callbacks) {
+            callback(true);
+        }
+    }
 
     void addWaiterLocked(const std::string& imageId, std::uint64_t key,
-                         const void* owner, std::function<void()>& onReady)
+                         const void* owner, std::function<void(bool)>& onReady)
     {
         if (!onReady) {
             return;
@@ -788,7 +853,19 @@ private:
             std::unique_ptr<Job> job;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                ready_.wait(lock, [this]() { return static_cast<bool>(queued_); });
+                ready_.wait(lock, [this]() { return warmRequested_ || queued_; });
+                warmRequested_ = false;
+                if (!queued_) {
+                    lock.unlock();
+                    try {
+                        PartnerDepthStore::getInstance().warmSceneModel();
+                    } catch (...) {
+                        // Optional. A real request still uses the normal
+                        // error reporting and out-of-memory retry path.
+                        edittrace::logf("[sceneDepth] session preparation skipped");
+                    }
+                    continue;
+                }
                 job = std::move(queued_);
                 running_ = true;
                 runningId_ = job->imageId;
@@ -800,7 +877,10 @@ private:
             // An exception escaping a detached thread aborts the app.
             try {
                 const auto depth = PartnerDepthStore::getInstance().getSceneDepth(
-                    job->imageId, *job->input, job->fullW, job->fullH, job->workingProfile);
+                    job->imageId, *job->input, job->fullW, job->fullH, job->workingProfile,
+                    [&](std::shared_ptr<const PartnerDepth> base) {
+                        publishBase(*job, std::move(base), startUs);
+                    });
                 ok = depth && depth->valid();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "Scene depth: estimation threw: %s\n", e.what());
@@ -814,9 +894,12 @@ private:
             }
 
             std::lock_guard<std::mutex> fire(fireMutex_);
-            std::vector<std::function<void()>> callbacks;
+            std::vector<std::function<void(bool)>> callbacks;
+            bool hadBase = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                hadBase = bool(partial_);
+                partial_.reset();
                 running_ = false;
                 doneId_ = job->imageId;
                 doneKey_ = job->key;
@@ -831,9 +914,9 @@ private:
                     }
                 }
             }
-            if (ok) {
+            if (ok || hadBase) {
                 for (const auto& callback : callbacks) {
-                    callback();
+                    callback(false);
                 }
             }
         }
@@ -870,9 +953,22 @@ std::uint64_t sceneDepthKey(const procparams::ProcParams& params)
 
 }
 
+void warmSceneDepthModel()
+{
+    if (PartnerDepthStore::getInstance().available() && !std::getenv("STEEP_NO_DEPTH_WARMUP")) {
+        SceneDepthWorker::instance().warm();
+    }
+}
+
+std::shared_ptr<const PartnerDepth> previewSceneDepth(const std::string& imageId,
+                       const procparams::ProcParams& params, int fullW, int fullH)
+{
+    return SceneDepthWorker::instance().preview(imageId, sceneDepthKey(params), fullW, fullH);
+}
+
 SceneDepthRequest requestSceneDepth(ImageSource* source, const procparams::ProcParams& params,
                                     const ColorTemp& wb, bool multiThread,
-                                    const void* owner, std::function<void()> onReady)
+                                    const void* owner, std::function<void(bool)> onReady)
 {
     if (!source || !PartnerDepthStore::getInstance().available()) {
         return SceneDepthRequest::UNAVAILABLE;
@@ -907,16 +1003,16 @@ SceneDepthRequest requestSceneDepth(ImageSource* source, const procparams::ProcP
     return SceneDepthRequest::PENDING;
 }
 
-bool ensureSceneDepth(ImageSource* source, const procparams::ProcParams& params,
+std::shared_ptr<const PartnerDepth> prepareSceneDepth(ImageSource* source, const procparams::ProcParams& params,
                       const ColorTemp& wb, bool multiThread)
 {
     if (!source || !PartnerDepthStore::getInstance().available()) {
-        return false;
+        return {};
     }
 
     const std::unique_ptr<Imagefloat> input = buildAIMaskInput(source, params, wb, AI_MASK_INPUT_DIMENSION, multiThread);
     if (!input) {
-        return false;
+        return {};
     }
 
     int fullW = 0;
@@ -927,7 +1023,7 @@ bool ensureSceneDepth(ImageSource* source, const procparams::ProcParams& params,
                                                                       params.icm.workingProfile);
     const bool ok = depth && depth->valid();
     SceneDepthWorker::instance().markDone(imageId, sceneDepthKey(params), ok);
-    return ok;
+    return ok ? depth : nullptr;
 }
 
 void cancelSceneDepthRequests(const void* owner)

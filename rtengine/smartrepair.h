@@ -84,7 +84,7 @@ struct SmartRepairReport {
     int candidate = -1;
     bool hasSmaller = false, hasLarger = false;
 
-    enum class Fill { None, Standard, Wide, WideSkippedMemory, WideFailed };
+    enum class Fill { None, Standard, Wide, WideSkippedMemory, WideFailed, Reviewing, NoSelection, TooLarge, MissingModel, Texture };
     Fill fill = Fill::None;
     float neededGb = 0.f, freeGb = 0.f;           // for WideSkippedMemory
 };

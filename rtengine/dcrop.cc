@@ -34,6 +34,7 @@
 #include "curves.h"
 #include "dcp.h"
 #include "dcrop.h"
+#include "lenspreview.h"
 #include "edittrace.h"
 #include "filmlaboptics.h"
 #include "guidedfilter.h"
@@ -53,6 +54,7 @@
 #include "partnerdepthstore.h"
 #ifdef RT_AI_MASKING
 #include "aimaskcache.h"
+#include "aimaskinput.h"
 #endif
 
 #include "rtgui/editcallbacks.h"
@@ -136,6 +138,7 @@ void Crop::setListener(DetailedCropListener* il)
 
 void Crop::detachListener()
 {
+    std::lock_guard<std::mutex> lock(listenerMutex_);
     cropImageListener.store(nullptr, std::memory_order_release);
 }
 
@@ -197,7 +200,7 @@ bool neverCacheTransform()
 
 }
 
-void Crop::update(int todo)
+void Crop::update(int todo, const std::function<bool()>& superseded)
 {
     // A repair must start from source pixels; see updatePreviewImage.
     if ((todo & M_SPOT) && !(todo & (M_INIT | M_LINDENOISE | M_HDR))) {
@@ -233,13 +236,18 @@ void Crop::update(int todo)
 
     // give possibility to the listener to modify crop window (as the full image dimensions are already known at this point)
     int wx, wy, ww, wh, ws;
-    DetailedCropListener* cropListener = cropImageListener.load(std::memory_order_acquire);
-    const bool overrideWindow = cropListener != nullptr;
+    DetailedCropListener* cropListener;
+    bool listenerNeedsTrue = false;
     bool spotsDone = false;
-
-    if (overrideWindow) {
-        cropListener->getWindow(wx, wy, ww, wh, ws);
+    {
+        std::lock_guard<std::mutex> lock(listenerMutex_);
+        cropListener = cropImageListener.load(std::memory_order_acquire);
+        if (cropListener) {
+            cropListener->getWindow(wx, wy, ww, wh, ws);
+            listenerNeedsTrue = cropListener->wantsTrueImage();
+        }
     }
+    const bool overrideWindow = cropListener != nullptr;
 
     // re-allocate sub-images and arrays if their dimensions changed
     bool needsinitupdate = false;
@@ -264,8 +272,7 @@ void Crop::update(int todo)
         const char* const value = std::getenv("STEEP_NO_SKIP_TRUE");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
-    const bool wantTrueImage = settledPass || neverSkipTrueImage
-        || (cropListener && cropListener->wantsTrueImage());
+    const bool wantTrueImage = settledPass || neverSkipTrueImage || listenerNeedsTrue;
 
     // Coordinator passes this crop sat out still have to reach it.
     todo |= skippedTodo.exchange(0);
@@ -291,6 +298,8 @@ void Crop::update(int todo)
         if (legacySettle || sourceDegraded
                 || (todo & (M_PREPROC | M_RAW | M_INIT | M_LINDENOISE | M_HDR | M_SPOT))) {
             todo = ALL;
+        } else if (lensBlurProvisional_) {
+            todo |= RGBCURVE;
         } else if (filmOpticsDegraded) {
             todo |= LUMINANCECURVE;
         }
@@ -1178,16 +1187,27 @@ void Crop::update(int todo)
     // Lens Blur's depth model: mirror of the main preview's, over the crop's
     // part of the transformed frame.
     if (ImProcFunctions::lensBlurSceneActive(params.lensBlur)) {
-        const auto sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
-            parent->imgsrc->getFileName().raw(), parent->fw, parent->fh, params.icm.workingProfile);
+        const auto imageId = parent->imgsrc->getFileName().raw();
+        std::shared_ptr<const PartnerDepth> sceneDepth;
+#ifdef RT_AI_MASKING
+        if (ImProcFunctions::lensBlurSceneNeedsDepth(params.lensBlur)) {
+            sceneDepth = previewSceneDepth(imageId, params, parent->fw, parent->fh);
+        }
+#endif
+        const bool firstDepth = bool(sceneDepth);
+        if (!sceneDepth) {
+            sceneDepth = PartnerDepthStore::getInstance().peekSceneDepth(
+                imageId, parent->fw, parent->fh, params.icm.workingProfile);
+        }
         const std::string key = ImProcFunctions::lensBlurSceneKey(params.lensBlur, params.toneCurve.expcomp);
         const bool sizeChanged = !lensBlurCrop
             || lensBlurCrop->getWidth() != baseCrop->getWidth() || lensBlurCrop->getHeight() != baseCrop->getHeight();
         constexpr int downstream = M_AUTOEXP | M_RGBCURVE | M_LUMACURVE | M_LUMINANCE | M_COLOR | M_EFFECTS
                                        | M_MONITOR | M_HIGHQUAL | M_MINUPDATE | M_CROP | M_BLURMAP | M_VOID;
-        const bool dirty = sizeChanged || !lensBlurCropValid || (todo & ~downstream) || cbdlBefore
+        const bool sourceChanged = sizeChanged || !lensBlurCropValid || (todo & ~downstream) || cbdlBefore
             || lensBlurCropX != cropx || lensBlurCropY != cropy || lensBlurCropSkip != skip
-            || key != lensBlurCropKey || sceneDepth != lensBlurCropDepth;
+            || sceneDepth != lensBlurCropDepth;
+        const bool dirty = sourceChanged || (settledPass && lensBlurProvisional_) || key != lensBlurCropKey;
 
         if (dirty) {
             if (sizeChanged) {
@@ -1196,9 +1216,35 @@ void Crop::update(int todo)
                 lensBlurCrop = new Imagefloat(baseCrop->getWidth(), baseCrop->getHeight());
             }
 
-            lensBlurCropValid = parent->ipf.lensBlurScene(baseCrop, lensBlurCrop, params.lensBlur, params.toneCurve.expcomp,
-                                                          parent->fw, parent->fh, cropx, cropy, std::max(skip, 1),
-                                                          sceneDepth.get());
+            lensBlurProvisional_ = (!settledPass || (firstDepth && skip > 1)) && !std::getenv("STEEP_FULL_LENS_PREVIEW");
+            const bool cacheField = lensBlurProvisional_ && sceneDepth && params.lensBlur.focusMode != 1
+                && size_t(baseCrop->getWidth()) * baseCrop->getHeight() <= 8000000;
+            if (cacheField) {
+                auto focus = params.lensBlur;
+                focus.amount = 1;
+                const auto fieldKey = ImProcFunctions::lensBlurSceneKey(focus, 0.);
+                if (sourceChanged || fieldKey != lensFieldKey_) {
+                    lensField_.clear();
+                } else if (!lensField_.empty()) {
+                    traceStage("lens-field-hit");
+                }
+                lensFieldKey_ = fieldKey;
+            } else {
+                std::vector<float>().swap(lensField_);
+            }
+            lensBlurCropValid = renderLensPreview(baseCrop, lensBlurCrop, params.lensBlur, params.toneCurve.expcomp,
+                                                   parent->fw, parent->fh, cropx, cropy, std::max(skip, 1),
+                                                   sceneDepth.get(), lensBlurProvisional_, superseded,
+                                                   cacheField ? &lensField_ : nullptr);
+            if (superseded && superseded()) {
+                lensBlurCropValid = false;
+                noteSkippedUpdate(RGBCURVE);
+                traceStage("superseded-lens");
+                return;
+            }
+            if (firstDepth && lensBlurCropValid) {
+                traceStage("lens-depth-preview");
+            }
             lensBlurCropKey = key;
             lensBlurCropDepth = sceneDepth;
             lensBlurCropX = cropx;
@@ -1214,6 +1260,8 @@ void Crop::update(int todo)
         lensBlurCrop = nullptr;
         lensBlurCropValid = false;
         lensBlurCropDepth.reset();
+        std::vector<float>().swap(lensField_);
+        lensBlurProvisional_ = false;
     }
     traceStage("lens-blur");
 
@@ -2246,7 +2294,20 @@ void Crop::update(int todo)
             }
             filmLabContext.rgbSnapshot = laboCrop;
             filmLabContext.interactive = !settledPass;
-            parent->ipf.filmPresets(labnCrop, params.filmPresets, filmLabContext);
+            // Earlier crop stages are complete. If the film pass yields, the
+            // next crop must replay from the saved Lab input, even for a
+            // downstream-only edit. Never expose the unfinished working Lab.
+            if (!needsinitupdate && params.filmPresets.enabled && superseded) {
+                filmLabContext.superseded = superseded;
+            }
+            if (!filmLabContext.superseded || !superseded()) {
+                parent->ipf.filmPresets(labnCrop, params.filmPresets, filmLabContext);
+            }
+            if (filmLabContext.superseded && superseded()) {
+                noteSkippedUpdate(LUMINANCECURVE);
+                traceStage("superseded-film");
+                return;
+            }
             filmOpticsDegraded = filmLabContext.reducedOptics;
         }
         traceStage("detail-film-lab");
@@ -2546,18 +2607,23 @@ void Crop::update(int todo)
             finalH = cropImg->getHeight() - upperBorder;
         }
 
-        const std::unique_ptr<Image8> finalOwner(new Image8(finalW, finalH));
-        const std::unique_ptr<Image8> finaltrueOwner(cropImgtrue ? new Image8(finalW, finalH) : nullptr);
-        Image8* const final = finalOwner.get();
-        Image8* const finaltrue = finaltrueOwner.get();
-
-        for (int i = 0; i < finalH; i++) {
-            memcpy(final->data + 3 * i * finalW, cropImg->data + 3 * (i + upperBorder)*cropw + 3 * leftBorder, 3 * finalW);
-
-            if (finaltrue) {
-                memcpy(finaltrue->data + 3 * i * finalW, cropImgtrue->data + 3 * (i + upperBorder)*cropw + 3 * leftBorder, 3 * finalW);
+        // The synchronous listener borrows the image only until it returns.
+        // At fit zoom the display buffer often is the whole requested crop.
+        // Only allocate and pack new rows when removing processing borders.
+        const bool whole = !leftBorder && !upperBorder && finalW == cropw && finalH == croph;
+        std::unique_ptr<Image8> finalOwner, finaltrueOwner;
+        if (!whole) {
+            finalOwner.reset(new Image8(finalW, finalH));
+            if (cropImgtrue) finaltrueOwner.reset(new Image8(finalW, finalH));
+            for (int i = 0; i < finalH; ++i) {
+                const size_t src = 3 * (size_t(i + upperBorder) * cropw + leftBorder);
+                const size_t dst = 3 * size_t(i) * finalW;
+                memcpy(finalOwner->data + dst, cropImg->data + src, 3 * finalW);
+                if (cropImgtrue) memcpy(finaltrueOwner->data + dst, cropImgtrue->data + src, 3 * finalW);
             }
         }
+        Image8* const final = whole ? cropImg : finalOwner.get();
+        Image8* const finaltrue = whole ? cropImgtrue : finaltrueOwner.get();
 
         traceStage("pipette-and-copy");
 
@@ -2574,6 +2640,10 @@ void Crop::update(int todo)
             edittrace::dumpFrame(tag, final->data, finalW, finalH, 3 * finalW);
         }
 
+        std::lock_guard<std::mutex> callback(listenerMutex_);
+        if (cropListener != cropImageListener.load(std::memory_order_acquire) || parent->destroying) {
+            return;
+        }
         // Hand the serial to the GUI side so the paint can close the loop.
         edittrace::notePublish(traceSerial, parent->currentEditSerialLast_);
         cropListener->setDetailedCrop(final, finaltrue, params.icm, params.crop, rqcropx, rqcropy, rqcropw, rqcroph, skip);

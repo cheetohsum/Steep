@@ -51,7 +51,6 @@ jobs:
       - name: Configure build system
         env:
           IDENT: '-'
-          CMAKE_CXX_STANDARD: 11
           PKG_CONFIG_PATH: /usr/local/opt/libtiff/lib/pkgconfig:/usr/local/opt/libffi/lib/pkgconfig:/usr/local/opt/expat/lib/pkgconfig
           C_FLAGS: >
             -arch x86_64 -mtune=generic -Xpreprocessor -fopenmp /usr/local/opt/libomp/lib/libomp.dylib -I/usr/local/opt/libomp/include -I/usr/local/include -I/usr/local/opt/gdk-pixbuf/include -I/usr/local/opt/libiconv/include -I/usr/local/opt/libxml2/include -I/usr/local/opt/expat/include -I/usr/local/opt/libtiff/include
@@ -85,18 +84,22 @@ jobs:
             -DCMAKE_AR=/usr/bin/ar \
             -DCMAKE_RANLIB=/usr/bin/ranlib \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
-            -DCONTINUOUS=ON \
+            -DOSX_CONTINUOUS=ON \
             -DCODESIGNID:STRING="$IDENT" \
             -DFANCY_DMG="ON" \
             -DWITH_AI_MASKING=ON \
             ..
             zsh -c 'echo "Configured in $(printf "%0.2f" $(($[$(date +%s)-$(cat configstamp)]/$((60.))))) minutes"' >> $GITHUB_STEP_SUMMARY
+
+      - name: Check Steep build parity
+        run: bash .github/scripts/check-steep-parity.sh build
+
       - name: Compile Steep
         run: |
           date -u && date +%s > build/compilestamp
           cd build
           export REF=${GITHUB_REF##*/}
-          make -j$(sysctl -a | grep machdep.cpu.thread_count | tail -c 2) install
+          make -j"$(sysctl -n hw.logicalcpu)" install
           zsh -c 'echo "Compiled in $(printf "%0.2f" $(($[$(date +%s)-$(cat compilestamp)]/$((60.))))) minutes"' >> $GITHUB_STEP_SUMMARY
       - name: Create application bundle
         run: |
@@ -104,7 +107,10 @@ jobs:
           date +%s > build/bundlestamp && date -u && cd build
           echo "Automated Build! WARNING:\nNot intended for end-user testing." > message
           export REF=${GITHUB_REF##*/} && sudo make macosx_bundle
-          export ARTIFACT=(Steep*${CMAKE_BUILD_TYPE}.zip)
+          # The continuous archive is distinct from the versioned DMG zip.
+          archives=(Steep_*_macOS_*_Release.zip)
+          test "${#archives[@]}" -eq 1 && test -s "${archives[0]}" || exit 1
+          ARTIFACT="${archives[0]}"
           echo "=== artifact: ${ARTIFACT}"
           # defining environment variables for next step as per
           # https://github.com/actions/starter-workflows/issues/68
@@ -118,6 +124,9 @@ jobs:
             "ARTIFACT_FILE: ${ARTIFACT_FILE}" \
             "PUBLISH_NAME: ${PUBLISH_NAME}"
           exit
+      - name: Check application assets and runtime
+        run: python3 .github/scripts/check-steep-assets.py build/Steep.app
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{env.ARTIFACT_FILE}}
@@ -130,12 +139,6 @@ jobs:
       - name: Test-launch the app
         run: |
           cd build
-          test -f Steep.app/Contents/Resources/share/languages/default
-          test -d Steep.app/Contents/Resources/share/icons/rawtherapee
-          test -f Steep.app/Contents/Resources/share/models/aidenoise/ShadowWeightedL1.onnx
-          test -f Steep.app/Contents/Resources/share/models/ade20k_mobilenetv2_c1.onnx
-          onnx_libraries=(Steep.app/Contents/Frameworks/libonnxruntime*.dylib)
-          test -f "${onnx_libraries[0]}"
           sudo rm -rf /Applications/Steep.app
           sudo cp -R Steep.app /Applications
           pkill -f '/Applications/Steep.app/Contents/MacOS/steep' 2>/dev/null || true
@@ -164,7 +167,7 @@ jobs:
       - name: Test the -cli
         run: |
           cd build
-          echo "$(Steep*folder/steep-cli --version)" >> $GITHUB_STEP_SUMMARY
+          Steep*folder/steep-cli --version >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish artifacts
         uses: softprops/action-gh-release@v2
@@ -212,8 +215,7 @@ jobs:
       - name: Configure build system
         env:
           IDENT: '-'
-          CMAKE_CXX_STANDARD: 11
-          PKG_CONFIG_PATH: /opt/homebrew/opt/libtiff/lib/pkgconfig:opt/homebrew/opt/libffi/lib/pkgconfig:/ope/homebrew/opt/expat/lib/pkgconfig
+          PKG_CONFIG_PATH: /opt/homebrew/opt/libtiff/lib/pkgconfig:/opt/homebrew/opt/libffi/lib/pkgconfig:/opt/homebrew/opt/expat/lib/pkgconfig
           C_FLAGS: >
             -arch arm64 -Xpreprocessor -fopenmp /opt/homebrew/opt/libomp/lib/libomp.dylib -I/opt/homebrew/opt/libomp/include -I/opt/homebrew/include -I/opt/homebrew/opt/gdk-pixbuf/include -I/opt/homebrew/opt/libiconv/include -I/opt/homebrew/opt/libxml2/include -I/opt/homebrew/opt/expat/include -I/opt/homebrew/opt/libtiff/include
         run: |
@@ -245,19 +247,23 @@ jobs:
             -DCMAKE_AR=/usr/bin/ar \
             -DCMAKE_RANLIB=/usr/bin/ranlib \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-            -DCONTINUOUS=ON \
+            -DOSX_CONTINUOUS=ON \
             -DCODESIGNID:STRING="$IDENT" \
             -DLOCAL_PREFIX=/opt/homebrew \
             -DFANCY_DMG="ON" \
             -DWITH_AI_MASKING=ON \
             ..
             zsh -c 'echo "Configured in $(printf "%0.2f" $(($[$(date +%s)-$(cat configstamp)]/$((60.))))) minutes"' >> $GITHUB_STEP_SUMMARY
+
+      - name: Check Steep build parity
+        run: bash .github/scripts/check-steep-parity.sh build
+
       - name: Compile Steep
         run: |
           date -u && date +%s > build/compilestamp
           cd build
           export REF=${GITHUB_REF##*/}
-          make -j$(sysctl -a | grep machdep.cpu.thread_count | tail -c 2) install
+          make -j"$(sysctl -n hw.logicalcpu)" install
           zsh -c 'echo "Compiled in $(printf "%0.2f" $(($[$(date +%s)-$(cat compilestamp)]/$((60.))))) minutes"' >> $GITHUB_STEP_SUMMARY
       - name: Create application bundle
         run: |
@@ -265,7 +271,10 @@ jobs:
           date +%s > build/bundlestamp && date -u && cd build
           echo "Automated Build! WARNING:\nNot intended for end-user testing." > message
           export REF=${GITHUB_REF##*/} && sudo make macosx_bundle
-          export ARTIFACT=(Steep*${CMAKE_BUILD_TYPE}.zip)
+          # The continuous archive is distinct from the versioned DMG zip.
+          archives=(Steep_*_macOS_*_Release.zip)
+          test "${#archives[@]}" -eq 1 && test -s "${archives[0]}" || exit 1
+          ARTIFACT="${archives[0]}"
           echo "=== artifact: ${ARTIFACT}"
           # defining environment variables for next step as per
           # https://github.com/actions/starter-workflows/issues/68
@@ -280,6 +289,9 @@ jobs:
             "PUBLISH_NAME: ${PUBLISH_NAME}"
           exit
 
+      - name: Check application assets and runtime
+        run: python3 .github/scripts/check-steep-assets.py build/Steep.app
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{env.ARTIFACT_FILE}}
@@ -292,12 +304,6 @@ jobs:
       - name: Test-launch the app
         run: |
           cd build
-          test -f Steep.app/Contents/Resources/share/languages/default
-          test -d Steep.app/Contents/Resources/share/icons/rawtherapee
-          test -f Steep.app/Contents/Resources/share/models/aidenoise/ShadowWeightedL1.onnx
-          test -f Steep.app/Contents/Resources/share/models/ade20k_mobilenetv2_c1.onnx
-          onnx_libraries=(Steep.app/Contents/Frameworks/libonnxruntime*.dylib)
-          test -f "${onnx_libraries[0]}"
           sudo rm -rf /Applications/Steep.app
           sudo cp -R Steep.app /Applications
           pkill -f '/Applications/Steep.app/Contents/MacOS/steep' 2>/dev/null || true
@@ -326,7 +332,7 @@ jobs:
       - name: Test the -cli
         run: |
           cd build
-          echo "$(Steep*folder/steep-cli --version)" >> $GITHUB_STEP_SUMMARY
+          Steep*folder/steep-cli --version >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish artifacts
         uses: softprops/action-gh-release@v2
