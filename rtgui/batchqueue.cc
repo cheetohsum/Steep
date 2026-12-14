@@ -831,7 +831,7 @@ Glib::ustring BatchQueue::finishPendingWrite_()
     }
     if (committed) {
         if (saveBatchQueue() && !paramsFile.empty()) {
-            g_remove(paramsFile.c_str());
+            ::g_remove(paramsFile.c_str());
         }
         if (listener) {
             idle_register.add([bql = listener, path = writtenPath_]() {
