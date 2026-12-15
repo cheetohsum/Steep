@@ -439,26 +439,15 @@ Spot::Spot() :
     // Phase 3: Size preview widget
     sizePreview = Gtk::manage(new SpotSizePreview());
 
-    // AI placeholder section (collapsible)
+    // Give each tool the full panel width, with its own status and reset.
     aiSection = Gtk::manage(new AdvancedSection(M("TP_SPOT_AI_SECTION")));
     Gtk::Box* aiContent = aiSection->getContentBox();
-
-    // 2×2 grid of equal-width tool buttons; each per-tool reset "↺" floats
-    // inside its button's right edge instead of taking a slot of its own.
-    Gtk::Grid* aiGrid = Gtk::manage(new Gtk::Grid());
-    aiGrid->set_column_homogeneous(true);
-    aiGrid->set_column_spacing(4);
-    aiGrid->set_row_spacing(4);
-    aiGrid->set_hexpand(true);
-
-    int smartIndex = 0;
-    const auto embedReset = [this, &smartIndex](Gtk::Button* toolBtn, Gtk::Button* resetBtn) -> Gtk::Widget* {
-        // The reset owns its space; it must not cover the tool's status hitbox.
-        const int index = smartIndex++;
+    const auto addSmartTool = [this, aiContent](int index, Gtk::Button* toolBtn, Gtk::Button* resetBtn) {
         Gtk::Box* outer = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 0));
         Gtk::Box* content = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
         auto* label = Gtk::manage(new Gtk::Label(toolBtn->get_label()));
-        label->set_ellipsize(Pango::ELLIPSIZE_END);
+        label->set_line_wrap(true);
+        label->set_line_wrap_mode(Pango::WRAP_WORD_CHAR);
         label->set_xalign(0.f);
         toolBtn->remove();
         toolBtn->add(*content);
@@ -488,7 +477,7 @@ Spot::Spot() :
         resetBtn->set_valign(Gtk::ALIGN_CENTER);
         resetBtn->set_margin_end(3);
         outer->pack_end(*resetBtn, Gtk::PACK_SHRINK);
-        return outer;
+        aiContent->pack_start(*outer, Gtk::PACK_SHRINK);
     };
 
     // Remove Object is live: a fifth method toggle driving the AI_REMOVE
@@ -514,7 +503,6 @@ Spot::Spot() :
     btnAIRemoveReset->set_no_show_all(true);
     btnAIRemoveReset->signal_clicked().connect(sigc::bind(
         sigc::mem_fun(*this, &Spot::resetEntriesOfMethod), SpotMethod::AI_REMOVE));
-    aiGrid->attach(*embedReset(btnAIRemove, btnAIRemoveReset), 0, 0, 1, 1);
 
     // Remove Reflections: a glare-reduction brush — no model needed.
     btnAIReflect = Gtk::manage(new Gtk::ToggleButton(M("TP_SPOT_AI_REFLECTION")));
@@ -528,7 +516,6 @@ Spot::Spot() :
     btnAIReflectReset->set_no_show_all(true);
     btnAIReflectReset->signal_clicked().connect(sigc::bind(
         sigc::mem_fun(*this, &Spot::resetEntriesOfMethod), SpotMethod::AI_REFLECT));
-    aiGrid->attach(*embedReset(btnAIReflect, btnAIReflectReset), 1, 0, 1, 1);
     // Remove Dust: one press scans the photo and heals every speck found.
     // No AI model involved — enabled once the coordinator provides a detector.
     btnAIDust = Gtk::manage(new Gtk::Button(M("TP_SPOT_AI_DUST")));
@@ -542,7 +529,6 @@ Spot::Spot() :
     btnAIDustReset->set_no_show_all(true);
     btnAIDustReset->signal_clicked().connect(sigc::bind(
         sigc::mem_fun(*this, &Spot::resetEntriesOfMethod), SpotMethod::AI_DUST));
-    aiGrid->attach(*embedReset(btnAIDust, btnAIDustReset), 0, 1, 1, 1);
 
     // Generative Fill: same LaMa engine as Remove Object, tuned for large
     // areas — bigger context and native-resolution inference.
@@ -565,14 +551,24 @@ Spot::Spot() :
     btnAIFillReset->set_no_show_all(true);
     btnAIFillReset->signal_clicked().connect(sigc::bind(
         sigc::mem_fun(*this, &Spot::resetEntriesOfMethod), SpotMethod::AI_FILL));
-    aiGrid->attach(*embedReset(btnAIFill, btnAIFillReset), 1, 1, 1, 1);
 
-    aiContent->pack_start(*aiGrid, false, false, 0);
+    // Keep the status slots in method order, as used by pollSmartStatus().
+    addSmartTool(0, btnAIRemove, btnAIRemoveReset);
+    addSmartTool(1, btnAIDust, btnAIDustReset);
+    addSmartTool(2, btnAIReflect, btnAIReflectReset);
+    addSmartTool(3, btnAIFill, btnAIFillReset);
 
-    // Status arrays use method order (Remove, Dust, Reflections, Fill).
-    std::swap(smartStatus_[1], smartStatus_[2]);
-    std::swap(smartSpinner_[1], smartSpinner_[2]);
-    std::swap(smartStatusHit_[1], smartStatusHit_[2]);
+    // Only live work and its review actions belong next to the tool buttons.
+    auto* advanced = Gtk::manage(new AdvancedSection());
+    advanced->setExpanded(false);
+    auto* optionsBox = advanced->getContentBox();
+    const auto wrapButtonLabel = [](Gtk::Button* button) {
+        if (auto* label = dynamic_cast<Gtk::Label*>(button->get_child())) {
+            label->set_line_wrap(true);
+            label->set_line_wrap_mode(Pango::WRAP_WORD_CHAR);
+        }
+    };
+
     Gtk::Box* repairActions = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 2));
     const auto action = [repairActions](const char* icon, const char* tip) {
         auto* button = Gtk::manage(new Gtk::Button());
@@ -607,10 +603,11 @@ Spot::Spot() :
     reflectionStrength_ = Gtk::manage(new Adjuster(M("TP_SMART_GLARE_STRENGTH"), 0, 100, 1, 65));
     reflectionStrength_->setAdjusterListener(this);
     repairFeather_->setAdjusterListener(this);
-    aiContent->pack_start(*dustSensitivity_, Gtk::PACK_SHRINK);
+    optionsBox->pack_start(*dustSensitivity_, Gtk::PACK_SHRINK);
     dustReview_ = Gtk::manage(new Gtk::CheckButton(M("TP_DUST_REVIEW")));
     dustReview_->set_active(true);
-    aiContent->pack_start(*dustReview_, Gtk::PACK_SHRINK);
+    wrapButtonLabel(dustReview_);
+    optionsBox->pack_start(*dustReview_, Gtk::PACK_SHRINK);
     reuseDust_ = Gtk::manage(new Gtk::Button(M("TP_DUST_REUSE")));
     reuseDust_->set_tooltip_text(M("TP_DUST_REUSE_TIP"));
     reuseDust_->set_sensitive(false);
@@ -620,27 +617,34 @@ Spot::Spot() :
         dustIndex_ = 0;
         reviewDust(0);
     });
-    aiContent->pack_start(*reuseDust_, Gtk::PACK_SHRINK);
+    wrapButtonLabel(reuseDust_);
+    optionsBox->pack_start(*reuseDust_, Gtk::PACK_SHRINK);
     dustBox_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
     dustNote_ = Gtk::manage(new Gtk::Label());
+    dustNote_->set_line_wrap(true);
     dustBox_->pack_start(*dustNote_, Gtk::PACK_SHRINK);
-    auto* actions = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
-    const auto addDust = [&](const char* key, int step) {
+    auto* actions = Gtk::manage(new Gtk::Grid());
+    actions->set_column_homogeneous(true);
+    actions->set_column_spacing(3);
+    actions->set_row_spacing(3);
+    const auto addDust = [&](const char* key, int step, int column, int row) {
         auto* b = Gtk::manage(new Gtk::Button(M(key)));
+        wrapButtonLabel(b);
+        b->set_hexpand(true);
         b->signal_clicked().connect([this, step]() { reviewDust(step); });
-        actions->pack_start(*b, Gtk::PACK_EXPAND_WIDGET);
+        actions->attach(*b, column, row);
     };
-    addDust("TP_DUST_NEXT",1);
-    addDust("TP_DUST_REJECT",-1);
-    addDust("TP_DUST_APPLY",2);
-    addDust("TP_DUST_CANCEL",3);
+    addDust("TP_DUST_NEXT", 1, 0, 0);
+    addDust("TP_DUST_REJECT", -1, 1, 0);
+    addDust("TP_DUST_APPLY", 2, 0, 1);
+    addDust("TP_DUST_CANCEL", 3, 1, 1);
     dustBox_->pack_start(*actions,Gtk::PACK_SHRINK);
     dustBox_->show_all();
     dustBox_->set_no_show_all(true);
     dustBox_->hide();
     aiContent->pack_start(*dustBox_, Gtk::PACK_SHRINK);
-    aiContent->pack_start(*repairFeather_, Gtk::PACK_SHRINK);
-    aiContent->pack_start(*reflectionStrength_, Gtk::PACK_SHRINK);
+    optionsBox->pack_start(*repairFeather_, Gtk::PACK_SHRINK);
+    optionsBox->pack_start(*reflectionStrength_, Gtk::PACK_SHRINK);
 
     // Remove Object: a click picks the whole object instead of dabbing.
     // Growth is stored as a percentage of the object's size (slider / 20).
@@ -689,27 +693,33 @@ Spot::Spot() :
             startStatusPolling();
         }
     });
-    aiContent->pack_start(*pickObject_, Gtk::PACK_SHRINK);
+    wrapButtonLabel(pickObject_);
+    optionsBox->pack_start(*pickObject_, Gtk::PACK_SHRINK);
     reviewPick_ = Gtk::manage(new Gtk::CheckButton(M("TP_PICK_REVIEW")));
     reviewPick_->set_tooltip_text(M("TP_PICK_REVIEW_TIP"));
-    aiContent->pack_start(*reviewPick_, Gtk::PACK_SHRINK);
-    reviewBox_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
-    const auto addPick = [this](const char* key, int action) {
+    wrapButtonLabel(reviewPick_);
+    optionsBox->pack_start(*reviewPick_, Gtk::PACK_SHRINK);
+    reviewBox_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 3));
+    auto* alternatives = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
+    const auto addPick = [this, wrapButtonLabel](Gtk::Box* row, const char* key, int action) {
         auto* b = Gtk::manage(new Gtk::Button(M(key)));
+        wrapButtonLabel(b);
         b->signal_clicked().connect([this, action]() { setPickState(action); });
-        reviewBox_->pack_start(*b, Gtk::PACK_EXPAND_WIDGET);
+        row->pack_start(*b, Gtk::PACK_EXPAND_WIDGET);
         return b;
     };
-    applyPick_ = addPick("TP_PICK_APPLY",1);
-    brushPick_ = addPick("TP_PICK_DAB",2);
-    discardPick_ = addPick("TP_PICK_DISCARD",3);
+    applyPick_ = addPick(reviewBox_, "TP_PICK_APPLY", 1);
+    brushPick_ = addPick(alternatives, "TP_PICK_DAB", 2);
+    discardPick_ = addPick(alternatives, "TP_PICK_DISCARD", 3);
+    reviewBox_->pack_start(*alternatives, Gtk::PACK_SHRINK);
     reviewBox_->show_all();
     reviewBox_->set_no_show_all(true);
     reviewBox_->hide();
     aiContent->pack_start(*reviewBox_, Gtk::PACK_SHRINK);
-    aiContent->pack_start(*objectSizeBox, Gtk::PACK_SHRINK);
-    aiContent->pack_start(*objectGrow_, Gtk::PACK_SHRINK);
-    aiContent->pack_start(*pickShadow_, Gtk::PACK_SHRINK);
+    optionsBox->pack_start(*objectSizeBox, Gtk::PACK_SHRINK);
+    optionsBox->pack_start(*objectGrow_, Gtk::PACK_SHRINK);
+    wrapButtonLabel(pickShadow_);
+    optionsBox->pack_start(*pickShadow_, Gtk::PACK_SHRINK);
 
     // Large removals rebuilt by the diffusion remover. Offered only when
     // its (optional, multi-gigabyte) models are installed.
@@ -734,10 +744,11 @@ Spot::Spot() :
             startStatusPolling();
         }
     });
-    aiContent->pack_start(*highQuality_, Gtk::PACK_SHRINK);
+    wrapButtonLabel(highQuality_);
+    optionsBox->pack_start(*highQuality_, Gtk::PACK_SHRINK);
     // The model can be installed, removed or switched off in Preferences
-    // while this panel exists.
-    highQuality_->signal_map().connect(sigc::mem_fun(*this, &Spot::syncHighQualityAvailability));
+    // while Advanced is folded. Sync when the tools themselves become visible.
+    btnAIRemove->signal_map().connect(sigc::mem_fun(*this, &Spot::syncHighQualityAvailability));
     fillNote_ = Gtk::manage(new Gtk::Label("", Gtk::ALIGN_START));
     fillNote_->set_line_wrap(true);
     fillNote_->set_xalign(0.f);
@@ -755,7 +766,7 @@ Spot::Spot() :
     details_->property_expanded().signal_changed().connect([this]() {
         if (details_->get_expanded()) pollSmartStatus();
     });
-    aiContent->pack_start(*details_, Gtk::PACK_SHRINK);
+    optionsBox->pack_start(*details_, Gtk::PACK_SHRINK);
 
 #ifdef RT_AI_MASKING
     // The inpainting model is ~200 MB and some builds ship without it, so offer
@@ -771,6 +782,7 @@ Spot::Spot() :
         getModelBox->pack_start(*why, Gtk::PACK_SHRINK);
 
         Gtk::Button* getModel = Gtk::manage(new Gtk::Button(M("MODELDOWNLOAD_BUTTON")));
+        wrapButtonLabel(getModel);
         getModel->signal_clicked().connect([this, getModelBox, getModel]() {
             Gtk::Window* top = dynamic_cast<Gtk::Window*>(getModel->get_toplevel());
 
@@ -789,6 +801,7 @@ Spot::Spot() :
             aiFillConn = btnAIFill->signal_toggled().connect(
                 sigc::bind(sigc::mem_fun(*this, &Spot::onMethodButtonToggled), btnAIFill, 7));
 
+            getModelBox->set_no_show_all(true);
             getModelBox->hide();
         });
         getModelBox->pack_start(*getModel, Gtk::PACK_SHRINK);
@@ -796,12 +809,19 @@ Spot::Spot() :
         aiContent->pack_start(*getModelBox, false, false, 0);
     }
 #endif
+    aiContent->pack_start(*advanced, Gtk::PACK_SHRINK);
+    advanced->setOnToggled([this](bool expanded) {
+        if (!expanded) {
+            details_->set_expanded(false);
+        }
+    });
     // Cancels the flat-mode tool content indent (see widgets.css) so the
     // section header lines up with the group headers around it.
     aiSection->get_style_context()->add_class("smart-tools");
     aiSection->setExpanded(false);
-    aiSection->setOnToggled([this](bool expanded) {
+    aiSection->setOnToggled([this, advanced](bool expanded) {
         if (!expanded) {
+            advanced->setExpanded(false);
             deselectSmartTools();
         }
     });
@@ -831,8 +851,10 @@ Spot::Spot() :
             if (auto* g = RetouchView::get(dynamic_cast<ImageArea*>(getEditProvider()))) g->radius = 0;
             queueCanvasRedraw();
         });
-        sample->pack_start(*b,Gtk::PACK_SHRINK);
+        wrapButtonLabel(b);
+        sample->pack_start(*b, Gtk::PACK_EXPAND_WIDGET);
     }
+    pack_start(*sample, Gtk::PACK_SHRINK);
     auto* compare = Gtk::manage(new Gtk::Button(M("TP_REPAIR_COMPARE")));
     compare->set_tooltip_text(M("TP_REPAIR_COMPARE_TIP"));
     compare->signal_pressed().connect([this]() {
@@ -843,8 +865,8 @@ Spot::Spot() :
     compare->signal_released().connect([this]() {
         if (comparing_.exchange(-1) >= 0 && listener) listener->refreshPreview(EvSpotEnabledOPA);
     });
-    sample->pack_end(*compare, Gtk::PACK_SHRINK);
-    pack_start(*sample, Gtk::PACK_SHRINK);
+    wrapButtonLabel(compare);
+    pack_start(*compare, Gtk::PACK_SHRINK);
 
     pack_start (*aiSection, Gtk::PACK_SHRINK);
 

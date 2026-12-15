@@ -36,6 +36,8 @@ struct SteepAutoLook {
     int skin = 100;
     int film = 100;
     int halation = 100;
+    bool grainEnabled = false;
+    int grain = 20;
 
     double creativeAmount() const
     {
@@ -52,6 +54,15 @@ struct SteepAutoLook {
     {
         return mode == SteepAutoEditMode::GradeFilm || mode == SteepAutoEditMode::GradedFilm
             ? creativeAmount() * film / 100.0 : 0.0;
+    }
+
+    int grainStrength(SteepAutoEditMode mode) const
+    {
+        const double amount = filmAmount(mode);
+        if (!grainEnabled || grain <= 0 || amount <= 0.0) {
+            return 0;
+        }
+        return std::max(1, static_cast<int>(std::min(grain, 100) * amount + 0.5));
     }
 
     bool sameTone(const SteepAutoLook& other) const

@@ -18,6 +18,8 @@
  */
 #pragma once
 
+#include <memory>
+
 #include <gtkmm.h>
 
 #include "guiutils.h"
@@ -38,7 +40,11 @@ protected:
     AdvancedSection* advancedSection;
     Gtk::CheckButton* useGpu;
     Gtk::Button* cancelBtn;
+    Gtk::Stack* statusStack_;
     Gtk::Label* statusLabel;
+    Gtk::ProgressBar* progress_;
+    // Each request owns a distinct path token, even when retrying the same photo.
+    std::shared_ptr<const Glib::ustring> activeRequest_;
 
     SectionHeader* sectionHeader_;
     Gtk::Box* toolContent_;

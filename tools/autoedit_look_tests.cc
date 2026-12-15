@@ -48,6 +48,25 @@ int main()
     changed.strength = 0;
     assert(changed.filmAmount(Mode::GradedFilm) == 0);
 
+    for (auto mode : {Mode::GradeFilm, Mode::GradedFilm}) {
+        assert(defaults.grainStrength(mode) == 0);
+        auto filmLook = defaults;
+        filmLook.grainEnabled = true;
+        assert(filmLook.grainStrength(mode) == 20);
+        assert(filmLook.grainStrength(Mode::Grade) == 0);
+        assert(filmLook.grainStrength(Mode::Neutral) == 0);
+        filmLook.grain = 50;
+        filmLook.film = 60;
+        assert(defaults.sameTone(filmLook));
+        filmLook.strength = 50;
+        assert(filmLook.grainStrength(mode) == 15);
+        filmLook.film = 0;
+        assert(filmLook.grainStrength(mode) == 0);
+        filmLook.film = 100;
+        filmLook.strength = 0;
+        assert(filmLook.grainStrength(mode) == 0);
+    }
+
     const AutoSceneScores ambiguous{0.2, 0.2, 0.2, 0.2, 0.2};
     assert(weights({}, Style::Adaptive)[0] == 1);
     assert(weights(ambiguous, Style::Adaptive)[0] > 0.5);

@@ -81,7 +81,8 @@ constexpr AutoControl controls[] = {
     {Grade, "Separation", "QUICKEDIT_SPLIT", &SteepAutoLook::separation, 0, 150},
     {Grade, "Skin", "QUICKEDIT_SKIN", &SteepAutoLook::skin},
     {Film, "Film", "QUICKEDIT_FILM_AMOUNT", &SteepAutoLook::film},
-    {Film, "Halation", "QUICKEDIT_HALATION", &SteepAutoLook::halation}
+    {Film, "Halation", "QUICKEDIT_HALATION", &SteepAutoLook::halation},
+    {Film, "Grain", "TP_GRAIN_LABEL", &SteepAutoLook::grain, 1, 100}
 };
 
 SteepAutoLook& currentLook()
@@ -106,6 +107,7 @@ SteepAutoLook& currentLook()
         };
         value.light = static_cast<SteepAutoLook::Lighting>(read("Light", 0, 0, 2));
         value.strength = read("Strength", value.strength, 0, 100);
+        value.grainEnabled = read("GrainEnabled", 0, 0, 1) != 0;
         value.style = static_cast<Style>(read("GradeStyle", 0, 0, int(Style::Count) - 1));
         for (const auto& control : controls) {
             value.*control.field = read(control.key, value.*control.field, control.minimum, control.maximum);
@@ -188,6 +190,7 @@ void configureSteepAutoLook(Gtk::Widget& owner)
     pages[Grade].attach(*Gtk::manage(new Gtk::Label(M("QUICKEDIT_STYLE"), Gtk::ALIGN_START)), 0, 0, 1, 1);
     pages[Grade].attach(style, 1, 0, 1, 1);
 
+    Gtk::CheckButton grainCheck;
     int rows[] = {1, 1, 0};
     std::vector<Gtk::Scale*> sliders;
     for (const auto& control : controls) {
@@ -198,10 +201,21 @@ void configureSteepAutoLook(Gtk::Widget& owner)
         slider->set_value_pos(Gtk::POS_RIGHT);
         slider->set_size_request(220, -1);
         slider->set_hexpand(true);
-        auto* label = Gtk::manage(new Gtk::Label(M(control.label), Gtk::ALIGN_START));
         auto& grid = pages[control.page];
         const int row = rows[control.page]++;
-        grid.attach(*label, 0, row, 1, 1);
+        if (control.field == &SteepAutoLook::grain) {
+            grainCheck.set_label(M(control.label));
+            grainCheck.set_tooltip_text(M("QUICKEDIT_GRAIN_TOOLTIP"));
+            slider->set_tooltip_text(M("QUICKEDIT_GRAIN_TOOLTIP"));
+            slider->get_accessible()->set_name(M("TP_GRAIN_STRENGTH"));
+            slider->set_sensitive(false);
+            grainCheck.signal_toggled().connect([&grainCheck, slider]() {
+                slider->set_sensitive(grainCheck.get_active());
+            });
+            grid.attach(grainCheck, 0, row, 1, 1);
+        } else {
+            grid.attach(*Gtk::manage(new Gtk::Label(M(control.label), Gtk::ALIGN_START)), 0, row, 1, 1);
+        }
         grid.attach(*slider, 1, row, 1, 1);
         sliders.push_back(slider);
     }
@@ -209,6 +223,7 @@ void configureSteepAutoLook(Gtk::Widget& owner)
         light.set_active(int(settings.light));
         style.set_active(int(settings.style));
         strength.set_value(settings.strength);
+        grainCheck.set_active(settings.grainEnabled);
         for (size_t i = 0; i < sliders.size(); ++i) {
             sliders[i]->set_value(settings.*controls[i].field);
         }
@@ -234,6 +249,7 @@ void configureSteepAutoLook(Gtk::Widget& owner)
     look.light = static_cast<SteepAutoLook::Lighting>(light.get_active_row_number());
     look.style = static_cast<Style>(style.get_active_row_number());
     look.strength = int(std::round(strength.get_value()));
+    look.grainEnabled = grainCheck.get_active();
     try {
         Glib::KeyFile file;
         if (Glib::file_test(lookPath(), Glib::FILE_TEST_EXISTS)) {
@@ -241,6 +257,7 @@ void configureSteepAutoLook(Gtk::Widget& owner)
         }
         file.set_integer("Auto", "Light", int(look.light));
         file.set_integer("Auto", "Strength", look.strength);
+        file.set_integer("Auto", "GrainEnabled", look.grainEnabled ? 1 : 0);
         file.set_integer("Auto", "GradeStyle", int(look.style));
         for (size_t i = 0; i < sliders.size(); ++i) {
             look.*controls[i].field = int(std::round(sliders[i]->get_value()));
@@ -1215,13 +1232,8 @@ void applySteepAutoEdit(
 
     // --- Noise ------------------------------------------------------------
     //
-    // ISO was already being measured and then thrown away: its only consumer
-    // was film.grain, which the engine does not read. Meanwhile the pipeline
-    // routinely applies two stops of exposure and a contrast curve to a high
-    // ISO frame and never once denoises it. Chroma noise is both the more
-    // objectionable artefact and the cheaper one to remove without costing
-    // detail, so it carries most of this; luma denoising stays small and
-    // starts later, because it is what eats texture.
+    // High ISO frames can receive two stops of exposure plus a contrast
+    // curve. Reduce chroma noise first to preserve fine luminance detail.
     const double isoStops = std::log2(std::max(features.iso, 100u) / 100.0);
     const double chromaNoise = std::min(35.0, std::max(0.0, 5.0 * (isoStops - 1.0)));
     const double lumaNoise = std::min(18.0, std::max(0.0, 2.5 * (isoStops - 2.5)));
@@ -2569,10 +2581,6 @@ void applySteepAutoFilm(
     film.highlightHue = 40;
     film.shadowTint = 2;
     film.highlightTint = 3;
-    const double isoStops = std::max(0.0, std::log2(std::max(features.iso, 100u) / 100.0));
-    film.grain = std::max(
-        7,
-        std::min(26, static_cast<int>(std::round(7.0 + isoStops * 3.5))));
     film.halation = std::max(
         5,
         std::min(14, static_cast<int>(std::round(5.0 + frameHighlights * 40.0))));
@@ -2775,16 +2783,6 @@ void applySteepAutoFilm(
         weights[0], weights[1], weights[2], weights[3], weights[4], weights[5],
         film.strength, film.contrast, film.fade, film.rolloff, film.saturation,
         film.warmth, film.halation, film.skinProtection, film.exposure);
-
-    // Grain is deliberately NOT part of the auto film recipe. The film stage
-    // is grain-free by design, and texture is a taste decision the user makes
-    // themselves through Effects > Grain - an auto edit that ships ~20
-    // strength of grain on every frame took that choice away.
-    //
-    // Note that the film.grain write above reaches nothing either way: the
-    // engine reads grainSize, grainClumping and grainColor, but never grain
-    // itself. Which means ISO -- the only thing that write consumes -- is
-    // measured by this pipeline and then has no effect on any output.
 
     const bool darkPrint = darkFrame;
     if (darkPrint) {
@@ -3226,6 +3224,15 @@ AutoGradeFeatures buildSteepAutoEditParamsInternal(
             harmonizeSteepGradeWithFilm(result, gradeAmount, filmAmount);
         }
         verifySteepAutoFilm(thumbnail, tonalBase, result);
+
+        // Apply texture after measuring the print. Keep existing Grain settings
+        // unless the user has opted into a new strength for this film look.
+        result.grain = source.grain;
+        const int grainStrength = look.grainStrength(mode);
+        if (grainStrength > 0) {
+            result.grain.enabled = true;
+            result.grain.strength = grainStrength;
+        }
         return features;
     }
     applySteepAutoGrade(features, render, result, look, gradeAmount);

@@ -16,6 +16,7 @@
  *  You should have received a copy of the GNU General Public License
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <utility>
@@ -24,6 +25,7 @@
 
 #include "guiutils.h"
 #include "motion.h"
+#include "rtscalable.h"
 
 #include "rtengine/aidenoise.h"
 #include "rtengine/procparams.h"
@@ -31,6 +33,69 @@
 
 using namespace rtengine;
 using namespace rtengine::procparams;
+
+namespace
+{
+
+// Keep GtkProgressBar's accessible value and draw its fraction as a compact ring.
+class DenoiseProgressRing final : public Gtk::ProgressBar
+{
+public:
+    DenoiseProgressRing()
+    {
+        set_show_text(false);
+        set_size_request(size_, size_);
+        set_halign(Gtk::ALIGN_END);
+        set_valign(Gtk::ALIGN_CENTER);
+        get_accessible()->set_name(M("TP_AIDENOISE_STATUS_PROCESSING"));
+    }
+
+private:
+    const int size_ = RTScalable::scalePixelSize(18);
+
+    void get_preferred_width_vfunc(int& minimum, int& natural) const override
+    {
+        minimum = natural = size_;
+    }
+
+    void get_preferred_width_for_height_vfunc(int, int& minimum, int& natural) const override
+    {
+        get_preferred_width_vfunc(minimum, natural);
+    }
+
+    bool on_draw(const Cairo::RefPtr<Cairo::Context>& cr) override
+    {
+        const double x = get_allocated_width() / 2.0;
+        const double y = get_allocated_height() / 2.0;
+        const double radius = 0.8 * std::min(x, y);
+        if (radius <= 0.0) {
+            return true;
+        }
+
+        const auto style = get_style_context();
+        const auto fg = style->get_color(get_state_flags());
+        cr->save();
+        cr->set_line_width(radius * 0.30);
+        cr->set_source_rgba(fg.get_red(), fg.get_green(), fg.get_blue(), 0.25);
+        cr->arc(x, y, radius, 0.0, 2.0 * G_PI);
+        cr->stroke();
+        const double fraction = get_fraction();
+        if (fraction > 0.0) {
+            Gdk::RGBA accent;
+            if (!style->lookup_color("steep_accent", accent)) {
+                accent = fg;
+            }
+            cr->set_source_rgba(accent.get_red(), accent.get_green(), accent.get_blue(), accent.get_alpha());
+            cr->set_line_cap(Cairo::LINE_CAP_ROUND);
+            cr->arc(x, y, radius, -G_PI_2, -G_PI_2 + 2.0 * G_PI * fraction);
+            cr->stroke();
+        }
+        cr->restore();
+        return true;
+    }
+};
+
+}
 
 const Glib::ustring AIDenoise::TOOL_NAME = "aidenoise";
 
@@ -48,7 +113,14 @@ AIDenoise::AIDenoise () : FoldableToolPanel(this, TOOL_NAME, M("TP_AIDENOISE_LAB
     cancelBtn->set_sensitive(false);
 
     statusLabel = Gtk::manage (new Gtk::Label (M("TP_AIDENOISE_STATUS_READY")));
-    statusLabel->set_halign(Gtk::ALIGN_END);
+    statusLabel->set_xalign(1.0f);
+    statusLabel->set_ellipsize(Pango::ELLIPSIZE_END);
+    progress_ = Gtk::manage(new DenoiseProgressRing());
+    statusStack_ = Gtk::manage(new Gtk::Stack());
+    statusStack_->set_homogeneous(false);
+    statusStack_->set_transition_type(Gtk::STACK_TRANSITION_TYPE_NONE);
+    statusStack_->add(*statusLabel, "status");
+    statusStack_->add(*progress_, "running");
 
     // Checkbox (no label) triggers AI Denoise when ticked, sets blend=0 when unticked
     activateCheck_ = Gtk::manage(new Gtk::CheckButton());
@@ -80,7 +152,7 @@ AIDenoise::AIDenoise () : FoldableToolPanel(this, TOOL_NAME, M("TP_AIDENOISE_LAB
     auto* headerRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
     headerRow->pack_start(*activateCheck_, Gtk::PACK_SHRINK);
     headerRow->pack_start(*sectionHeader_, Gtk::PACK_SHRINK);
-    headerRow->pack_end(*statusLabel, Gtk::PACK_SHRINK);
+    headerRow->pack_end(*statusStack_, Gtk::PACK_EXPAND_WIDGET);
     getSummaryBox()->pack_start(*headerRow, Gtk::PACK_SHRINK);
 
     // Collapsible content box
@@ -113,10 +185,15 @@ AIDenoise::AIDenoise () : FoldableToolPanel(this, TOOL_NAME, M("TP_AIDENOISE_LAB
         Glib::signal_idle().connect_once([this, success]() {
             const bool fromClick = detectFromClick_;
             detectFromClick_ = false;
+            // A synchronous check already continued in onDenoiseClicked.
+            // Its queued callback must not replace the active ring or a failure.
+            if (fromClick || activeRequest_) {
+                return;
+            }
             if (success) {
                 updateStatus(M("TP_AIDENOISE_STATUS_READY"));
                 // A click that ran the check carries on by itself.
-                if (!fromClick && activateCheck_->get_active() && !imagePath_.empty()) {
+                if (activateCheck_->get_active() && !imagePath_.empty()) {
                     onDenoiseClicked();
                 }
             } else {
@@ -210,7 +287,7 @@ void AIDenoise::adjusterChanged(Adjuster* a, double newval)
     if (listener && getEnabled()) {
         if (a == blend) {
             listener->panelChanged (EvAIDNBlend, Glib::ustring::format (std::setw(2), std::fixed, std::setprecision(1), a->getValue()));
-        } else if (a == isoConditioning) {
+        } else if (a == isoConditioning && !activeRequest_) {
             updateStatus(M("TP_AIDENOISE_STATUS_SETTINGS_CHANGED"));
         }
     }
@@ -256,6 +333,10 @@ void AIDenoise::setImProcCoordinator (rtengine::StagedImageProcessor* ipc)
 
 void AIDenoise::onDenoiseClicked ()
 {
+    if (activeRequest_) {
+        return;
+    }
+
     // Auto-enable the tool when user clicks Denoise
     if (!getEnabled()) {
         setEnabled(true);
@@ -285,7 +366,8 @@ void AIDenoise::onDenoiseClicked ()
         return;
     }
 
-    updateStatus(M("TP_AIDENOISE_STATUS_PREPARING"));
+    progress_->set_fraction(0.0);
+    statusStack_->set_visible_child("running");
     cancelBtn->set_sensitive(true);
 
     if (!ipc_) {
@@ -301,8 +383,6 @@ void AIDenoise::onDenoiseClicked ()
         cancelBtn->set_sensitive(false);
         return;
     }
-
-    updateStatus(M("TP_AIDENOISE_STATUS_PROCESSING"));
 
     // Read current params from the UI
     rtengine::procparams::AIDenoiseParams params;
@@ -321,51 +401,46 @@ void AIDenoise::onDenoiseClicked ()
     }
     fprintf(stderr, "AI Denoise: actual ISO from EXIF = %d\n", actualIso);
 
-    const Glib::ustring requestedImagePath = imagePath_;
+    activeRequest_ = std::make_shared<const Glib::ustring>(imagePath_);
+    const std::weak_ptr<const Glib::ustring> request = activeRequest_;
     aidm.startDenoising(
         imagePath_,
         params,
         std::move(inputImage),
-        // Progress callback — dispatch to GTK main thread
-        [this](double progress) {
-            Glib::signal_idle().connect_once([this, progress]() {
-                Glib::ustring msg = Glib::ustring::compose(
-                    M("TP_AIDENOISE_STATUS_PROCESSING") + " %1%%",
-                    static_cast<int>(progress));
-                updateStatus(msg);
+        // The engine reports completed tile batches on a 0..100 scale.
+        [this, request, lastStep = 0](double progress) mutable {
+            if (request.expired() || !std::isfinite(progress)) {
+                return;
+            }
+            // A large RAW can produce thousands of updates for an 18 px ring.
+            const double fraction = std::max(0.0, std::min(1.0, progress / 100.0));
+            const int step = static_cast<int>(fraction * 100.0);
+            if (step <= lastStep) {
+                return;
+            }
+            lastStep = step;
+            Glib::signal_idle().connect_once([this, request, fraction]() {
+                if (!request.expired()) {
+                    progress_->set_fraction(fraction);
+                    progress_->queue_draw();
+                }
             });
         },
-        // Done callback — dispatch to GTK main thread via idle_add (thread-safe)
-        [this, requestedImagePath](bool success, const Glib::ustring& message) {
-            fprintf(stderr, "AI Denoise: doneCb called success=%d, dispatching to main thread\n", (int)success);
-            struct IdleData {
-                AIDenoise* self;
-                bool success;
-                Glib::ustring message;
-                Glib::ustring imagePath;
-            };
-            auto* data = new IdleData{this, success, message, requestedImagePath};
-            g_idle_add([](gpointer user_data) -> gboolean {
-                fprintf(stderr, "AI Denoise: g_idle_add callback FIRED\n");
-                auto* d = static_cast<IdleData*>(user_data);
-                auto* self = d->self;
-                bool success = d->success;
-                Glib::ustring message = d->message;
-                Glib::ustring imagePath = d->imagePath;
-                delete d;
-
-                self->cancelBtn->set_sensitive(false);
+        [this, request](bool success, const Glib::ustring& message) {
+            Glib::signal_idle().connect_once([this, request, success, message]() {
+                // Cancellation, a retry or closing the panel retires the token.
+                const auto imagePath = request.lock();
+                if (!imagePath) {
+                    return;
+                }
+                activeRequest_.reset();
+                cancelBtn->set_sensitive(false);
                 if (success) {
-                    self->updateStatus(M("TP_AIDENOISE_STATUS_COMPLETE"));
-                    fprintf(stderr, "AI Denoise: Done callback - listener=%p enabled=%d\n",
-                            (void*)self->listener, (int)self->getEnabled());
-                    if (self->imagePath_ == imagePath
-                            && self->listener
-                            && self->getEnabled()) {
-                        fprintf(stderr, "AI Denoise: Firing panelChanged(EvAIDNBlend)\n");
-                        self->listener->panelChanged(EvAIDNBlend,
+                    updateStatus(M("TP_AIDENOISE_STATUS_COMPLETE"));
+                    if (imagePath_ == *imagePath && listener && getEnabled()) {
+                        listener->panelChanged(EvAIDNBlend,
                             Glib::ustring::format(std::setw(2), std::fixed,
-                                std::setprecision(1), self->blend->getValue()));
+                                std::setprecision(1), blend->getValue()));
                     }
                 } else {
                     // Extract a clean error message from stderr output
@@ -391,10 +466,9 @@ void AIDenoise::onDenoiseClicked ()
                             }
                         }
                     }
-                    self->updateStatus(cleanMsg);
+                    updateStatus(cleanMsg);
                 }
-                return G_SOURCE_REMOVE;
-            }, data);
+            });
         },
         actualIso
     );
@@ -402,6 +476,7 @@ void AIDenoise::onDenoiseClicked ()
 
 void AIDenoise::onCancelClicked ()
 {
+    activeRequest_.reset();
     rtengine::AIDenoiseManager::getInstance().cancel();
     updateStatus(M("TP_AIDENOISE_STATUS_CANCELLED"));
     cancelBtn->set_sensitive(false);
@@ -410,4 +485,6 @@ void AIDenoise::onCancelClicked ()
 void AIDenoise::updateStatus (const Glib::ustring& text)
 {
     statusLabel->set_text(text);
+    statusLabel->set_tooltip_text(text);
+    statusStack_->set_visible_child("status");
 }
