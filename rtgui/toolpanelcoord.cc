@@ -19,6 +19,7 @@
 #include <iomanip>
 #include <iostream>
 
+#include "rtengine/editpacing.h"
 #include "rtengine/edittrace.h"
 #include "motion.h"
 #include "rtengine/previewquality.h"
@@ -46,7 +47,6 @@
 #include "rtengine/aimaskcache.h"
 #include "rtengine/maskpaint.h"
 #include "rtengine/samselector.h"
-#include "rtengine/editpacing.h"
 #include "rtengine/aisegmentation.h"
 #endif
 #include "rawloadactivity.h"
