@@ -393,6 +393,7 @@ QUICKEDIT_SPLIT;RGB curve separation (%)
 QUICKEDIT_SKIN;Skin protection (%)
 QUICKEDIT_FILM_AMOUNT;Film strength (%)
 QUICKEDIT_HALATION;Halation (%)
+QUICKEDIT_GRAIN_TOOLTIP;Add grain in Film Lab looks. Strength scales with the film and overall look amounts. Leave unchecked to keep existing grain settings.
 QUICKEDIT_STYLE;Grade style
 QUICKEDIT_ADAPTIVE;Adaptive
 QUICKEDIT_NATURAL;Natural
@@ -4145,6 +4146,7 @@ TP_LENSBLUR_RANGE;Depth of field
 TP_LENSBLUR_RANGE_TOOLTIP;Lower values keep a narrow band sharp. Raise this to bring more of the scene into focus.
 TP_LENSBLUR_LENS;Lens
 TP_LENSBLUR_LENS_CUSTOM;Custom
+TP_LENSBLUR_LENS_IRIS;Restore the selected lens aperture shape.
 TP_LENSBLUR_LENSGROUP_CINESPECIAL;Cine and special
 TP_LENSBLUR_LENSGROUP_FASTCLASSIC;Fast classics
 TP_LENSBLUR_LENSGROUP_MODERN;Modern

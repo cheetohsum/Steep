@@ -855,6 +855,23 @@ decoration {
     background-color: @steep_surface_1;
 }
 
+/* A checked aperture stays distinct on hover and in both palettes. */
+#LensBlurShapes button,
+#LensBlurShapes radiobutton {
+    padding: 2px 4px;
+    min-width: 1.4em;
+    min-height: 1.5em;
+    border: 1px solid transparent;
+    border-radius: 5px;
+}
+#LensBlurShapes button:checked,
+#LensBlurShapes radiobutton:checked {
+    background-image: none;
+    background-color: alpha(@steep_accent, 0.28);
+    border-color: @steep_accent;
+    box-shadow: inset 0 -2px @steep_accent;
+}
+
 /* Point Color */
 #PointColorToolbar button {
     min-width: 22px;

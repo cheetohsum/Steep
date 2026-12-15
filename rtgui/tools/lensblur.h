@@ -23,6 +23,7 @@
 #include "guiutils.h"
 
 #include <gtkmm.h>
+#include <vector>
 
 class MyComboBoxText;
 
@@ -67,11 +68,8 @@ private:
     int model;
 
     // Bokeh shape selector
-    Gtk::ToggleButton *shapeCircle;
-    Gtk::ToggleButton *shape5blade;
-    Gtk::ToggleButton *shape6blade;
-    Gtk::ToggleButton *shape7blade;
-    Gtk::ToggleButton *shape8blade;
+    std::vector<Gtk::RadioButton*> shapeButtons;
+    Glib::ustring shape = "circle";
 
     // Collapsible section containers
     Gtk::Box *bokehContent;
@@ -96,7 +94,8 @@ private:
     rtengine::ProcEvent EvLensBlurPlaneAngle;
     rtengine::ProcEvent EvLensBlurGlow;
 
-    void shapeToggled(Gtk::ToggleButton *btn, const Glib::ustring &shapeName);
+    void updateShape();
+    void shapeToggled(size_t index);
     void toggleBokeh();
     void toggleFocus();
     void lensChanged();

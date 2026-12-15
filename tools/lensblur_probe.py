@@ -16,6 +16,9 @@ the depth model promises:
  10. a tilted focus plane blurs by distance from a line, with no depth map;
  11. focus glow lays a halo around a light in focus and keeps its energy.
  12. noisy depth ramps do not leave sharp flecks in defocused silhouettes.
+ 13. near and far rail edges stay smooth while focused wires remain sharp.
+ 14. fine details crossing defocused surfaces do not become a sharp third layer.
+ 15. changes in depth slope and background brightness do not leave thin lines or colour fringes.
 
 Run after ANY change to rtengine/iplensblur.cc, rtengine/lenscharacter.h or
 the pp3 load/save of [Lens Blur].
@@ -71,11 +74,11 @@ def write_pp3(name, body):
     return path
 
 
-def blur_pp3(name, amount=50, lens="", depth=0, rng=0, bokeh=0, aperture=1.4, extra=""):
+def blur_pp3(name, amount=50, lens="", depth=0, rng=0, bokeh=0, aperture=1.4, extra="", shape="circle"):
     return write_pp3(name, (
-        "[Lens Blur]\nEnabled=true\nModel=2\nAmount=%g\nShape=circle\nCatEye=0\nBokeh=%g\n"
+        "[Lens Blur]\nEnabled=true\nModel=2\nAmount=%g\nShape=%s\nCatEye=0\nBokeh=%g\n"
         "Depth=%d\nRange=%d\nLens=%s\nAperture=%g\nFocusX=-1\nFocusY=-1\n%s"
-        % (amount, bokeh, depth, rng, lens, aperture, extra)))
+        % (amount, shape, bokeh, depth, rng, lens, aperture, extra)))
 
 
 def render(pp3, image, out, depth=None, cli=None, far=None, refine=True, preview=False):
@@ -239,6 +242,10 @@ def pupil_test(name, focus, near, far, limit, width=0, cells=1, ramp=0, preview=
           "max error %.4f, largest step %.4f" % (error, jump))
 
 
+# A near pupil about three pixels wide in radius must still reveal
+# the background across a real silhouette, even on a thin rail.
+pupil_test("near_ramp_silhouette", 9, 0., 1., .012, dark_subject=True)
+pupil_test("near_ramp_thin_rail", 9, 0., .09, .012, width=2, dark_subject=True)
 pupil_test("two_pixel_wire", 50, 0., 1., .012, width=2)
 pupil_test("dark_branch", 100, 0., 1., .012, width=5, dark_subject=True)
 pupil_test("two_near_surfaces", 100, 0., .65, .022)
@@ -280,6 +287,418 @@ def noisy_silhouette(preview, width=0):
 for fast in (False, True):
     noisy_silhouette(fast)
     noisy_silhouette(fast, width=16)
+
+
+# A smooth transition across a rail and sky can pass through focus even
+# though neither surface is there. Test both mixed colours at the edge and
+# a small depth dropout in the sky. Only a few depth cells span the thin rail.
+def rail_edge(preview, cell, width=0, focus=50):
+    h, w = 512, 800
+    y, x = np.mgrid[:h, :w]
+    v, u = np.mgrid[:h//cell, :w//cell]
+
+    def distance(y, x):
+        edge = y - (200. if width else 175.) - .035*x
+        return np.abs(edge) - width*.5 if width else edge
+
+    sky = np.array([206., 218., 238.])
+    rail = np.array([36. if width else 42., 32., 22.])
+    edge = distance(y, x)
+    coverage = np.clip(.5 + edge/(1.5 if width else 2.), 0., 1.)
+    rgb = rail + (sky-rail) * coverage[..., None] ** .48
+    dist = distance((v+.5)*cell-.5, (u+.5)*cell-.5)
+    ramp = (4 if width else 8) * cell
+    depth = .08 + .86*np.clip(.5 + dist/ramp, 0., 1.)
+    if not width:
+        rgb += np.random.default_rng(119).normal(0., 2., rgb.shape)
+        rgb[290:292, 96:98] = [170, 179, 202]
+        rgb[320, 201:249] = [165, 180, 210]
+        if cell == 1:
+            depth[290:292, 96:98] = .50
+            depth[320, 201:249] = .50
+    name = "rail_%d_%d_%d_%d" % (cell, preview, width, focus)
+    pp = blur_pp3(name+".pp3", amount=33, aperture=1.4, depth=focus, rng=30)
+    result = render(pp, write_png(name+".png", rgb), name+"_on",
+                    write_pgm(name+".pgm", depth), preview=preview) / 257.
+    if width:
+        crop = result[160:270, 20:-20, 1]
+        along = np.abs(np.diff(crop, axis=1)).max()
+        across = np.abs(np.diff(crop, axis=0)).max()
+        check("no broken thin rail, " + name, along < 12 and across < 64,
+              "largest step along %.2f, across %.2f" % (along, across))
+    else:
+        reverse = -np.diff(result[150:230, 20:-20], axis=0).min()
+        spike = np.abs(np.diff(result[265:340, 32:-32], axis=0)).max()
+        check("defocused rail, " + name, reverse < 4 and spike < 5,
+              "largest reversal %.2f, isolated step %.2f" % (reverse, spike))
+
+
+# A real wire at the focus distance has its own colour and must stay sharp.
+def focused_wire(preview):
+    h, w = 512, 800
+    rgb = np.full((h, w, 3), 215., dtype=float)
+    rgb[251] = [30., 42., 65.]
+    depth = np.full((h, w), .93)
+    depth[251] = .50
+    name = "focused_wire_%d" % preview
+    pp = blur_pp3(name+".pp3", amount=33, aperture=1.4, depth=50, rng=30)
+    result = render(pp, write_png(name+".png", rgb), name+"_on",
+                    write_pgm(name+".pgm", depth), preview=preview) / 257.
+    contrast = (result[250, 16:-16, 1] - result[251, 16:-16, 1]).min()
+    check("retain a focused one-pixel wire, " + name, contrast > (125. if preview else 160.),
+          "minimum contrast %.2f" % contrast)
+
+
+for fast in (False, True):
+    focused_wire(fast)
+    for cells in (1, 4):
+        rail_edge(fast, cells)
+        rail_edge(fast, cells, width=10)
+        rail_edge(fast, cells, width=10, focus=94)
+
+# Textured silhouettes contain colours that don't belong to either
+# plateau, e.g. glints on the near surface and wires behind it. A ramp
+# through focus should not leave a sharp copy of those features.
+def overlap(preview, cell, offset, noisy):
+    h, w = 512, 800
+    y, x = np.mgrid[:h, :w]
+    v, u = np.mgrid[:h//cell, :w//cell]
+
+    def edge(y, x):
+        return y - 238. - .08*x - 24.*np.sin(x*.018)
+
+    dist = edge(y, x)
+    rgb = np.where((dist < 0)[..., None], [121., 103., 89.], [158., 175., 194.])
+    rgb[(dist >= 0) & ((x % 37 == 0) | (y % 13 == 0))] = [29., 23., 14.]
+    rgb[(dist < 0) & ((x + 2*y) % 21 == 0)] = [235., 231., 210.]
+    rgb += np.random.default_rng(100).normal(0., 2., rgb.shape)
+    z = edge((v+.5)*cell-.5, (u+.5)*cell-.5)
+    depths = .09 + .82*np.clip(.5 + (z+offset)/(9*cell), 0., 1.)
+    if noisy:
+        depths += np.random.default_rng(123).normal(0., .012, depths.shape)
+    name = "overlap_%d_%d_%d_%d" % (preview, cell, offset, noisy)
+    pp = blur_pp3(name+".pp3", amount=33, aperture=1.4, depth=50, rng=30)
+    result = render(pp, write_png(name+".png", rgb), name+"_on",
+                    write_pgm(name+".pgm", depths), preview=preview)
+    patch = result[180:355, 32:-32] / 257.
+    neighbours = .25*(patch[1:-1, 2:] + patch[1:-1, :-2] + patch[2:, 1:-1] + patch[:-2, 1:-1])
+    spike = np.abs(patch[1:-1, 1:-1] - neighbours).max()
+    jump = np.abs(np.diff(patch, axis=1)).max()
+    check("textured " + name, spike < 12 and jump < 18,
+          "largest spike %.2f, step %.2f" % (spike, jump))
+
+
+for fast in (False, True):
+    for cells in (1, 4):
+        for noise in (False, True):
+            overlap(fast, cells, 0, noise)
+            overlap(fast, cells, -2*cells, noise)
+
+
+# A real third plane has its own depth support. Keep its texture as the
+# out-of-focus foreground and background meet its sides.
+def focused_strip(preview):
+    y, x = np.mgrid[:512, :800]
+    stripe = (y >= 229) & (y < 269)
+    z = np.where(y < 229, .08, np.where(y < 269, .5, .92))
+    rgb = np.where((x % 4) < 2, 185., 65.)
+    rgb = np.repeat(np.where(stripe, rgb, 142.)[..., None], 3, axis=-1)
+    name = "third_plane_%d" % preview
+    pp = blur_pp3(name+".pp3", amount=33, aperture=1.4, depth=50, rng=30)
+    result = render(pp, write_png(name+".png", rgb), name+"_on",
+                    write_pgm(name+".pgm", z), preview=preview)
+    profile = result[249, 20:-20, 1] / 257.
+    contrast = (profile[::4] - profile[2::4]).min()
+    check("focused plane, " + name, contrast > 115, "central contrast %.2f" % contrast)
+
+
+for fast in (False, True):
+    focused_strip(fast)
+
+# A softly focused bright contour crosses a dark, defocused background
+# stripe. A coarse offset depth ramp should not leave the stripe sharp
+# where it meets the subject, or cut into the subject to hide it.
+def focus_contour(preview, offset, turn):
+    h, w = 512, 800
+    y, x = np.mgrid[:h, :w]
+    v, u = np.mgrid[:h//4, :w//4]
+
+    def edge(y, x):
+        return x - 340. - .17*y - 6.*np.sin(y*.025)
+    dist = edge(y, x)
+    alpha = np.clip(.5 - dist/6., 0., 1.)[..., None]
+    bg = np.where((y[..., None] % 36 < 9), [14., 20., 31.], [182., 200., 229.])
+    fg = np.array([199., 215., 220.])
+    rgb = np.sqrt(alpha*fg**2+(1.-alpha)*bg**2)
+    rgb[dist < -12.] = [112., 138., 159.]
+    z = edge((v+.5)*4-.5, (u+.5)*4-.5)
+    depth = .04 + .68*np.clip(.5 + (z-offset)/22., 0., 1.)
+    if turn:
+        rgb = np.rot90(rgb)
+        depth = np.rot90(depth)
+    name = "focus_contour_%d_%d_%d" % (preview, offset, turn)
+    pp = blur_pp3(name+".pp3", amount=33, aperture=1.4, depth=9, rng=30, bokeh=50)
+    image = write_png(name+".png", rgb)
+    result = render(pp, image, name+"_on", write_pgm(name+".pgm", depth), preview=preview)/257.
+    if turn:
+        result = np.rot90(result, -1)
+    stripe = (y % 36 == 4) & (y > 32) & (y < h-32)
+    band = stripe & (dist > 2.) & (dist < 7.)
+    ref = stripe & (dist > 24.) & (dist < 30.)
+    rim = stripe & (dist > -9.) & (dist < -5.)
+    # The centre of a stripe can be correct while its ends still
+    # leave a hard seam. Check the full transition along the silhouette.
+    seam = (dist[1:] > -2.) & (dist[1:] < 10.) & (y[1:] > 40) & (y[1:] < h-40)
+    jump = np.abs(np.diff(result[..., 1], axis=0))[seam].max()
+    check("stripe ends " + name, jump < 24., "largest step %.1f" % jump)
+    trough = np.percentile(result[band, 1], 2)
+    plateau = np.median(result[ref, 1])
+    detail = np.percentile(result[rim, 1], 2)
+    check("soft silhouette " + name, trough > plateau-22. and detail > 202.,
+          "edge %.1f, distant stripe %.1f, rim %.1f" % (trough, plateau, detail))
+
+
+for fast in (False, True):
+    for shift in (3, 8, 11):
+        focus_contour(fast, shift, shift == 11)
+
+
+# A curved, low-saturation silhouette with a narrow colour fringe and
+# a section of genuine saturated trim on the same boundary.
+def curved_rim(preview):
+    h, w, cell = 512, 800, 4
+    y, x = np.mgrid[:h, :w]
+    v, u = np.mgrid[:h//cell, :w//cell]
+
+    def distance(y, x):
+        return y - 242. - .09*x - 14.*np.sin(.073*x)
+
+    d = distance(y, x)
+    mix = np.clip(.5 + d/5., 0., 1.)[..., None]
+    rgb = [134., 120., 108.] + mix*[72., 77., 80.]
+    rim = (d >= -4.) & (d <= -1.)
+    rgb[rim] += [9., -4., 6.]
+    rgb[rim & (x > 600)] = [198., 58., 119.]
+    grid = distance((v+.5)*cell-.5, (u+.5)*cell-.5)
+    depth = .04 + .7*np.clip((grid+5.)/22., 0., 1.)
+    name = "curved_rim_%d" % preview
+    pp = blur_pp3(name+".pp3", amount=34, aperture=1.4, depth=9, rng=30)
+    result = render(pp, write_png(name+".png", rgb), name+"_on",
+                    write_pgm(name+".pgm", depth), preview=preview)/257.
+    tint = .5*(result[..., 0]+result[..., 2])-result[..., 1]
+    fringe = tint[rim & (x > 48) & (x < 552)]
+    trim = tint[rim & (x > 648) & (x < w-48)]
+    fringe_peak = np.percentile(fringe, 95)
+    trim_level = np.median(trim)
+    check("curved edge fringe " + name, fringe_peak < 6.,
+          "95th percentile colour excess %.1f" % fringe_peak)
+    check("saturated edge detail " + name, trim_level > 80.,
+          "median colour excess %.1f" % trim_level)
+
+
+for fast in (False, True):
+    curved_rim(fast)
+
+
+# A shallow depth gradient can steepen abruptly at a map cell boundary.
+# Move a smooth highlight across the boundary to cover six alignments.
+def varying_slope(preview):
+    h, w, cell = 240, 3000, 6
+    y, x = np.mgrid[:h, :w]
+    v, _ = np.mgrid[:h//cell, :w//cell]
+    d = y - 124. - (x//500 - 2)
+    rgb = np.repeat(np.interp(d, [-20., -6., -1., 2., 5., 10.],
+                              [125., 145., 164., 136., 52., 42.])[..., None], 3, axis=-1)
+    depth = np.interp(v-20, [-5., -2., -1., 0., 1., 2., 4.], [.09, .20, .30, .32, .82, .89, .92])
+    name = "cell_slope_%d" % preview
+    pp = blur_pp3(name+".pp3", amount=18, aperture=1.4, depth=9, rng=30, bokeh=50)
+    result = render(pp, write_png(name+".png", rgb), name+"_on",
+                    write_pgm(name+".pgm", depth), preview=preview)/257.
+    profiles = result[118:129, 250::500, 1]
+    kink = np.abs(np.diff(profiles, n=2, axis=0)).max()
+    check("smooth change of blur radius " + name, kink < 9.,
+          "largest change in slope %.2f" % kink)
+
+
+# A grey object over a warm background with a dark bar behind it.
+# Preserve a saturated stripe while suppressing weak magenta and green
+# excursions on the same edge, even as the background brightness reverses.
+def mixed_rim(preview):
+    h, w, cell = 256, 1600, 4
+    y, x = np.mgrid[:h, :w]
+    v, _ = np.mgrid[:h//cell, :w//cell]
+    d = y - 119.
+    mix = np.clip((d - 1.)/7., 0., 1.)[..., None]
+    rgb = 126. + mix*[58., 43., 20.]
+    rgb[d > 13.] = [63., 49., 31.]
+    rim = (d >= -3.) & (d <= 1.)
+    rgb[rim & (x < 260)] += [9., -4., 6.]
+    rgb[rim & (x >= 260) & (x < 520)] += [-6., 4., -9.]
+    rgb[rim & (x >= 520)] = [212., 55., 140.]
+    grid = (v+.5)*cell-.5-119.
+    depth = .09 + .8*np.clip((grid+4.)/24., 0., 1.)
+    name = "mixed_rim_%d" % preview
+    pp = blur_pp3(name+".pp3", amount=18, aperture=1.4, depth=9, rng=30, bokeh=50)
+    result = render(pp, write_png(name+".png", rgb), name+"_on",
+                    write_pgm(name+".pgm", depth), preview=preview)/257.
+    tint = .5*(result[..., 0]+result[..., 2])-result[..., 1]
+    magenta = tint[rim & (x > 32) & (x < 228)].max()
+    green = -tint[rim & (x > 292) & (x < 488)].min()
+    trim = np.median(tint[rim & (x > 552) & (x < w-32)])
+    check("two-sided colour fringe " + name, max(magenta, green) < 5.,
+          "magenta %.2f, green %.2f" % (magenta, green))
+    check("coloured trim on a textured background " + name, trim > 90.,
+          "median colour excess %.1f" % trim)
+
+
+for fast in (False, True):
+    varying_slope(fast)
+    mixed_rim(fast)
+
+
+def near_ramp(amount, preview=False):
+    h, w = 400, 960
+    y, x = np.mgrid[:h, :w]
+    d = y - 184. - .08*x - 5.*np.sin(x*.045)
+    scene = np.full((h, w, 3), 76, dtype=np.uint8)
+    scene[d >= 0.] = 230
+    # A sloping dark surface crosses several small foreground discs
+    # just before it occludes the bright, distant background.
+    depth = np.where(d < 0., .22*np.clip((-d-1.)/17., 0., 1.), 1.)
+    name = "near_ramp_%d_%d" % (amount, preview)
+    pp = blur_pp3(name+".pp3", amount=amount, aperture=1.4, depth=22)
+    result = render(pp, write_png(name+".png", scene), name+"_on",
+                    write_pgm(name+".pgm", depth), preview=preview, refine=False)/257.
+    # Measure inside the silhouette, beyond the true reach of the pupil.
+    interior = (d < -5.5) & (d > -17.) & (x > 20) & (x < w-20)
+    error = np.max(np.abs(result[interior] - 76.))
+    check("no background leak inside " + name, error < .6,
+          "peak interior error %.2f levels" % error)
+
+
+for amount in (27, 33, 39):
+    near_ramp(amount)
+near_ramp(33, preview=True)
+
+
+# A large foreground disc covers part of a more distant blurred rail.
+# The few rail samples left inside the occluder must not form opaque arcs.
+def hidden_rail(preview):
+    h, w = 512, 800
+    y, x = np.mgrid[:h, :w]
+    edge = x - 362. - .19*y - 10.*np.sin(y*.04)
+    rail = (y > 95) & (y < 404)
+    front = edge < 0.
+    rgb = np.where(front, 129., np.where(rail, 39., 222.))
+    depth = np.where(front, .03, np.where(rail, .72, 1.))
+    name = "occluded_rail_%d" % preview
+    pp = blur_pp3(name+".pp3", amount=100, aperture=1.4, depth=97, rng=30)
+    image = write_png(name+".png", np.repeat(rgb[..., None], 3, axis=2))
+    result = render(pp, image, name+"_on", write_pgm(name+".pgm", depth),
+                    refine=False, preview=preview)[..., 1]/257.
+    steps = np.abs(np.diff(result, axis=1))
+    # Include the endpoint where the two pupils and the sky meet.
+    corner = steps[364:422, 379:499].max()
+    contrast = result[220, 361] - result[220, 470]
+    check("partially hidden rail " + name, corner < 14. and contrast > 86.,
+          "largest step %.2f, contrast %.2f" % (corner, contrast))
+
+
+# Use a wide test frame so even the near-focus setting blurs the
+# foreground by several pixels. The bright background reaches its
+# depth plateau before the last mixed pixels of the optical edge.
+def optical_edge(focus, preview):
+    h, w, cell = (512, 848, 4) if focus == 92 else (320, 1728, 4)
+    y, x = np.mgrid[:h, :w]
+    v, u = np.mgrid[:h//cell, :w//cell]
+
+    def distance(y, x):
+        return x - 385. - .17*y - 7.*np.cos(.034*y)
+
+    width, onset, ramp = (13., 8., 9.) if focus == 92 else (4., 6., 28.)
+    coarse = distance((v+.5)*cell-.5, (u+.5)*cell-.5)
+    alpha = np.clip(.5 + distance(y, x)/width, 0., 1.)[..., None]
+    scene = np.sqrt(np.array([85., 76., 67.])**2*(1.-alpha) + np.array([204., 214., 224.])**2*alpha)
+    depth = np.clip((coarse+onset)/ramp, 0., 1.)
+    name = "optical_edge_%d_%d" % (focus, preview)
+    pp = blur_pp3(name+".pp3", amount=100, depth=focus, aperture=1.4, rng=30)
+    out = render(pp, write_png(name+".png", scene), name+"_on",
+                 write_pgm(name+".pgm", depth), preview=preview)/257.
+    delta = np.diff(out[45:-45, :, 1], axis=1)
+    check("mixed optical edge " + name, -delta.min() < 6. and delta.max() < 32.,
+          "peak reversal %.2f, largest step %.2f" % (-delta.min(), delta.max()))
+
+
+for fast in (False, True):
+    hidden_rail(fast)
+    optical_edge(92, fast)
+    optical_edge(9, fast)
+
+
+# A defocused light should have an n-fold outline for the chosen blade
+# count. Check the image itself, including named lenses and fast preview.
+def shape_series(lens, preview):
+    h, w = 432, 800  # large enough to enter the interactive renderer
+    cy, cx = h//2, w//2
+    target = np.full((h, w, 3), 20, dtype=np.uint8)
+    target[cy-1:cy+2, cx-1:cx+2] = 255
+    name = "shape_%s_%d" % ("preset" if lens else "custom", preview)
+    image = write_png(name+".png", target)
+    depth = write_pgm(name+".pgm", np.ones((h, w)))
+    y, x = np.mgrid[-56:57, -56:57]
+    angle = np.arctan2(y, x)
+    modes = np.exp(1j*np.arange(5, 9)[:, None, None]*angle)
+
+    def highlight(token):
+        tag = name+"_"+token.replace(":", "_")
+        pp = blur_pp3(tag+".pp3", amount=70, lens=lens, aperture=1.4, bokeh=50, shape=token)
+        out = render(pp, image, tag+"_on", depth, preview=preview)
+        patch = linear(out[cy-56:cy+57, cx-56:cx+57, 1])
+        return np.maximum(0., patch-patch[0, 0])
+
+    for blades in (0, 5, 6, 7, 8):
+        token = "%dblade" % blades if blades else "circle"
+        light = highlight(("override:" if lens else "")+token)
+        response = np.abs(np.sum(light*modes, axis=(1, 2)))/max(light.sum(), 1e-10)
+        if blades:
+            ok = response.argmax()+5 == blades and response.max() > .012
+        else:
+            circle = light
+            ok = light.sum() > 0. and response.max() < .01
+        check(name+" "+token, ok, "angular response %.3f" % response.max())
+
+    if lens and not preview:
+        # Old profiles store the dormant custom shape next to the lens.
+        native = highlight("circle")
+        check("named lens ignores old inactive shape", np.array_equal(native, highlight("5blade")))
+        check("explicit circle replaces the lens iris", not np.array_equal(native, circle))
+
+
+for fast in (False, True):
+    shape_series("", fast)
+    shape_series("pentax-takumar-50-1.4", fast)
+
+
+def pentagon_tip():
+    # At this size the gather reaches 20 cells. A pentagon of equal
+    # area has a vertex nearly 15% farther out than the circle.
+    h, w = 960, 2000
+    cy, cx = 482, 1002
+    name = "shape_corner"
+    target = np.full((h, w, 3), 20, dtype=np.uint8)
+    target[cy-1:cy+2, cx-1:cx+2] = 255
+    pp = blur_pp3(name+".pp3", amount=100, bokeh=100, shape="5blade")
+    out = render(pp, write_png(name+".png", target), name+"_on",
+                 write_pgm(name+".pgm", np.ones((h, w))))
+    strip = linear(out[:, cx-12:cx+13, 1])
+    strip -= strip[0, 0]
+    rows = np.flatnonzero(strip.max(axis=1) > .25*strip[cy, 12])
+    reach = cy-rows[0] if rows.size else 0
+    check("unclipped pentagon tip", 112 <= reach <= 119, "extent %d px" % reach)
+
+
+pentagon_tip()
+
 
 # --- 5: lens signatures on one far light ------------------------------------
 scene = np.full((H, W, 3), BG, np.float64)

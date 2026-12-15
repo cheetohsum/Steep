@@ -138,6 +138,20 @@ inline const Character* find(const std::string& id)
     return nullptr;
 }
 
+// Older profiles retain the Custom shape even when a named lens is
+// active. Only an explicit override should replace that lens's own iris.
+constexpr char kShapeOverride[] = "override:";
+
+inline bool overridesIris(const std::string& shape)
+{
+    return shape.compare(0, sizeof(kShapeOverride)-1, kShapeOverride) == 0;
+}
+
+inline std::string shapeName(const std::string& shape)
+{
+    return overridesIris(shape) ? shape.substr(sizeof(kShapeOverride)-1) : shape;
+}
+
 // The traits the kernel is drawn from: a lens at a working aperture, or the
 // panel's own shape and cat eye when no lens is chosen.
 struct Traits {

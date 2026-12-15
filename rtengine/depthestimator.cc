@@ -6,6 +6,9 @@
 #include "guidedfilter.h"
 #include "array2D.h"
 #include <algorithm>
+#include <array>
+#include <cstdint>
+#include <vector>
 #include <cmath>
 #include <stdexcept>
 #include <list>
@@ -68,16 +71,69 @@ struct DepthEstimator::Impl {
 namespace
 {
 
+// Integrate each output pixel's footprint in linear RGB before applying
+// the model's transfer curve or computing the guide luminance. Sampling a
+// single point here makes narrow rails disappear at different grid phases.
+struct DepthSpan {
+    int first, last;  // inclusive source indices
+    float left, middle, right;
+
+    float weight(int i) const { return i == first ? left : i == last ? right : middle; }
+};
+
+std::vector<DepthSpan> depthSpans(int origin, int source, int target)
+{
+    std::vector<DepthSpan> spans(target);
+    for (int i = 0; i < target; ++i) {
+        if (source <= target) {
+            // Preserve the existing centre sample when no reduction is needed.
+            const int p = origin + int((i + .5) * source / target);
+            spans[i] = {p, p, 1.f, 0.f, 0.f};
+            continue;
+        }
+
+        // In units of 1/target, source pixel boundaries are exact integers.
+        // This avoids rounding into the next tile at the right/bottom edge.
+        const std::int64_t lo = std::int64_t(i) * source;
+        const std::int64_t hi = lo + source;
+        const int first = int(lo / target), last = int((hi - 1) / target);
+        spans[i] = {origin + first, origin + last,
+                    float(target - lo % target) / source, float(target) / source,
+                    float((hi - 1) % target + 1) / source};
+    }
+    return spans;
+}
+
+std::array<float, 3> depthRGB(const Imagefloat &src, const DepthSpan &xs, const DepthSpan &ys)
+{
+    std::array<float, 3> rgb{};
+    for (int y = ys.first; y <= ys.last; ++y) {
+        const float wy = ys.weight(y);
+        const float *r = src.r(y), *g = src.g(y), *b = src.b(y);
+        for (int x = xs.first; x <= xs.last; ++x) {
+            const float weight = wy * xs.weight(x);
+            rgb[0] += weight * r[x];
+            rgb[1] += weight * g[x];
+            rgb[2] += weight * b[x];
+        }
+    }
+    return rgb;
+}
+
 // The model's raw output (larger = nearer) over the source region
 // [x0, x0 + cw) x [y0, y0 + ch), letterboxed into its square input.
 std::vector<float> runRegion(Ort::Session &model, const Imagefloat &src, const Glib::ustring &workingProfile,
                              int x0, int y0, int cw, int ch, int &w, int &h)
 {
+    if (cw <= 0 || ch <= 0 || x0 < 0 || y0 < 0 || x0 > src.getWidth() - cw || y0 > src.getHeight() - ch)
+        throw std::invalid_argument("Invalid depth input region");
     constexpr int size = 518;
     const double ratio = double(size) / std::max(cw, ch);
     w = std::max(1, int(cw * ratio));
     h = std::max(1, int(ch * ratio));
     const int dx = (size - w) / 2, dy = (size - h) / 2;
+    const auto columns = depthSpans(x0, cw, w);
+    const auto rows = depthSpans(y0, ch, h);
     std::vector<float> input(size * size * 3, 0.f);
     const auto matrix = ICCStore::getInstance()->workingSpaceMatrix(workingProfile);
     const float mean[] = {.485f, .456f, .406f}, stddev[] = {.229f, .224f, .225f};
@@ -86,10 +142,11 @@ std::vector<float> runRegion(Ort::Session &model, const Imagefloat &src, const G
 #endif
     for (int y = 0; y < size; ++y)
         for (int x = 0; x < size; ++x) {
-            const int sx = x0 + std::max(0, std::min(cw - 1, int((x - dx + .5) * cw / w)));
-            const int sy = y0 + std::max(0, std::min(ch - 1, int((y - dy + .5) * ch / h)));
+            // Replicate the filtered border through the letterbox padding.
+            const auto linear = depthRGB(src, columns[std::max(0, std::min(w - 1, x - dx))],
+                                        rows[std::max(0, std::min(h - 1, y - dy))]);
             float X, Y, Z, rgb[3];
-            Color::rgbxyz(src.r(sy, sx), src.g(sy, sx), src.b(sy, sx), X, Y, Z, matrix);
+            Color::rgbxyz(linear[0], linear[1], linear[2], X, Y, Z, matrix);
             Color::xyz2srgb(X, Y, Z, rgb[0], rgb[1], rgb[2]);
             for (int c = 0; c < 3; ++c) {
                 float v = std::max(0.f, std::min(1.f, rgb[c] / 65535.f));
@@ -156,49 +213,15 @@ std::unique_ptr<Imagefloat> DepthEstimator::depth(const Imagefloat &src, const s
     throw std::runtime_error("This build has no ONNX Runtime support");
 #else
     prepare(dir);
-    constexpr int size = 518;
-    const double ratio = double(size) / std::max(src.getWidth(), src.getHeight());
-    const int w = std::max(1, int(src.getWidth() * ratio)), h = std::max(1, int(src.getHeight() * ratio));
-    const int dx = (size - w) / 2, dy = (size - h) / 2;
-    std::vector<float> input(size * size * 3);
-    const auto matrix = ICCStore::getInstance()->workingSpaceMatrix(workingProfile);
-    const float mean[] = {.485f, .456f, .406f}, stddev[] = {.229f, .224f, .225f};
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) num_threads(2)
-#endif
-    for (int y = 0; y < size; ++y)
-        for (int x = 0; x < size; ++x) {
-            const int sx = std::max(0, std::min(src.getWidth() - 1, int((x - dx + .5) * src.getWidth() / w)));
-            const int sy =
-                std::max(0, std::min(src.getHeight() - 1, int((y - dy + .5) * src.getHeight() / h)));
-            float X, Y, Z, rgb[3];
-            Color::rgbxyz(src.r(sy, sx), src.g(sy, sx), src.b(sy, sx), X, Y, Z, matrix);
-            Color::xyz2srgb(X, Y, Z, rgb[0], rgb[1], rgb[2]);
-            for (int c = 0; c < 3; ++c) {
-                float v = std::max(0.f, std::min(1.f, rgb[c] / 65535.f));
-                v = v <= .0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.f / 2.4f) - .055f;
-                input[c * size * size + y * size + x] = (v - mean[c]) / stddev[c];
-            }
-        }
-    auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    std::array<int64_t, 4> shape = {{1, 3, size, size}};
-    auto tensor =
-        Ort::Value::CreateTensor<float>(memory, input.data(), input.size(), shape.data(), shape.size());
-    const char *in[] = {"image"};
-    const char *out[] = {"depth"};
-    auto result = impl->depthModel->Run(Ort::RunOptions{nullptr}, in, &tensor, 1, out, 1);
-    if (result[0].GetTensorTypeAndShapeInfo().GetShape() != std::vector<int64_t>{1, size, size})
-        throw std::runtime_error("Unsupported depth model output");
-    const float *data = result[0].GetTensorData<float>();
+    int w = 0, h = 0;
+    const auto raw = runRegion(*impl->depthModel, src, workingProfile, 0, 0, src.getWidth(), src.getHeight(), w, h);
     float low = 1e30f, high = -1e30f;
-    for (int y = dy; y < dy + h; ++y)
-        for (int x = dx; x < dx + w; ++x) {
-            const float d = data[y * size + x];
-            if (std::isfinite(d)) {
-                low = std::min(low, d);
-                high = std::max(high, d);
-            }
+    for (float d : raw) {
+        if (std::isfinite(d)) {
+            low = std::min(low, d);
+            high = std::max(high, d);
         }
+    }
     if (high - low < 1e-6f)
         throw std::runtime_error("No reliable depth range in this image");
     if (farRatio)
@@ -206,7 +229,7 @@ std::unique_ptr<Imagefloat> DepthEstimator::depth(const Imagefloat &src, const s
     auto map = std::unique_ptr<Imagefloat>(new Imagefloat(w, h));
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x) {
-            const float d = data[(y + dy) * size + x + dx];
+            const float d = raw[y * w + x];
             const float v = std::isfinite(d) ? 65535.f * (high - d) / (high - low) : -65535.f;
             map->r(y, x) = map->g(y, x) = map->b(y, x) = v;
         }
@@ -325,13 +348,15 @@ std::unique_ptr<Imagefloat> DepthEstimator::detailedDepth(const Imagefloat &src,
         }
     }
     const auto matrix = ICCStore::getInstance()->workingSpaceMatrix(workingProfile);
+    const auto columns = depthSpans(0, sw, W);
+    const auto rows = depthSpans(0, sh, H);
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
             const float b = sampleGrid(B, bw, bh, (x + .5f) * bw / W - .5f, (y + .5f) * bh / H - .5f);
             joined[y][x] = b + (tiles[y][x] - coarse[y][x]);
-            const int sx = std::min(sw - 1, int((x + .5) * sw / W)), sy = std::min(sh - 1, int((y + .5) * sh / H));
+            const auto linear = depthRGB(src, columns[x], rows[y]);
             float X, Y, Z;
-            Color::rgbxyz(src.r(sy, sx), src.g(sy, sx), src.b(sy, sx), X, Y, Z, matrix);
+            Color::rgbxyz(linear[0], linear[1], linear[2], X, Y, Z, matrix);
             guide[y][x] = std::sqrt(std::max(0.f, std::min(1.f, Y / 65535.f)));
         }
     // snapped to the picture's own edges within a few pixels

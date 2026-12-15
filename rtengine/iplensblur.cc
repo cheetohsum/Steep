@@ -496,7 +496,15 @@ std::vector<LensTap> lensKernel(float radius, const lenscharacter::Traits &t, bo
     // edge; the spread gives the graded tint a lens does.
     const float colourShift = 0.07f * t.fringe * fringeGain * (back ? -1.f : 1.f);
     constexpr int kSpread = 5;
-    const float reach = radius * std::max(1.f, 1.f + 2.f * colourShift)
+    // Equal-area polygons reach beyond the circular radius. Cover
+    // their vertices too, including the widest colour channel.
+    float outer = radius;
+    if (t.blades >= 3 && t.roundness < .999f) {
+        const float n = t.blades;
+        const float vertex = radius * std::sqrt(2.f*RT_PI_F / (n*std::sin(2.f*RT_PI_F/n)));
+        outer += (vertex-radius) * (1.f-std::max(0.f,t.roundness));
+    }
+    const float reach = outer * std::max(1.f, 1.f + 2.f * colourShift)
                         + 0.5f * std::sqrt(shiftX * shiftX + shiftY * shiftY);
     const int extent = static_cast<int>(std::ceil(reach + 1.f));
     const bool fringed = std::fabs(colourShift) > 1e-4f;
@@ -776,6 +784,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
         }
     }
 
+    const float invGap = 1.f / std::max(6.f, radius);
     const float rampBelow = layer.first ? 0.f : 1.f / std::max(1e-6f, layer.centre - layer.below);
     const float rampAbove = layer.last ? 0.f : 1.f / std::max(1e-6f, layer.above - layer.centre);
     // Two bands or more per thread. A wide layer's reduced grid is short
@@ -861,6 +870,13 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                                 }
                             }
 
+                            // Adjacent radius bins can share one surface.
+                            // A much nearer occluder leaves the smaller disc
+                            // with too few rays to infer a whole hidden layer.
+                            if (!whole && !back && c < layer.below) {
+                                const float gap = rtengine::LIM01((layer.below-c)*invGap);
+                                covers -= .125f*gap*gap*(3.f-2.f*gap);
+                            }
                             cover += covers * fraction;
 
                             if (member <= 0.f) {
@@ -1113,10 +1129,10 @@ class DepthReader
 {
 public:
     DepthReader(const PartnerDepth &depth, const Imagefloat &src, double fullW, double fullH,
-                int originX, int originY, double scale, float white, bool refine)
+                int originX, int originY, double scale, float white, bool refine, float nearLimit, float farLimit)
         : depth_(depth), src_(src), originX_(originX), originY_(originY), scale_(scale),
           toCellX_(depth.width / std::max(1.0, fullW)), toCellY_(depth.height / std::max(1.0, fullH)),
-          invWhite_(1.f / std::max(1e-6f, white))
+          invWhite_(1.f / std::max(1e-6f, white)), nearLimit_(nearLimit), farLimit_(farLimit)
     {
         // Buffer pixels per map cell: below this the map is as fine as the
         // buffer and there is nothing to put back.
@@ -1188,7 +1204,12 @@ public:
                     }
                 }
 
-                stepped_[i] = hi - lo > kStep ? 1 : 0;
+                if (hi - lo > kStep) {
+                    // A defocused foreground needs the two-surface solution
+                    // below. A near-focus silhouette also needs a bound on
+                    // how far the distant colours can move its outline.
+                    stepped_[i] = lo < nearLimit_ - .10f ? 1 : 2;
+                }
             }
         }
     }
@@ -1205,12 +1226,17 @@ public:
 
         if (!refine_) {
             const float d = depth_.sample(fx, fy);
-            if (!checkEdges_ || d < 0.f) {
+            if (!checkEdges_) {
                 return d;
             }
             const int i = cellOf(fx * toCellX_, depth_.width);
             const int j = cellOf(fy * toCellY_, depth_.height);
             const auto row = depth_.depth[j];
+            if (d < 0.f) {
+                // A missing bilinear corner can invalidate even a sample
+                // centred on a known cell. Keep that cell's own distance.
+                return row[i] >= 0.f ? row[i] : resolveStep(i, j, r, g, b, d);
+            }
             if ((i == 0 || std::fabs(row[i-1] - d) < kStep)
                 && (i+1 == depth_.width || std::fabs(row[i+1] - d) < kStep)
                 && (j == 0 || std::fabs(depth_.depth[j-1][i] - d) < kStep)
@@ -1228,7 +1254,8 @@ public:
         const int cx = std::max(0, std::min(dw - 1, static_cast<int>(std::lround(tu))));
         const int cy = std::max(0, std::min(dh - 1, static_cast<int>(std::lround(tv))));
 
-        if (!stepped_[static_cast<size_t>(cy) * dw + cx]) {
+        const auto edge = stepped_[static_cast<size_t>(cy) * dw + cx];
+        if (!edge) {
             return depth_.sample(fx, fy);
         }
 
@@ -1266,15 +1293,95 @@ public:
         }
 
         const float d = weight > 1e-12f ? sum / weight : depth_.sample(fx, fy);
-        return d < 0.f ? d : resolveStep(cx, cy, r, g, b, d);
+        if (d < 0.f) return d;
+        bool crossing = false;
+        const float resolved = resolveStep(cx, cy, r, g, b, d, &crossing);
+        if (crossing || edge == 1) return resolved;
+        const float native = depth_.sample(fx, fy);
+        if (native < 0.f || std::fabs(resolved-native) < .005f) return resolved;
+
+        // A distant colour match must not turn a gradual transition into
+        // a cut-out. Trust edge snapping where the grid itself supports a
+        // sharp step. Across a soft ramp retain the continuous local depth.
+        const float left = depth_.sample(fx - 1.f/toCellX_, fy);
+        const float right = depth_.sample(fx + 1.f/toCellX_, fy);
+        const float top = depth_.sample(fx, fy - 1.f/toCellY_);
+        const float bottom = depth_.sample(fx, fy + 1.f/toCellY_);
+        const float step = std::max(std::fabs(left-right), std::fabs(top-bottom));
+        const float lo = std::min({left,right,top,bottom,native});
+        const float supported = rtengine::LIM01(1.f - (lo-resolved-.02f)/.12f);
+        const float local = depth_.depth[cy][cx];
+        if (std::fabs(resolved-local) < kStep && step > .65f) {
+            // Preserve a measured colour edge on its own depth plateau,
+            // even if bilinear sampling has already crossed the step.
+            return resolved;
+        }
+        const float trust = rtengine::LIM01((step-.64f) / .26f) * supported;
+        return native + trust*trust*(3.f-2.f*trust)*(resolved-native);
     }
 
 private:
-    // A smeared depth step can put a thin strip of a defocused object
-    // exactly in focus. Look for a matching colour boundary before moving
-    // pixels off that ramp. Gradual changes in depth retain their own blur.
-    float resolveStep(int cx, int cy, float r, float g, float b, float d) const
+    // Snap depth to matching image edges, then check for unsupported
+    // intermediate depths at overlaps. Both paths work in normalised
+    // depth so the cached field is reusable across aperture changes.
+    float resolveStep(int cx, int cy, float r, float g, float b, float d, bool* crossing = nullptr) const
     {
+        const float resolved = matchColour(cx, cy, r, g, b, d);
+        const float native = depth_.depth[cy][cx];
+        if (resolved < 0.f || native < 0.f || nearLimit_ <= .04f || farLimit_ >= .96f
+            || std::max(native,resolved) < nearLimit_ - .22f
+            || std::min(native,resolved) > farLimit_ + .22f) {
+            return resolved;
+        }
+
+        // A wire or glint can have neither surface's colour. Check the
+        // depth evidence independently before treating it as sharp. A
+        // steep ramp between two defocused plateaus has no focus plane
+        // of its own. A true intermediate plateau keeps its detail.
+        float strongest = 0.f, result = resolved;
+        for (int axis = 0; axis < 2; ++axis) {
+            const int dx = axis == 0, dy = axis == 1;
+            const int pos = dx ? cx : cy;
+            const int last = (dx ? depth_.width : depth_.height) - 1;
+            if (pos < 3 || last - pos < 3) continue;
+            const auto z = [&](int i) { return depth_.depth[cy+dy*i][cx+dx*i]; };
+            if (z(-1) < 0.f || z(1) < 0.f) continue;
+            const float slope = z(2) - z(-2);
+            if (std::fabs(slope) < .10f || std::fabs(slope) <= strongest
+                || std::fabs(z(1)-z(-1)) < .035f || (z(1)-z(-1))*slope <= 0.f) continue;
+            const auto plateau = [&](int sign, int room) {
+                // A single pair may coincide in a noisy ramp. Check that
+                // the next cell agrees before accepting the surface.
+                for (int i = 2; i <= std::min(10, room-2); ++i) {
+                    const float a = z(sign*i), b = z(sign*(i+1)), c = z(sign*(i+2));
+                    const float low = std::min({a,b,c}), high = std::max({a,b,c});
+                    if (low < 0.f) break;
+                    if (high - low < .045f) return a + b + c - low - high;
+                }
+                return -1.f;
+            };
+            const float left = plateau(-1, pos), right = plateau(1, last-pos);
+            const float lo = std::min(left,right), hi = std::max(left,right);
+            if (lo < 0.f || lo > nearLimit_ - .06f || hi < farLimit_ + .06f
+                || (right-left)*slope <= 0.f || std::fabs(slope) < .18f*(hi-lo)) continue;
+            if (crossing) *crossing = true;
+            strongest = std::fabs(slope);
+            // Use the guided estimate here. A glint can match the
+            // opposite surface when compared to just two colours.
+            result = d < .5f*(lo+hi) ? lo : hi;
+        }
+        return result;
+    }
+
+    float matchColour(int cx, int cy, float r, float g, float b, float d) const
+    {
+        struct Colour {
+            float r, g, b;
+            float distance2(const Colour& p) const {
+                return (r-p.r)*(r-p.r) + (g-p.g)*(g-p.g) + (b-p.b)*(b-p.b);
+            }
+        };
+        const Colour pixel{r, g, b};
         float best = 0.f, target = d;
         for (int axis = 0; axis < 2; ++axis) {
             const int dx = axis == 0, dy = axis == 1;
@@ -1284,8 +1391,60 @@ private:
             if (pos < 2 || pos + 2 > last || z(-2) < 0.f || z(2) < 0.f) {
                 continue;
             }
+            // Average neighbouring colours to avoid classifying single
+            // noise samples as a different surface.
+            const auto colour = [&](int t, Colour& out) {
+                const int x = int(std::floor(((cx+dx*t+.5)/toCellX_-originX_)/scale_));
+                const int y = int(std::floor(((cy+dy*t+.5)/toCellY_-originY_)/scale_));
+                if (x < 0 || y < 0 || x >= src_.getWidth() || y >= src_.getHeight()) return false;
+                const int sign = t < 0 ? -1 : 1;
+                const int x2 = std::max(0, std::min(src_.getWidth()-1, x + dx*sign));
+                const int y2 = std::max(0, std::min(src_.getHeight()-1, y + dy*sign));
+                out = { .5f * (src_.r(y)[x] + src_.r(y2)[x2]),
+                        .5f * (src_.g(y)[x] + src_.g(y2)[x2]),
+                        .5f * (src_.b(y)[x] + src_.b(y2)[x2]) };
+                return true;
+            };
+
+            // A narrow foreground ridge can peak between two map cells.
+            // Intersect its flanks only when their slopes agree. A genuine
+            // flat surface or an isolated sample has no second rising flank.
+            const auto surface = [&](int t) {
+                const float v = z(t);
+                if (!refine_ || pos+t < 2 || pos+t+2 > last) return v;
+                const float l = z(t-1) - v, h = z(t+1) - v;
+                if (l < 0.f || h < 0.f) return v;
+                const float rise = std::max(l,h), offset = std::min(l,h);
+                if (rise < .045f || rise > .35f) return v;
+                const float opposite = z(t + (l < h ? -2 : 2)) - v - offset;
+                if (opposite < .7f*rise || opposite > 1.3f*rise) return v;
+                return std::max(0.f, v - .5f*(rise-offset));
+            };
+            if (refine_ && std::fabs(d-z(0)) < .06f && z(0) < nearLimit_) {
+                const float peak = surface(0);
+                if (peak < z(0)) return peak;
+            }
             const float step = z(2) - z(-2);
-            if (std::fabs(step) < .045f) continue;
+            if (std::fabs(step) < .045f) {
+                // A one- or two-cell dropout can expose the sharp original
+                // through an otherwise blurred surface. Require matching
+                // plateaus on both sides, including colour, to retain wires.
+                const float middle = .5f * (z(-2) + z(2));
+                if (std::fabs(z(0)-middle) > .12f && pos >= 3 && pos+3 <= last
+                    && std::fabs(z(-3)-middle) < .03f && std::fabs(z(3)-middle) < .03f
+                    && (std::fabs(z(-1)-middle) < .03f || std::fabs(z(1)-middle) < .03f)) {
+                    Colour p, q;
+                    if (colour(-2, p) && colour(2, q)) {
+                        const float energy = p.distance2({}) + q.distance2({});
+                        if (p.distance2(q) < .02f * energy
+                            && std::max(pixel.distance2(p), pixel.distance2(q)) < .085f * energy) {
+                            return middle;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (d < 0.f || best >= 1.f) continue;
 
             // Find each end independently. A symmetric search can jump
             // right across a twig before reaching the other plateau. Stop
@@ -1296,45 +1455,66 @@ private:
                     const int t = sign*i;
                     const float a = z(t), next = z(t+sign);
                     if (a < 0.f || next < 0.f) return 0;
-                    if (std::fabs(a-next) < .022f || (next-a)*sign*step < 0.f) {
-                        return t;
+                    if ((next-a)*sign*step < 0.f) return t;
+                    if (std::fabs(a-next) < .022f) {
+                        // Prefer the settled side of a fractional final step.
+                        return t + sign;
                     }
                 }
                 return 0;
             };
             const int left = endpoint(-1, pos), right = endpoint(1, last-pos);
             if (!left || !right) continue;
-            const float a = z(left), c = z(right);
+            const float a = surface(left), c = surface(right);
             const float range = std::fabs(a-c);
             if (range < .10f || (c-a)*step <= 0.f || std::fabs(step) < .18f*range
                 || d < std::min(a,c)-.025f || d > std::max(a,c)+.025f) {
                 continue;
             }
 
-            // Average neighbouring colours to avoid classifying single
-            // noise samples as a different surface.
-            const auto distance = [&](int t) {
-                const int x = int(std::floor(((cx+dx*t+.5)/toCellX_-originX_)/scale_));
-                const int y = int(std::floor(((cy+dy*t+.5)/toCellY_-originY_)/scale_));
-                if (x < 0 || y < 0 || x >= src_.getWidth() || y >= src_.getHeight()) return -1.f;
-                const int sign = t < 0 ? -1 : 1;
-                const int x2 = std::max(0, std::min(src_.getWidth()-1, x + dx*sign));
-                const int y2 = std::max(0, std::min(src_.getHeight()-1, y + dy*sign));
-                const float dr = r - .5f * (src_.r(y)[x] + src_.r(y2)[x2]);
-                const float dg = g - .5f * (src_.g(y)[x] + src_.g(y2)[x2]);
-                const float db = b - .5f * (src_.b(y)[x] + src_.b(y2)[x2]);
-                return dr*dr + dg*dg + db*db;
-            };
-            const float da = distance(left), dc = distance(right);
+            Colour p, q;
+            if (!colour(left, p) || !colour(right, q)) continue;
+            const float da = pixel.distance2(p), dc = pixel.distance2(q);
             const float close = std::min(da,dc), far = std::max(da,dc);
-            if (close < 0.f || far*invWhite_*invWhite_ < .00001f) continue;
+            if (far*invWhite_*invWhite_ < .00001f) continue;
+
+            // A pixel on an antialiased silhouette can be a mixture of
+            // both endpoint colours. Interpolating their depths invents
+            // a third surface that can land exactly on the focus plane.
+            // Test the residual perpendicular to the segment in linear RGB.
+            const float span = p.distance2(q);
+            // A soft optical edge can extend into the first flat depth
+            // cells of the background. Check the two-cell slope and
+            // require the colour on both sides of this pixel to progress
+            // towards the opposite surface, so a thin detail survives.
+            bool shoulder = false;
+            if (refine_ && std::min(a,c) < nearLimit_-.15f && std::max(a,c) >= nearLimit_
+                && std::fabs(step) > .25f && z(0) > .5f*(a+c)) {
+                Colour l, h;
+                if (colour(-1,l) && colour(1,h)) {
+                    const float progress = l.distance2(q) - h.distance2(q);
+                    shoulder = progress > .05f*span && l.distance2(p) <= da+.05f*span
+                        && h.distance2(q) <= dc+.05f*span;
+                }
+            }
+            if (span * invWhite_ * invWhite_ > .0001f && range > .15f
+                && (shoulder || ((z(0)-z(-1))*step > 0.f && (z(1)-z(0))*step > 0.f))) {
+                const float t = .5f * (span + da - dc) / span;
+                if (t > 0.f && t < 1.f && da - t*t*span < .025f * span) {
+                    // A mixed pixel still contains foreground light. If it
+                    // seeds the sharp background, its original outline is
+                    // visible again underneath the blurred foreground.
+                    const float foreground = a < c ? 1.f - t : t;
+                    const float threshold = std::min(a,c) < nearLimit_ ? .08f : .5f;
+                    return foreground > threshold ? std::min(a,c) : std::max(a,c);
+                }
+            }
             const float confidence = rtengine::LIM01(1.35f - 5.f * close / far)
                 * rtengine::LIM01((range-.10f)*5.f);
             if (confidence > best) {
                 best = confidence;
                 target = da < dc ? a : c;
             }
-            if (best >= 1.f) return target;
         }
         return d + best * (target-d);
     }
@@ -1364,6 +1544,8 @@ private:
     double toCellX_;
     double toCellY_;
     float invWhite_;
+    float nearLimit_;   // normalised depth of the near edge of the focus range
+    float farLimit_;
     bool checkEdges_ = false;
     bool refine_ = false;
     std::vector<float> guide_;
@@ -1460,7 +1642,10 @@ void extendBackground(const LayerFrame& f, float radius)
             }
         }
     }
-    for (int pitch = 4; pitch < 2 * radius; pitch *= 2) {
+    // Pulling the next coarser level down also expands its support on
+    // each side. A level wider than the pupil can carry bright sky deep
+    // inside an opaque foreground, exposing seams between radius layers.
+    for (int pitch = 4; 2 * pitch <= radius; pitch *= 2) {
         const auto& prev = pyramid.back();
         if (prev.w == 1 && prev.h == 1) break;
         Level next((prev.w+1)/2, (prev.h+1)/2);
@@ -1491,7 +1676,9 @@ void extendBackground(const LayerFrame& f, float radius)
             if (f.coc[i] >= -.5f) continue;
             const auto a = filled.sample(x*.25f-.375f, y*.25f-.375f);
             if (a.w <= 0.f) continue;
-            const float blend = std::min(1.f, -f.coc[i]-.5f) * std::min(1.f, 16.f*a.w);
+            // A base cell represents 16 pixels. One stray background
+            // sample must not supply a whole patch under the foreground.
+            const float blend = std::min(1.f, -f.coc[i]-.5f) * std::min(1.f, .25f*a.w);
             float* out = f.out + i*3;
             out[0] += blend * (a.r/a.w-out[0]);
             out[1] += blend * (a.g/a.w-out[1]);
@@ -1500,11 +1687,530 @@ void extendBackground(const LayerFrame& f, float radius)
     }
 }
 
+// A sloping foreground can cross two radius layers in one pupil.
+// Neither layer is opaque at the crossing, even when every ray hits
+// the same surface. For small discs, a 4x4 background grid cannot tell
+// that case from a silhouette. Look for exposed background at the
+// actual pixel spacing. Only continue the foreground where it hides
+// the entire background, including the rim of the aperture.
+void resolveNearRamp(const LayerFrame& f)
+{
+    constexpr int limit = 6;
+    float distances[limit+1][limit+1];
+    for (int v = 0; v <= limit; ++v) {
+        for (int u = 0; u <= limit; ++u) {
+            distances[v][u] = std::sqrt(float(u*u+v*v));
+        }
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < f.H; ++y) {
+        for (int x = 0; x < f.W; ++x) {
+            const size_t i = size_t(y)*f.W+x;
+            const float radius = -f.coc[i];
+            if (radius <= .5f || radius >= limit) continue;
+            const int reach = int(radius+1.f);
+            float back[3] = {}, front[3] = {}, support = 0.f, samples = 0.f;
+            for (int v = std::max(0,y-reach); v <= std::min(f.H-1,y+reach); ++v) {
+                for (int u = std::max(0,x-reach); u <= std::min(f.W-1,x+reach); ++u) {
+                    const float d = distances[std::abs(v-y)][std::abs(u-x)];
+                    if (d >= radius+1.f) continue;
+                    const size_t j = size_t(v)*f.W+u;
+                    if (f.coc[j] >= -.5f) {
+                        // Read only pixels left untouched by this pass.
+                        const float t = radius+1.f-d;
+                        for (int k = 0; k < 3; ++k) back[k] += t*t*f.out[3*j+k];
+                        support += t*t;
+                    } else {
+                        const float t = rtengine::LIM01(radius+.5f-d);
+                        front[0] += t*f.src->r(v)[u];
+                        front[1] += t*f.src->g(v)[u];
+                        front[2] += t*f.src->b(v)[u];
+                        samples += t;
+                    }
+                }
+            }
+            const float mix = rtengine::LIM01((radius-.5f)*2.f)*rtengine::LIM01((limit-radius)*.5f);
+            // The centre always contributes to samples. A quarter of
+            // one background sample suffices for a full continuation.
+            const float fill = rtengine::LIM01(1.f-4.f*support)/samples;
+            const float norm = 1.f/std::max(.25f,support);
+            for (int k = 0; k < 3; ++k) {
+                float& out = f.out[3*i+k];
+                out += mix*(front[k]*fill + back[k]*norm - out);
+            }
+        }
+    }
+}
+
+// A rapidly changing radius can leave a narrow band with almost no
+// samples in its layer. A 1-2px aperture must not show light gathered
+// tens of pixels away by the fallback. Reconstruct these small discs
+// locally before the foreground is composited over them.
+void resolveFocalRamp(const LayerFrame& f)
+{
+    const int w = f.W;
+    constexpr int maxDisc = 8;
+    float distances[maxDisc+1][maxDisc+1];
+    for (int dy = 0; dy <= maxDisc; ++dy) {
+        for (int dx = 0; dx <= maxDisc; ++dx) {
+            distances[dy][dx] = std::sqrt(float(dx*dx+dy*dy));
+        }
+    }
+    // A steep full-resolution depth edge can grow by several pixels
+    // of radius per sample. Scale the handoff with image size.
+    const float limit = rtengine::LIM(float(.004 * std::hypot(f.fullW, f.fullH) / f.scale), 9.f, 26.f);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 1; y < f.H-1; ++y) {
+        for (int x = 1; x < w-1; ++x) {
+            const size_t i = size_t(y)*w+x;
+            const float radius = f.coc[i];
+            if (radius <= 0.f || radius >= limit) continue;
+            // The interpolated depth is continuous, but its derivative can
+            // jump at a cell boundary. Average the blend with a tent filter
+            // along each axis, so one steep sample cannot switch the
+            // entire reconstruction on or off and draw a one-pixel line.
+            const float* p = &f.coc[i];
+            const auto support = [&](int stride, int half) {
+                float sum = 0.f;
+                for (int j = -half; j <= half; ++j) {
+                    const float d = std::fabs(p[(j+1)*stride]-p[(j-1)*stride]);
+                    sum += (half+1-std::abs(j))*rtengine::LIM01((d-.5f)/1.5f);
+                }
+                return sum / ((half+1)*(half+1));
+            };
+            const float blend = std::max(support(1, std::min({4, x-1, w-2-x})),
+                                         support(w, std::min({4, y-1, f.H-2-y})));
+            if (blend <= 0.f) continue;
+            const float fade = rtengine::LIM01((limit-radius)/(limit-2.f));
+            const float weight = blend * fade*fade*(3.f-2.f*fade);
+            // Keep widening the local disc through the transition. A
+            // fixed four-pixel sample can leave dark detail on a radius
+            // that has already grown to ten pixels or more.
+            // Ease into wider support so that a steep change across the
+            // first few pixels does not pull in the distant layer at once.
+            const float disc = std::min(radius, rtengine::LIM(radius*(2.f/3.f), 4.f, float(maxDisc)));
+            const int reach = int(disc+.5f);
+            float r = 0.f, g = 0.f, b = 0.f, sum = 0.f;
+            for (int v = std::max(y-reach,0); v <= std::min(y+reach,f.H-1); ++v) {
+                for (int u = std::max(x-reach,0); u <= std::min(x+reach,w-1); ++u) {
+                    if (f.coc[size_t(v)*w+u] <= 0.f) continue;
+                    const float d = distances[std::abs(v-y)][std::abs(u-x)];
+                    const float t = rtengine::LIM01(disc+.5f-d);
+                    r += t*f.src->r(v)[u];
+                    g += t*f.src->g(v)[u];
+                    b += t*f.src->b(v)[u];
+                    sum += t;
+                }
+            }
+            float* out = f.out + 3*i;
+            out[0] += weight * (r/sum - out[0]);
+            out[1] += weight * (g/sum - out[1]);
+            out[2] += weight * (b/sum - out[2]);
+        }
+    }
+}
+
+// A sharp subject can cover part of a background pixel even before
+// applying the lens. Keep its light while replacing the background
+// contribution with light from the same surface beyond the depth ramp.
+struct EdgeRGB {
+    float r, g, b;
+
+    EdgeRGB operator+(const EdgeRGB& p) const { return {r+p.r, g+p.g, b+p.b}; }
+    EdgeRGB operator*(float k) const { return {r*k, g*k, b*k}; }
+    float luma() const { return .25f*(r+2.f*g+b); }
+    EdgeRGB operator-(const EdgeRGB& p) const { return {r-p.r, g-p.g, b-p.b}; }
+    float dot(const EdgeRGB& p) const { return r*p.r + g*p.g + b*p.b; }
+    float norm2() const { return dot(*this); }
+};
+
+// One record per scanline crossing, including the fractional coverage
+// only within one depth cell either side of the detected colour edge.
+struct FocusContour {
+    static constexpr int maxCell = 12;
+    int x, y, dx, dy, edge;
+    float confidence;
+    EdgeRGB foreground, background;
+    float coverage[2*maxCell];
+    float behind[3];
+};
+
+struct FocusRamp {
+    int x, dx, dy;
+    float slope, strength, inset, antialias, spread;
+    bool normalX;
+};
+
+struct FocusContours {
+    std::vector<std::vector<FocusRamp>> ramps;
+    int cell = 0;
+    std::vector<std::vector<FocusContour>> rows;
+};
+
+// Follow each smooth depth ramp out of focus once, along the dominant
+// axis of the step. Estimate coverage from the actual picture, in linear
+// light. A wire, a continuous plane or a blurred foreground does not
+// have the two sustained surfaces needed here.
+void alignFocusContours(const Imagefloat& src, const std::vector<float>& coc, float maxRadius,
+                        float cellSize, FocusContours& contours)
+{
+    const int w = src.getWidth(), h = src.getHeight();
+    const int cell = std::min(int(FocusContour::maxCell), int(cellSize + .5f));
+    const int margin = 6*cell + 2;
+    if (cell < 2 || w <= 2*margin || h <= 2*margin) return;
+
+    contours.cell = cell;
+    contours.rows.resize(h);
+    contours.ramps.resize(h);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = margin; y < h-margin; ++y) {
+        for (int x = margin; x < w-margin; ++x) {
+            const float* p = &coc[size_t(y)*w+x];
+            if (*p > 0.f || *p < -.045f*maxRadius || (p[1] <= 0.f && p[-1] <= 0.f && p[w] <= 0.f && p[-w] <= 0.f)) continue;
+
+            const int n = 2*cell;
+            // At an inside corner both scan directions can enter the
+            // background. Keep both footprints, otherwise a wedge between
+            // their endpoints gets no feathering when the normal turns.
+            const float gx = p[cell] - p[-cell], gy = p[cell*w] - p[-cell*w];
+            const int sx = gx > 0.f ? 1 : -1, sy = gy > 0.f ? 1 : -1;
+            const bool normalX = std::fabs(gx) >= std::fabs(gy);
+            const auto addRamp = [&](int dx, int dy) {
+                const int stride = dx + dy*w;
+                const auto z = [&](int t) { return p[t*stride]; };
+                // A single near sample can interrupt the last focused
+                // pixels of a sloping surface. Follow the tangent through
+                // that gap, but never label it as a sharp colour boundary.
+                if (*p < 0.f && z(-1) != 0.f) return false;
+                if (z(1) <= 0.f || z(1) > .12f*maxRadius || z(-cell) > 0.f || z(-n) > 0.f
+                    || std::min(z(-cell),z(-n)) < -.045f*maxRadius) return false;
+                // A ramp may start gradually, then steepen in the next
+                // depth cell. Fade the strip in across shallow starts so
+                // adjacent scanlines do not leave gaps in a curved rim.
+                const float rise = std::min(z(cell)/.018f, z(n)/.055f) / maxRadius;
+                const float onset = rtengine::LIM01((rise-.35f)*3.f);
+                if (onset <= 0.f) return false;
+                const float far = std::min(z(4*cell), z(5*cell));
+                if (z(6*cell) < .8f*far || far < std::max(4.f, .15f*maxRadius)
+                    || far < .8f*z(n) || z(3*cell) < .8f*z(n)) return false;
+                // Use the same tangent for both footprints. Changing the
+                // tangent with the scan axis creates a sawtooth at bends.
+                const float slope = normalX ? -gy/gx : -gx/gy;
+                // A focus band can be an interpolation between two
+                // out-of-focus surfaces. Continue the near pupil only
+                // when at least two interior cells support its radius.
+                const float a = -z(-cell), b = -z(-n), c = -z(-3*cell);
+                const float pupil = std::max(std::min(a,b), std::min(std::max(a,b),c));
+                const float spread = rtengine::LIM(pupil, 0.f, std::min(4.f,.75f*cell));
+                const float inset = (.5f + .5f*rtengine::LIM01(a)) * (1.f-rtengine::LIM01(.5f*spread));
+                const float antialias = .25f*rtengine::LIM01((z(cell)/maxRadius-.10f)*5.f);
+                contours.ramps[y].push_back({x,dx,dy,slope,onset*rtengine::LIM01((far-4.f)/3.f),
+                                            inset,antialias,spread,normalX});
+                return *p == 0.f && z(cell) >= .025f*maxRadius && z(n) >= .10f*maxRadius;
+            };
+            // Only the stronger crossing can set the foreground coverage.
+            const bool acrossX = addRamp(sx,0);
+            const bool acrossY = addRamp(0,sy);
+            if (!acrossX && !acrossY) continue;
+            const bool horizontal = acrossX && (!acrossY || normalX);
+            const int dx = horizontal ? sx : 0, dy = horizontal ? 0 : sy;
+            const auto rgb = [&](int t, int side = 0) -> EdgeRGB {
+                const int i = x+t*dx+side*dy, j = y+t*dy+side*dx;
+                return {src.r(j)[i], src.g(j)[i], src.b(j)[i]};
+            };
+            // Find the strongest coherent colour step within the ramp.
+            // Reject texture at either end and prefer the closest match.
+            float best = 0.f;
+            int edge = 0;
+            for (int t = -cell; t <= n; ++t) {
+                const auto a = rgb(t-cell), b = rgb(t+cell);
+                const auto delta = b-a;
+                const float contrast = delta.norm2();
+                if (contrast < .4f*(a.norm2()+b.norm2()) + 1e-5f*65535.f*65535.f) continue;
+                const float noise = (a-rgb(t-cell-2)).norm2() + (b-rgb(t+cell+2)).norm2();
+                if (noise > .09f*contrast) continue;
+                const int half = std::max(1,cell/2);
+                const float slope = (rgb(t+half)-rgb(t-half)).dot(delta);
+                if (slope < .25f*contrast) continue;
+                const float score = (slope - 2.f*noise) / (1.f + float(t*t)/(n*n));
+                if (score > best) {
+                    best = score;
+                    edge = t;
+                }
+            }
+            if (best <= 0.f) continue;
+            const auto a = rgb(edge-cell), b = rgb(edge+cell);
+            const auto delta = b-a;
+            const float inv = 1.f / delta.norm2();
+
+            // Check neighbouring profiles along the contour. Isolated
+            // glints, colour reversals and texture lack this support.
+            float support = 0.f;
+            const int side = std::max(2, cell/2);
+            for (int j = -side; j <= side; ++j) {
+                const float error = ((rgb(edge-cell,j)-a).norm2() + (rgb(edge+cell,j)-b).norm2())*inv;
+                support += rtengine::LIM01(1.f-4.f*error);
+            }
+            float confidence = rtengine::LIM01((support/(2*side+1)-.3f)*4.f);
+            // A bright rim followed by a different background is a third
+            // surface. Never extend the colour of that rim across the ramp.
+            for (int t = edge+cell; t <= 5*cell && confidence > 0.f; t += std::max(1,cell/2)) {
+                confidence = std::min(confidence, rtengine::LIM01(1.2f-12.f*(rgb(t)-b).norm2()*inv));
+            }
+            // Weak edges are ambiguous. Fade out instead of moving a
+            // continuous light gradient onto a guessed silhouette.
+            confidence *= rtengine::LIM01((delta.norm2()/(a.norm2()+b.norm2())-.4f)*3.f);
+            FocusContour run{x,y,dx,dy,edge,0.f,a,b,{},{}};
+            float last = 0.f;
+            for (int t = edge-cell; t < edge+cell && confidence > 0.f; ++t) {
+                const auto colour = rgb(t)-a;
+                const float u = rtengine::LIM01(colour.dot(delta)*inv);
+                const float residual = (colour-EdgeRGB{u*delta.r,u*delta.g,u*delta.b}).norm2()*inv;
+                confidence = std::min(confidence, rtengine::LIM01(1.2f-12.f*residual));
+                confidence = std::min(confidence, rtengine::LIM01(1.4f-6.f*(last-u)));
+                last = std::max(last,u);
+                run.coverage[t-edge+cell] = u;
+            }
+            if (confidence > 0.f) {
+                run.confidence = confidence;
+                contours.rows[y].push_back(run);
+            }
+        }
+    }
+}
+
+// When the background is textured or changes brightness, there may be
+// no reliable luminance step. A mixture of the two surfaces still has
+// a green/luminance ratio between their ratios. Correct only a small
+// excursion outside that interval, preserving luminance and red-blue
+// contrast. Strongly coloured details have their own chromaticity.
+void limitRampTint(const EdgeRGB& front, const EdgeRGB& back, float* strip, int length)
+{
+    if (std::min(front.luma(), back.luma()) <= 0.f) return;
+    const EdgeRGB a = front*(1.f/front.luma()), b = back*(1.f/back.luma());
+    const float low = std::min(a.g, b.g), high = std::max(a.g, b.g);
+    const float neutral = rtengine::LIM01((.09f-std::max(1.f-low, high-1.f))*30.f);
+    if (neutral <= 0.f) return;
+
+    // If the surfaces differ in warmth, the unaffected red-blue
+    // contrast estimates their mixture even across a brightness reversal.
+    const float warmth = a.r-a.b;
+    const float span = b.r-b.b-warmth;
+    const float slope = (b.g-a.g)*span / (span*span + .01f);
+    for (int i = 0; i < length; ++i) {
+        float* v = strip+3*i;
+        const EdgeRGB p{v[0],v[1],v[2]};
+        const float y = p.luma();
+        if (y <= 0.f) continue;
+        const float excess = p.g - rtengine::LIM(p.g, low*y, high*y);
+        if (excess == 0.f) continue;
+        const float deviation = std::fabs(excess)/y;
+        const float amount = neutral * rtengine::LIM01(60.f*deviation)
+            * rtengine::LIM01((.14f-deviation)*20.f)
+            * rtengine::LIM01((.6f-std::fabs(p.r-p.b)/y)*5.f);
+        const float target = rtengine::LIM(a.g*y + slope*(p.r-p.b-warmth*y), low*y, high*y);
+        const float correction = .9f * amount * (p.g-target);
+        v[0] += correction;
+        v[1] -= correction;
+        v[2] += correction;
+    }
+}
+
+// In an antialiased transition between two nearly uniform surfaces,
+// intermediate light is a mixture of the two colours. A narrow colour
+// excursion outside that line can leave a coloured keyline even after
+// the luminance edge is smooth. Use the two rendered surfaces to bound
+// that excursion, without forcing a hue onto textured or saturated edges.
+template<class Channel>
+void refineRampColour(const FocusRamp& m, int y, int cell, float* strip, const Channel& channel)
+{
+    const auto sample = [&](int t) -> EdgeRGB {
+        const int x = m.x+t*m.dx, v = y+t*m.dy;
+        return {channel(x,v,0),channel(x,v,1),channel(x,v,2)};
+    };
+    const EdgeRGB front = sample(-2*cell), back = sample(4*cell);
+    limitRampTint(front, sample(3*cell), strip, 5*cell);
+    const float nearY = front.luma(), farY = back.luma();
+    const float span = farY-nearY;
+    if (std::min(nearY,farY) <= 0.f || std::fabs(span) <= .12f*(nearY+farY)) return;
+
+    const float noise = (sample(-cell-cell/2)-front).norm2() + (sample(5*cell)-back).norm2();
+    const float hueGap = (front*(1.f/nearY) - back*(1.f/farY)).norm2();
+    const float confidence = rtengine::LIM01(1.2f-18.f*noise/(span*span))
+        * rtengine::LIM01(1.3f-20.f*hueGap)
+        * rtengine::LIM01((std::fabs(span)/(nearY+farY)-.12f)*6.f);
+    if (confidence <= 0.f) return;
+
+    for (int i = 0; i < 5*cell; ++i) {
+        float* pixel = strip+3*i;
+        const EdgeRGB p{pixel[0],pixel[1],pixel[2]};
+        const float luma = p.luma();
+        if (luma <= 0.f) continue;
+        const float t = rtengine::LIM01((luma-nearY)/span);
+        const EdgeRGB mixed = front + (back-front)*t;
+        const EdgeRGB sameY = mixed*(luma/mixed.luma());
+        // Preserve distinct third colours and substantial local detail.
+        const float deviation = (p-sameY).norm2()/(luma*luma);
+        const float amount = confidence * rtengine::LIM01(1.45f-24.f*deviation)
+            * rtengine::LIM01(1.4f-3.f*std::fabs(luma-mixed.luma())/luma);
+        // Retain luminance texture. Only pull a small overshoot back
+        // toward the endpoint when it coincides with a colour fringe.
+        const float fringe = rtengine::LIM01((deviation-.0008f)*180.f);
+        const auto fixed = p + (sameY-p)*(amount*.85f) + (mixed-sameY)*(amount*.65f*fringe);
+        pixel[0] = fixed.r;
+        pixel[1] = fixed.g;
+        pixel[2] = fixed.b;
+    }
+}
+
+// A dark background line can end partway along a soft silhouette. As
+// the background colour changes, individual scanlines start or stop
+// matching the two-surface model. Integrate light along the silhouette
+// over one depth cell to keep that decision from drawing a seam.
+// Work in linear light and taper to zero on both sides of the ramp.
+template<class Channel>
+void featherFocusRamps(const FocusContours& contours, const Channel& channel)
+{
+    const int cell = contours.cell;
+    const int length = 5*cell;
+    const int h = int(contours.ramps.size());
+    if (!cell) return;
+    // Only store the narrow strips. Finish every read before writing so
+    // horizontal and vertical edges never sample partially filtered pixels.
+    std::vector<std::vector<float>> strips(h);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; ++y) {
+        const auto& row = contours.ramps[y];
+        if (row.empty()) continue;
+        strips[y].resize(row.size()*length*3);
+        float* out = strips[y].data();
+        for (const auto& m : row) {
+            // A triangular footprint centred on the current sample. Step
+            // by whole pixels on the dominant tangent axis, interpolating
+            // the other coordinate so slanted outlines retain their shape.
+            const float norm = 1.f/((cell+1)*(cell+1));
+            for (int j = -cell; j <= cell; ++j) {
+                const float shift = j*m.slope;
+                const int base = int(std::floor(shift));
+                const float fraction = shift-base;
+                const float weight = (cell+1-std::abs(j))*norm;
+                const int x0 = m.x + (m.normalX ? base : j) - 2*cell*m.dx;
+                const int y0 = y + (m.normalX ? j : base) - 2*cell*m.dy;
+                for (int i = 0; i < length; ++i) {
+                    const int x1 = x0+i*m.dx, y1 = y0+i*m.dy;
+                    for (int c = 0; c < 3; ++c) {
+                        const float a = channel(x1,y1,c);
+                        const float b = channel(x1 + (m.normalX ? 1 : 0), y1 + (m.normalX ? 0 : 1), c);
+                        out[3*i+c] += weight*(a + fraction*(b-a));
+                    }
+                }
+            }
+            refineRampColour(m, y, cell, out, channel);
+            out += 3*length;
+        }
+    }
+    // Fill gaps with the secondary scan first. The scan closest to
+    // the normal takes precedence wherever the two footprints overlap.
+    for (bool primary : {false, true}) {
+        for (int y = 0; y < h; ++y) {
+            const float* in = strips[y].data();
+            for (const auto& m : contours.ramps[y]) {
+                const bool aligned = m.normalX == (m.dx != 0);
+                if (aligned != primary) {
+                    in += 3*length;
+                    continue;
+                }
+                // Project the circular pupil along this scanline. Its
+                // cross-section is a semicircle with a fractional rim.
+                float taps[7] = {};
+                const float r = m.spread*std::sqrt(1.f+m.slope*m.slope);
+                const int count = std::min(6,int(r+1.f));
+                for (int j = 1; j <= count; ++j) {
+                    const float t = rtengine::LIM01(1.f-j/(r+1.f));
+                    taps[j] = std::sqrt(t*(2.f-t));
+                }
+                for (int i = 1; i < length-1; ++i) {
+                    const float t = rtengine::LIM01(std::min(float(i)-m.inset*cell, .5f*(length-i))/cell);
+                    const float weight = m.strength*t*t*(3.f-2.f*t);
+                    const int x1 = m.x+(i-2*cell)*m.dx, y1 = y+(i-2*cell)*m.dy;
+                    for (int c = 0; c < 3; ++c) {
+                        float& v = channel(x1,y1,c);
+                        const float* p = in+3*i+c;
+                        float light = p[0] + m.antialias*((p[-3]-p[0])+(p[3]-p[0]));
+                        if (m.spread > 0.f) {
+                            const int reach = std::min({count,i,length-1-i});
+                            float sum = p[0], area = 1.f;
+                            for (int j = 1; j <= reach; ++j) {
+                                sum += taps[j]*(p[-3*j]+p[3*j]);
+                                area += 2.f*taps[j];
+                            }
+                            light += rtengine::LIM01(m.spread)*(sum/area-light);
+                        }
+                        v += weight*(light-v);
+                    }
+                }
+                in += 3*length;
+            }
+        }
+    }
+}
+
+template<class Channel>
+void applyFocusContours(FocusContours& contours, const Channel& channel)
+{
+    const int cell = contours.cell;
+    const int ref = 5*cell;
+    // Read the rendered background before any corrections. Crossing
+    // profiles at a corner must never feed each other.
+    for (auto& row : contours.rows) {
+        for (auto& m : row) {
+            for (int c = 0; c < 3; ++c) {
+                m.behind[c] = channel(m.x+ref*m.dx,m.y+ref*m.dy,c);
+            }
+            // Only borrow light from a stable blur. Leave a real gradient
+            // behind the subject alone, as well as already-correct colours.
+            const EdgeRGB far{m.behind[0], m.behind[1], m.behind[2]};
+            const EdgeRGB outer{channel(m.x+6*cell*m.dx,m.y+6*cell*m.dy,0),
+                                channel(m.x+6*cell*m.dx,m.y+6*cell*m.dy,1),
+                                channel(m.x+6*cell*m.dx,m.y+6*cell*m.dy,2)};
+            const float inv = 1.f/(m.background-m.foreground).norm2();
+            m.confidence *= rtengine::LIM01(1.5f-35.f*(far-outer).norm2()*inv);
+            m.confidence *= rtengine::LIM01(((far-m.background).norm2()*inv-.0025f)*80.f);
+        }
+    }
+    for (const auto& row : contours.rows) {
+        for (const auto& m : row) {
+            if (m.confidence <= 0.f) continue;
+            const float colour[] = {m.foreground.r, m.foreground.g, m.foreground.b};
+            for (int t = m.edge-cell; t < ref; ++t) {
+                const float bg = t < m.edge+cell ? m.coverage[t-m.edge+cell] : 1.f;
+                if (bg < .015f) continue;
+                const float fade = rtengine::LIM01(float(ref-t)/(3*cell));
+                const float weight = m.confidence*fade*fade*(3.f-2.f*fade);
+                for (int c = 0; c < 3; ++c) {
+                    float& value = channel(m.x+t*m.dx,m.y+t*m.dy,c);
+                    const float mixed = colour[c] + bg*(m.behind[c]-colour[c]);
+                    value += weight*(mixed-value);
+                }
+            }
+        }
+    }
+}
+
 bool compositeDepth(const Imagefloat* src, Imagefloat* dst, const LensBlurParams& params,
                     const lenscharacter::Traits& traits, double fullW, double fullH,
                     int originX, int originY, double s, const std::vector<float>& coc,
                     float nearest, float farthest, const std::function<bool()>& superseded,
-                    float* frontPixels = nullptr, const NearSample* nearSamples = nullptr)
+                    float* frontPixels = nullptr, const NearSample* nearSamples = nullptr,
+                    FocusContours* contours = nullptr)
 {
     const int W = src->getWidth(), H = src->getHeight();
     const double diagonal = std::sqrt(fullW * fullW + fullH * fullH);
@@ -1587,8 +2293,19 @@ bool compositeDepth(const Imagefloat* src, Imagefloat* dst, const LensBlurParams
         layer.below = layer.first ? layer.centre : centres[k - 1];
         layer.above = layer.last ? layer.centre : centres[k + 1];
         compositeLayer(frame, layer, false);
-        if (layer.centre == 0.f && nearest < -3.f && farthest >= -.5f && params.focusMode != 1) {
-            extendBackground(frame, -nearest);
+        if (layer.centre == 0.f && farthest > 8.f && !nearSamples && params.focusMode != 1) {
+            resolveFocalRamp(frame);
+        }
+        if (layer.centre == 0.f && contours && nearest <= -.5f) {
+            applyFocusContours(*contours, [&](int x, int y, int c) -> float& {
+                return out[3*(size_t(y)*W+x)+c];
+            });
+        }
+        if (layer.centre == 0.f && nearest < -.5f && params.focusMode != 1) {
+            if (nearest < -4.f && farthest >= -.5f) {
+                extendBackground(frame, -nearest);
+            }
+            resolveNearRamp(frame);
         }
     }
 
@@ -1623,6 +2340,15 @@ bool compositeDepth(const Imagefloat* src, Imagefloat* dst, const LensBlurParams
         }
     }
 
+    if (contours) {
+        const auto channel = [&](int x, int y, int c) -> float& {
+            return c == 0 ? dst->r(y)[x] : (c == 1 ? dst->g(y)[x] : dst->b(y)[x]);
+        };
+        if (keepSharp) applyFocusContours(*contours, channel);
+        // The tangent can cross back onto the foreground. Wait until
+        // it covers the underpainting before sampling along the edge.
+        featherFocusRamps(*contours, channel);
+    }
     focusGlow(dst, traits.glow, diagonal / s);
     return true;
 }
@@ -1639,10 +2365,17 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
     const double fullH = fh > 0 ? fh : H * s;
 
     const lenscharacter::Character *lens = lenscharacter::find(params.lens.raw());
-    const lenscharacter::Traits traits = lens
+    const auto shape = lenscharacter::shapeName(params.shape.raw());
+    lenscharacter::Traits traits = lens
         ? lenscharacter::traitsOf(*lens, params.aperture)
-        : lenscharacter::genericTraits(bladeCount(params.shape), params.cateye / 100.0, params.aperture,
+        : lenscharacter::genericTraits(bladeCount(shape), params.cateye / 100.0, params.aperture,
                                        params.glow / 100.0);
+    if (lens && lenscharacter::overridesIris(params.shape.raw())) {
+        // The focal length, cat eye, edge profile and other lens traits
+        // still belong to the preset, including for an explicit circle.
+        traits.blades = bladeCount(shape);
+        traits.roundness = traits.blades ? 0.f : 1.f;
+    }
     const bool plane = params.focusMode == 1;
     const double diagonal = std::sqrt(fullW * fullW + fullH * fullH);
 
@@ -1697,11 +2430,13 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
     if (field && !reuse) {
         field->resize(size_t(W) * H);
     }
+    const float tolerance = lenscharacter::toleranceOf(params.range);
     if (!plane && !reuse) {
-        reader.reset(new DepthReader(*depth, *src, fullW, fullH, originX, originY, s, white, !noRefine));
+        const float span = std::max(1e-6f, 1.f - depth->farRatio);
+        reader.reset(new DepthReader(*depth, *src, fullW, fullH, originX, originY, s, white, !noRefine,
+                                     (1.f - uFocus - tolerance) / span, (1.f - uFocus + tolerance) / span));
     }
 
-    const float tolerance = lenscharacter::toleranceOf(params.range);
     std::vector<float> coc(static_cast<size_t>(W) * H);
     float nearest = 0.f;
     float farthest = 0.f;
@@ -1742,13 +2477,22 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
         }
     }
 
+    // Geometry is independent of amount. Keep the cached field intact
+    // and estimate coverage only for contours visible at this aperture.
+    FocusContours contours;
+    if (!plane && !noRefine && farthest > 4.f) {
+        if (superseded && superseded()) return false;
+        alignFocusContours(*src, coc, maxRadius, float(fullW / (s * depth->width)), contours);
+        if (superseded && superseded()) return false;
+    }
+
     // Keep the signed focus field at crop resolution. Bound only the
     // multi-layer compositor, in scene-linear light, during fit-view edits.
     const int step = provisional ? std::min(6, int(std::ceil(std::sqrt(double(W) * H / 320000.0)))) : 1;
     provisional = step > 1;
     if (!provisional) {
         return compositeDepth(src, dst, params, traits, fullW, fullH, originX, originY, s,
-                              coc, nearest, farthest, superseded);
+                              coc, nearest, farthest, superseded, nullptr, nullptr, &contours);
     }
     const int w = (W + step - 1) / step, h = (H + step - 1) / step;
     Imagefloat small(w, h), blurred(w, h);
@@ -1848,6 +2592,11 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
             dst->b(y)[x] = sample(src->b(y)[x], blurred.b(y0), blurred.b(y1), 2);
         }
     }
+    const auto channel = [&](int x, int y, int c) -> float& {
+        return c == 0 ? dst->r(y)[x] : (c == 1 ? dst->g(y)[x] : dst->b(y)[x]);
+    };
+    applyFocusContours(contours, channel);
+    featherFocusRamps(contours, channel);
     return true;
 }
 

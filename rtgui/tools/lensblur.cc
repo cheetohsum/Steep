@@ -36,6 +36,21 @@ const Glib::ustring LensBlur::TOOL_NAME = "lensblur";
 
 namespace
 {
+struct ShapeButton {
+    const char* id;
+    const char* icon;
+    const char* label;
+};
+
+constexpr ShapeButton shapes[] = {
+    {"", nullptr, "TP_LENSBLUR_LENS"},
+    {"circle", "bokeh-circle", "TP_LENSBLUR_SHAPE_CIRCLE"},
+    {"5blade", "bokeh-5blade", "TP_LENSBLUR_SHAPE_5BLADE"},
+    {"6blade", "bokeh-6blade", "TP_LENSBLUR_SHAPE_6BLADE"},
+    {"7blade", "bokeh-7blade", "TP_LENSBLUR_SHAPE_7BLADE"},
+    {"8blade", "bokeh-8blade", "TP_LENSBLUR_SHAPE_8BLADE"}
+};
+
 constexpr const char *kLensGroupPrefix = "group:";
 
 bool isLensGroup(const Glib::ustring &id)
@@ -76,7 +91,7 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
 
     bokehExpanded = false;
     focusExpanded = false;
-    shapeUpdating = false;
+    shapeUpdating = true;
 
     // The lens the blur is drawn by. "Custom" leaves the disc to the shape
     // buttons and the cat eye slider below.
@@ -156,48 +171,34 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     bokehContent = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
     bokehContent->set_no_show_all(true);
 
-    // Bokeh shape icon buttons
-    Gtk::Box *shapeBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 1));
+    // One radio group keeps keyboard, mouse and programmatic selection
+    // in sync. The first choice restores a named lens's native aperture.
+    auto *shapeBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 3));
+    shapeBox->set_name("LensBlurShapes");
     shapeBox->set_halign(Gtk::ALIGN_CENTER);
-
-    shapeCircle = Gtk::manage(new Gtk::ToggleButton());
-    shapeCircle->add(*Gtk::manage(new RTImage("bokeh-circle", Gtk::ICON_SIZE_BUTTON)));
-    shapeCircle->set_tooltip_text(M("TP_LENSBLUR_SHAPE_CIRCLE"));
-    shapeCircle->set_active(true);
-    shapeCircle->set_relief(Gtk::RELIEF_NONE);
-
-    shape5blade = Gtk::manage(new Gtk::ToggleButton());
-    shape5blade->add(*Gtk::manage(new RTImage("bokeh-5blade", Gtk::ICON_SIZE_BUTTON)));
-    shape5blade->set_tooltip_text(M("TP_LENSBLUR_SHAPE_5BLADE"));
-    shape5blade->set_relief(Gtk::RELIEF_NONE);
-
-    shape6blade = Gtk::manage(new Gtk::ToggleButton());
-    shape6blade->add(*Gtk::manage(new RTImage("bokeh-6blade", Gtk::ICON_SIZE_BUTTON)));
-    shape6blade->set_tooltip_text(M("TP_LENSBLUR_SHAPE_6BLADE"));
-    shape6blade->set_relief(Gtk::RELIEF_NONE);
-
-    shape7blade = Gtk::manage(new Gtk::ToggleButton());
-    shape7blade->add(*Gtk::manage(new RTImage("bokeh-7blade", Gtk::ICON_SIZE_BUTTON)));
-    shape7blade->set_tooltip_text(M("TP_LENSBLUR_SHAPE_7BLADE"));
-    shape7blade->set_relief(Gtk::RELIEF_NONE);
-
-    shape8blade = Gtk::manage(new Gtk::ToggleButton());
-    shape8blade->add(*Gtk::manage(new RTImage("bokeh-8blade", Gtk::ICON_SIZE_BUTTON)));
-    shape8blade->set_tooltip_text(M("TP_LENSBLUR_SHAPE_8BLADE"));
-    shape8blade->set_relief(Gtk::RELIEF_NONE);
-
-    shapeBox->pack_start(*shapeCircle, Gtk::PACK_SHRINK);
-    shapeBox->pack_start(*shape5blade, Gtk::PACK_SHRINK);
-    shapeBox->pack_start(*shape6blade, Gtk::PACK_SHRINK);
-    shapeBox->pack_start(*shape7blade, Gtk::PACK_SHRINK);
-    shapeBox->pack_start(*shape8blade, Gtk::PACK_SHRINK);
+    Gtk::RadioButton::Group group;
+    for (const auto& option : shapes) {
+        auto* button = Gtk::manage(new Gtk::RadioButton(group));
+        button->set_mode(false);
+        button->set_focus_on_click(false);
+        const auto label = M(option.label);
+        if (option.icon) {
+            button->set_image(*Gtk::manage(new RTImage(option.icon, Gtk::ICON_SIZE_BUTTON)));
+            button->set_always_show_image(true);
+            button->set_tooltip_text(label);
+        } else {
+            button->set_label(label);
+            button->set_tooltip_text(M("TP_LENSBLUR_LENS_IRIS"));
+            button->show_all();
+            button->set_no_show_all(true);
+        }
+        button->get_accessible()->set_name(label);
+        shapeBox->pack_start(*button, Gtk::PACK_SHRINK);
+        button->signal_toggled().connect(sigc::bind(sigc::mem_fun(*this, &LensBlur::shapeToggled), shapeButtons.size()));
+        shapeButtons.push_back(button);
+    }
     bokehContent->pack_start(*shapeBox, Gtk::PACK_SHRINK);
-
-    shapeCircle->signal_toggled().connect(sigc::bind(sigc::mem_fun(*this, &LensBlur::shapeToggled), shapeCircle, Glib::ustring("circle")));
-    shape5blade->signal_toggled().connect(sigc::bind(sigc::mem_fun(*this, &LensBlur::shapeToggled), shape5blade, Glib::ustring("5blade")));
-    shape6blade->signal_toggled().connect(sigc::bind(sigc::mem_fun(*this, &LensBlur::shapeToggled), shape6blade, Glib::ustring("6blade")));
-    shape7blade->signal_toggled().connect(sigc::bind(sigc::mem_fun(*this, &LensBlur::shapeToggled), shape7blade, Glib::ustring("7blade")));
-    shape8blade->signal_toggled().connect(sigc::bind(sigc::mem_fun(*this, &LensBlur::shapeToggled), shape8blade, Glib::ustring("8blade")));
+    updateShape();
 
     cateye = Gtk::manage(new Adjuster(M("TP_LENSBLUR_CATEYE"), 0., 100., 1., 0.));
     cateye->setAdjusterListener(this);
@@ -392,6 +393,10 @@ void LensBlur::lensChanged()
         return;
     }
     lastLens = lens->get_active_id();
+    // A new lens starts with its own aperture. Returning to Custom
+    // restores the last manual choice.
+    shape = lenscharacter::shapeName(shape.raw());
+    updateShape();
     updateSensitivity();
     model = 2;
     autoEnable();
@@ -400,15 +405,9 @@ void LensBlur::lensChanged()
     }
 }
 
-// The shape buttons and the cat eye belong to the Custom lens; a named lens
-// brings its own.
 void LensBlur::updateSensitivity()
 {
     const bool custom = lens->get_active_id().empty();
-    Gtk::ToggleButton *allBtns[] = {shapeCircle, shape5blade, shape6blade, shape7blade, shape8blade};
-    for (auto *b : allBtns) {
-        b->set_sensitive(custom);
-    }
     cateye->set_sensitive(custom);
     glow->set_sensitive(custom);
     clearFocus->set_sensitive(focusX >= 0.0 && focusY >= 0.0);
@@ -605,36 +604,45 @@ bool LensBlur::button1Released()
     return true;
 }
 
-void LensBlur::shapeToggled(Gtk::ToggleButton *btn, const Glib::ustring &shapeName)
+void LensBlur::updateShape()
 {
-    if (shapeUpdating) {
-        return;
-    }
-
-    if (!btn->get_active()) {
-        // Clicking the shape already chosen would leave none lit; the
-        // aperture always has a shape, so keep it on.
-        shapeUpdating = true;
-        btn->set_active(true);
-        shapeUpdating = false;
-        return;
-    }
-
-    shapeUpdating = true;
-
-    // Deactivate all other shape buttons
-    Gtk::ToggleButton *allBtns[] = {shapeCircle, shape5blade, shape6blade, shape7blade, shape8blade};
-    for (auto *b : allBtns) {
-        if (b != btn) {
-            b->set_active(false);
+    const bool custom = lastLens.empty();
+    const bool native = !custom && !lenscharacter::overridesIris(shape.raw());
+    const auto name = lenscharacter::shapeName(shape.raw());
+    size_t selected = 0;
+    if (!native) {
+        selected = 1; // circle for unknown values
+        for (size_t i = 1; i < shapeButtons.size(); ++i) {
+            if (name == shapes[i].id) {
+                selected = i;
+                break;
+            }
         }
     }
-
+    shapeUpdating = true;
+    shapeButtons.front()->set_visible(!custom);
+    shapeButtons[selected]->set_active(true);
     shapeUpdating = false;
+    bokehHeader->setLabel(M("TP_LENSBLUR_BOKEH_SECTION") + u8"  \u00b7  " + M(shapes[selected].label));
+}
 
+void LensBlur::shapeToggled(size_t index)
+{
+    if (shapeUpdating || !shapeButtons[index]->get_active()) {
+        return;
+    }
+
+    if (!index) {
+        shape = lenscharacter::shapeName(shape.raw());
+    } else {
+        shape = lastLens.empty() ? "" : lenscharacter::kShapeOverride;
+        shape += shapes[index].id;
+    }
+
+    updateShape();
     autoEnable();
     if (listener && getEnabled()) {
-        listener->panelChanged(EvLensBlurShape, shapeName);
+        listener->panelChanged(EvLensBlurShape, M(shapes[index].label));
     }
 }
 
@@ -674,7 +682,7 @@ void LensBlur::read(const ProcParams *pp, const ParamsEdited *pedited)
     {
         const bool wasBlocked = lensConn.block(true);
         lens->set_active_id(pp->lensBlur.lens);
-        if (lens->get_active_row_number() < 0 || isLensGroup(pp->lensBlur.lens)) {
+        if (lens->get_active_id() != pp->lensBlur.lens || isLensGroup(pp->lensBlur.lens)) {
             // A lens this build does not know: draw it as Custom.
             lens->set_active_id("");
         }
@@ -685,20 +693,8 @@ void LensBlur::read(const ProcParams *pp, const ParamsEdited *pedited)
     }
     setFocusPoint(pp->lensBlur.focusX, pp->lensBlur.focusY, false);
 
-    // Light the stored shape without the toggle handler auto-enabling the tool.
-    {
-        shapeUpdating = true;
-        Gtk::ToggleButton *allBtns[] = {shapeCircle, shape5blade, shape6blade, shape7blade, shape8blade};
-        for (auto *b : allBtns) {
-            b->set_active(false);
-        }
-        if (pp->lensBlur.shape == "5blade") shape5blade->set_active(true);
-        else if (pp->lensBlur.shape == "6blade") shape6blade->set_active(true);
-        else if (pp->lensBlur.shape == "7blade") shape7blade->set_active(true);
-        else if (pp->lensBlur.shape == "8blade") shape8blade->set_active(true);
-        else shapeCircle->set_active(true);
-        shapeUpdating = false;
-    }
+    shape = pp->lensBlur.shape;
+    updateShape();
 
     enableListener();
 }
@@ -720,11 +716,7 @@ void LensBlur::write(ProcParams *pp, ParamsEdited *pedited)
     pp->lensBlur.model = model;
     pp->lensBlur.enabled = getEnabled();
 
-    if (shape5blade->get_active()) pp->lensBlur.shape = "5blade";
-    else if (shape6blade->get_active()) pp->lensBlur.shape = "6blade";
-    else if (shape7blade->get_active()) pp->lensBlur.shape = "7blade";
-    else if (shape8blade->get_active()) pp->lensBlur.shape = "8blade";
-    else pp->lensBlur.shape = "circle";
+    pp->lensBlur.shape = shape;
 
     if (pedited) {
         pedited->lensBlur.amount = amount->getEditedState();
