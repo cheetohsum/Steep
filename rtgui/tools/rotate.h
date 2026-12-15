@@ -43,6 +43,7 @@ protected:
 
     void autoLevelPressed ();
     void showAutoLevelStatus (const Glib::ustring& message);
+    bool autoLevelPending_ = false;
 
 public:
     static const Glib::ustring TOOL_NAME;
@@ -58,6 +59,10 @@ public:
     void straighten (double deg);
     // Public trigger for the editor toolbar's auto-level button
     void requestAutoLevel () { autoLevelPressed(); }
+    // The detector's answer; ignored once the request was cancelled.
+    void finishAutoLevel (bool detected, double correction);
+    // The rotation or the photo changed under a running detection.
+    void cancelAutoLevel ();
 
     void adjusterChanged        (Adjuster* a, double newval) override;
     void setAdjusterBehavior    (bool rotadd);

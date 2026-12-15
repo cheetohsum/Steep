@@ -831,7 +831,7 @@ FileBrowser::FileBrowser () :
                       [this]() -> Gtk::MenuItem* { return autoGradedFilm; }, true);
         addInlineIcon(autoRow.second, "ai-denoise", M("FILEBROWSER_POPUPAIDENOISE"),
                       [this]() -> Gtk::MenuItem* { return aiDenoise; });
-        addInlineIcon(autoRow.second, "rotate-straighten-small", M("TP_ROTATE_AUTO_LEVEL"),
+        addInlineIcon(autoRow.second, "auto-level", M("TP_ROTATE_AUTO_LEVEL"),
                       [this]() -> Gtk::MenuItem* { return autoLevel; });
         addInlineAction(autoRow.second, "curve-settings", M("QUICKEDIT_SETTINGS"), [this]() {
             cancelAutoEditHoverPreview(nullptr, true);
@@ -1292,7 +1292,7 @@ FileBrowser::FileBrowser () :
         autoEditMenu->hide();
     }
     p++;
-    pmenu->attach (*Gtk::manage(autoLevel = new MyImageMenuItem (M("TP_ROTATE_AUTO_LEVEL"), "rotate-straighten-small")), 0, 1, p, p + 1);
+    pmenu->attach (*Gtk::manage(autoLevel = new MyImageMenuItem (M("TP_ROTATE_AUTO_LEVEL"), "auto-level")), 0, 1, p, p + 1);
     p++;
     autoLevel->set_no_show_all(true);
     autoLevel->hide();

@@ -51,6 +51,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <string.h>
 #include <math.h>
 #include <assert.h>
@@ -354,6 +355,10 @@ bool prepareAnalysisBuffer(
     return true;
 }
 
+// ashift seeds and draws from rand(), and its line detector fills a shared
+// table of inverses: one detection at a time, whichever thread it runs on.
+std::mutex structureMutex;
+
 struct LevelSample
 {
     double angle;
@@ -575,6 +580,7 @@ PerspectiveCorrection::Params PerspectiveCorrection::autocompute(ImageSource *sr
 
     // reset the pseudo-random seed for repeatability -- ashift_dt uses rand()
     // internally!
+    std::unique_lock<std::mutex> structureLock(structureMutex);
     srand(1);
     
     bool res;
@@ -599,6 +605,7 @@ PerspectiveCorrection::Params PerspectiveCorrection::autocompute(ImageSource *sr
         .yaw = p.camera_yaw
     };
 
+    structureLock.unlock();
     cleanupDtStructures(&g);
 
     if (!res) {
@@ -613,26 +620,48 @@ PerspectiveCorrection::AutoLevelResult PerspectiveCorrection::autoLevel(
     ImageSource *src,
     const procparams::ProcParams *pparams)
 {
-    AutoLevelResult result;
+    const auto detect = prepareAutoLevel(src, pparams);
+    return detect ? detect() : AutoLevelResult{};
+}
+
+std::function<PerspectiveCorrection::AutoLevelResult()> PerspectiveCorrection::prepareAutoLevel(
+    ImageSource *src,
+    const procparams::ProcParams *pparams)
+{
     if (!src || !pparams) {
-        return result;
+        return {};
     }
 
-    dt_iop_ashift_params_t params;
-    dt_iop_ashift_gui_data_t gui;
-    init_dt_structures(&params, &gui, nullptr);
-    dt_iop_module_t module;
-    module.gui_data = &gui;
-    module.is_raw = src->isRAW();
+    struct Analysis {
+        dt_iop_ashift_params_t params;
+        dt_iop_ashift_gui_data_t gui;
+        Analysis() { init_dt_structures(&params, &gui, nullptr); }
+        ~Analysis() { cleanupDtStructures(&gui); }
+        Analysis(const Analysis&) = delete;
+        Analysis& operator=(const Analysis&) = delete;
+    };
+    const auto analysis = std::make_shared<Analysis>();
 
     const int transform = getCoarseBitMask(pparams->coarse);
     int full_width = 0;
     int full_height = 0;
     src->getFullSize(full_width, full_height, transform);
 
-    const bool prepared = prepareAnalysisBuffer(
-        src, pparams, transform, full_width, full_height, false, &gui);
-    if (prepared) {
+    if (!prepareAnalysisBuffer(src, pparams, transform, full_width, full_height, false, &analysis->gui)) {
+        return {};
+    }
+
+    // The detector only touches its own buffer, so the editor may move on to
+    // another photo while it runs.
+    return [analysis, raw = src->isRAW(), rotation = pparams->rotate.degree]() {
+        AutoLevelResult result;
+        auto& gui = analysis->gui;
+        auto& params = analysis->params;
+        dt_iop_module_t module;
+        module.gui_data = &gui;
+        module.is_raw = raw;
+
+        const std::lock_guard<std::mutex> lock(structureMutex);
         // Keep ashift's RANSAC selection deterministic across repeated runs.
         srand(1);
         if (do_get_structure(&module, &params, ASHIFT_ENHANCE_EDGES)) {
@@ -676,16 +705,16 @@ PerspectiveCorrection::AutoLevelResult PerspectiveCorrection::autoLevel(
                 result.success = true;
             }
         }
-    }
 
-    if (result.success) {
-        // Analysis deliberately uses the unrotated source. Convert its stable
-        // absolute target into the residual expected by the Rotation control.
-        result.angle -= pparams->rotate.degree;
-    }
+        if (result.success) {
+            // Analysis deliberately uses the unrotated source. Convert its
+            // stable absolute target into the residual expected by the
+            // Rotation control.
+            result.angle -= rotation;
+        }
 
-    cleanupDtStructures(&gui);
-    return result;
+        return result;
+    };
 }
 
 

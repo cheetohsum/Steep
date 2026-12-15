@@ -333,6 +333,7 @@ private:
     std::unique_ptr<Glib::ThreadPool> quickAutoEditPool_;
     std::shared_ptr<SteepAutoPreview> quickAutoPreview_;
     std::shared_ptr<std::atomic<unsigned>> quickAutoEditGeneration_;
+    unsigned autoLevelGeneration_ = 0;   // GUI thread only
     Thumbnail* quickAutoEditThumbnail_ = nullptr;
     bool quickAutoEditCommitPending_ = false;
     rtengine::procparams::ProcParams quickPreviewRestore_;
@@ -691,7 +692,9 @@ public:
 
     // rotatelistener interface
     void straightenRequested () override;
-    bool autoLevelRequested (double& correction) override;
+    void requestAutoLevel () override;
+    // The blocking twin, for a caller that needs the answer (MCP).
+    bool autoLevelRequested (double& correction);
     void autoCropRequested () override;
     void autoPerspRequested (bool corr_pitch, bool corr_yaw, double& rot, double& pitch, double& yaw, const std::vector<rtengine::ControlLine> *lines = nullptr) override;
     double autoDistorRequested () override;

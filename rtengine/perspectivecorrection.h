@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <functional>
 #include <vector>
 
 namespace rtengine {
@@ -65,6 +66,9 @@ public:
     };
 
     static Params autocompute(ImageSource *src, bool corr_pitch, bool corr_yaw, const procparams::ProcParams *pparams, const FramesMetaData *metadata, const std::vector<ControlLine> *control_lines = nullptr);
+    // Copies what the detector needs from `src` on the calling thread. Run the
+    // returned function once, on any thread; empty when there is no image data.
+    static std::function<AutoLevelResult()> prepareAutoLevel(ImageSource *src, const procparams::ProcParams *pparams);
     static AutoLevelResult autoLevel(ImageSource *src, const procparams::ProcParams *pparams);
 
     //static void autocrop(int width, int height, bool fixratio, const procparams::PerspectiveParams &params, const FramesMetaData *metadata, int &x, int &y, int &w, int &h);

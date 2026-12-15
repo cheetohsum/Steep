@@ -4773,6 +4773,10 @@ void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const 
 
     noteRawLoadForegroundActivity();
 
+    if (event == rtengine::EvCTRotate || event == rtengine::EvCTHFlip || event == rtengine::EvCTVFlip) {
+        rotate->cancelAutoLevel();   // it was looking at the old orientation
+    }
+
     // Account for the next GTK input and submission while the engine is
     // finishing the current frame. Configured delays still set the minimum.
     {
@@ -5500,6 +5504,8 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
 
 void ToolPanelCoordinator::closeImage()
 {
+    ++autoLevelGeneration_;
+    rotate->cancelAutoLevel();
     stopCanvasMask();
     hoverMaskDebounce_.disconnect();
     if (imageArea_) imageArea_->maskDisplay.reset();
@@ -5868,6 +5874,40 @@ void ToolPanelCoordinator::straightenRequested()
     }
 
     toolBar->setTool(TMStraighten);
+}
+
+void ToolPanelCoordinator::requestAutoLevel()
+{
+    const unsigned generation = ++autoLevelGeneration_;
+    auto* const source = ipc ? dynamic_cast<rtengine::ImageSource*>(ipc->getInitialImage()) : nullptr;
+    std::function<rtengine::PerspectiveCorrection::AutoLevelResult()> detect;
+
+    if (source && quickAutoEditPool_) {
+        rtengine::procparams::ProcParams params;
+        ipc->getParams(&params);
+        detect = rtengine::PerspectiveCorrection::prepareAutoLevel(source, &params);
+    }
+
+    if (!detect) {
+        rotate->finishAutoLevel(false, 0.0);
+        return;
+    }
+
+    quickAutoEditPool_->push([this, generation, detect]() {
+        rtengine::PerspectiveCorrection::AutoLevelResult result;
+        try {
+            result = detect();
+        } catch (const std::exception& e) {
+            toolPanelEditLog("auto level failed: %s\n", e.what());
+        }
+        idle_register.add([this, generation, result]() -> bool {
+            // Another photo, or a newer request, has its own answer coming.
+            if (ipc && generation == autoLevelGeneration_) {
+                rotate->finishAutoLevel(result.success, result.angle);
+            }
+            return false;
+        });
+    });
 }
 
 bool ToolPanelCoordinator::autoLevelRequested(double& correction)

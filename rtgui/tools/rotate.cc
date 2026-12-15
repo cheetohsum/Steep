@@ -106,6 +106,7 @@ void Rotate::read (const ProcParams* pp, const ParamsEdited* pedited)
         degree->setEditedState (pedited->rotate.degree ? Edited : UnEdited);
     }
 
+    cancelAutoLevel();
     degree->setValue (pp->rotate.degree);
 
     enableListener ();
@@ -135,6 +136,7 @@ void Rotate::setDefaults (const ProcParams* defParams, const ParamsEdited* pedit
 
 void Rotate::adjusterChanged(Adjuster* a, double newval)
 {
+    cancelAutoLevel();
     if (listener) {
         listener->panelChanged(EvROTDegree, Glib::ustring::format (std::setw(3), std::fixed, std::setprecision(2), degree->getValue()));
     }
@@ -143,6 +145,7 @@ void Rotate::adjusterChanged(Adjuster* a, double newval)
 void Rotate::straighten (double deg)
 {
 
+    cancelAutoLevel();
     degree->setValue (degree->getValue() + deg);
     degree->setEditedState (Edited);
 
@@ -153,12 +156,34 @@ void Rotate::straighten (double deg)
 
 void Rotate::autoLevelPressed ()
 {
-    if (!rlistener || batchMode) {
+    if (!rlistener || batchMode || autoLevelPending_) {
         return;
     }
 
-    double correction = 0.0;
-    const bool detected = rlistener->autoLevelRequested(correction);
+    autoLevelPending_ = true;
+    autoLevel->set_sensitive(false);
+    autoLevelStatusConn.disconnect();
+    autoLevelStatus->set_text(M("TP_ROTATE_AUTO_LEVEL_WORKING"));
+    autoLevelStatus->show();
+    rlistener->requestAutoLevel();
+}
+
+void Rotate::cancelAutoLevel ()
+{
+    if (autoLevelPending_) {
+        autoLevelPending_ = false;
+        autoLevel->set_sensitive(true);
+        autoLevelStatus->hide();
+    }
+}
+
+void Rotate::finishAutoLevel (bool detected, double correction)
+{
+    if (!autoLevelPending_) {
+        return;
+    }
+
+    cancelAutoLevel();
 
     if (!detected || std::abs(degree->getValue() + correction) > 45.0) {
         showAutoLevelStatus(M("TP_ROTATE_AUTO_LEVEL_FAILED"));

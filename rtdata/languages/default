@@ -5600,6 +5600,7 @@ TP_ROTATE_LABEL_LEVEL;Level
 TP_ROTATE_ANGLE_TOOLTIP;Turn the picture by a fraction of a degree. Double-click to reset; click the number to type a value.
 TP_ROTATE_AUTO_LEVEL;Auto level
 TP_ROTATE_AUTO_LEVEL_TOOLTIP;Detect the horizon and strong structural lines, then level the image automatically
+TP_ROTATE_AUTO_LEVEL_WORKING;Finding the horizon…
 TP_ROTATE_AUTO_LEVEL_FAILED;No reliable horizon or straight lines found
 TP_ROTATE_AUTO_LEVEL_LOAD_FAILED;Could not load image data for analysis
 TP_ROTATE_AUTO_LEVEL_ALREADY;Image is already level
