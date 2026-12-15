@@ -377,9 +377,27 @@ void CurveEditor::enableCompactMode(const Glib::ustring& label, const Glib::ustr
         }
     }
 
+    // Preview without switching the active channel or modifying the curve.
+    if (hasDrawColor() && getOverlayCurveEditors().empty()) {
+        curveType->add_events(Gdk::ENTER_NOTIFY_MASK | Gdk::LEAVE_NOTIFY_MASK);
+        curveType->signal_enter_notify_event().connect([this](GdkEventCrossing* event) {
+            if (event->detail != GDK_NOTIFY_INFERIOR) {
+                group->previewChannel(this);
+            }
+            return false;
+        });
+        curveType->signal_leave_notify_event().connect([this](GdkEventCrossing* event) {
+            if (event->detail != GDK_NOTIFY_INFERIOR) {
+                group->previewChannel(nullptr);
+            }
+            return false;
+        });
+    }
+
     // Left-click selects this channel; right-click keeps curve-type selection available.
     curveType->signal_button_press_event().connect(
         [this](GdkEventButton* event) -> bool {
+            group->previewChannel(nullptr);
             if (event->button == 3) {
                 curveType->triggerShowMenu();
                 return true;

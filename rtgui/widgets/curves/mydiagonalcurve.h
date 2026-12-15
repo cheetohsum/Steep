@@ -54,6 +54,14 @@ private:
     bool hasCustomColor_ = false;
     double customR_ = 1.0, customG_ = 1.0, customB_ = 1.0;
     std::vector<CurveOverlay> overlays_;
+    CurveOverlay preview_{};
+    std::vector<unsigned int> previewHistogram_;
+    double zoom_ = 1.0;
+    double viewLeft_ = 0.0;
+    double viewBottom_ = 0.0;
+    bool zoomEnabled_ = false;
+    void calcGraphDimensions();
+    bool zoomAtCursor(const GdkEventScroll& event);
 
 protected:
     DiagonalCurveDescr curve;
@@ -107,6 +115,8 @@ public:
     bool on_draw(const ::Cairo::RefPtr< Cairo::Context> &cr) override;
     bool handleEvents (GdkEvent* event) override;
     void setActiveParam (int ac);
+    void enableZoom();
+    void setChannelPreview(const CurveOverlay& channel, const LUTu* histogram);
     void reset (const std::vector<double> &resetCurve, double identityValue = 0.5) override;
     void updateBackgroundHistogram (const LUTu & hist);
     void updateBackgroundHistogramRGB (const LUTu & histR, const LUTu & histG, const LUTu & histB);

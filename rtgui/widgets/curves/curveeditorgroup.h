@@ -92,6 +92,8 @@ public:
     void hideHeaderWidgets();  // Hide the group label and reset button
     void setCompactDisplay(bool compact);  // Hide button boxes and coord adjusters
     void toggleCompactDisplay();  // Toggle and refresh display
+    void enableGraphZoom();
+    void previewChannel(CurveEditor* channel);
     void setCurveGraphSize(int size);  // Set preferred curve graph size in pixels
     Gtk::Widget* takeDiagonalCenterButton();  // Detach midpoint button for a tool header
 

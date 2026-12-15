@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #include <gtkmm.h>
 
@@ -27,6 +28,8 @@
 #include "rtscalable.h"
 #include "tools/lensblur.h"
 #include "tools/pcvignette.h"
+#include "tools/rgbcurves.h"
+#include "widgets/curves/mydiagonalcurve.h"
 
 #include "rtengine/procparams.h"
 #include "rtengine/rtapp.h"
@@ -93,6 +96,88 @@ void settle()
     }
 }
 
+void collect(Gtk::Widget &widget, std::vector<Gtk::Widget *> &all)
+{
+    all.push_back(&widget);
+    if (auto *container = dynamic_cast<Gtk::Container *>(&widget)) {
+        container->foreach([&all](Gtk::Widget &child) { collect(child, all); });
+    }
+}
+
+// Scrolls up over a point of the graph, 0..1 from its top left.
+void scrollGraph(Gtk::Widget &graph, double x, double y, int steps)
+{
+    GdkEvent *event = gdk_event_new(GDK_SCROLL);
+    event->scroll.window = GDK_WINDOW(g_object_ref(graph.get_window()->gobj()));
+    event->scroll.direction = GDK_SCROLL_UP;
+    event->scroll.x = x * graph.get_allocated_width();
+    event->scroll.y = y * graph.get_allocated_height();
+    for (int i = 0; i < steps; ++i) {
+        gtk_widget_event(graph.gobj(), event);
+    }
+    gdk_event_free(event);
+}
+
+void hover(Gtk::Widget &widget)
+{
+    GdkEvent *event = gdk_event_new(GDK_ENTER_NOTIFY);
+    event->crossing.window = GDK_WINDOW(g_object_ref(widget.get_window()->gobj()));
+    event->crossing.detail = GDK_NOTIFY_NONLINEAR;
+    gtk_widget_event(widget.gobj(), event);
+    gdk_event_free(event);
+}
+
+// The RGB curve: as it opens, zoomed at a point, and with the pointer over
+// each compact button in turn.
+void shootCurves(const std::string &base, int width)
+{
+    auto *window = new Gtk::OffscreenWindow();
+    auto *frame = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
+    frame->set_border_width(8);
+    window->add(*frame);
+    auto *panel = new RGBCurves();
+    rtengine::procparams::ProcParams pp;
+    pp.rgbCurves.enabled = true;
+    pp.rgbCurves.rcurve = {DCT_Spline, 0, 0, 0.3, 0.2, 0.7, 0.85, 1, 1};
+    pp.rgbCurves.bcurve = {DCT_Spline, 0, 0.1, 0.5, 0.45, 1, 0.9};
+    panel->setDefaults(&pp);
+    panel->read(&pp);
+    panel->setExpanded(true);
+    auto *expander = panel->getExpander();
+    expander->set_size_request(RTScalable::scalePixelSize(width), -1);
+    frame->pack_start(*expander, Gtk::PACK_SHRINK);
+    window->show_all();
+    panel->setExpanded(false);
+    panel->setExpanded(true);
+    panel->show_all();
+
+    const auto shoot = [&](const std::string &name) {
+        settle();
+        if (auto pixbuf = window->get_pixbuf()) {
+            pixbuf->save(base + "-curve-" + name + ".png", "png");
+            std::printf("panelshot: wrote curve-%s\n", name.c_str());
+        }
+    };
+    shoot("open");
+
+    std::vector<Gtk::Widget *> widgets;
+    collect(*expander, widgets);
+    int button = 0;
+    for (auto *widget : widgets) {
+        if (widget->get_mapped() && widget->get_window() && dynamic_cast<Gtk::ToggleButton *>(widget)) {
+            hover(*widget);
+            shoot("hover" + std::to_string(++button));
+        }
+    }
+    for (auto *widget : widgets) {
+        auto *graph = dynamic_cast<MyDiagonalCurve *>(widget);
+        if (graph && graph->get_mapped()) {
+            scrollGraph(*graph, 0.3, 0.7, 4);
+            shoot("zoomed");
+        }
+    }
+}
+
 } // namespace
 
 bool runSteepPanelShot()
@@ -155,6 +240,11 @@ bool runSteepPanelShot()
             pixbuf->save(file, "png");
             std::printf("panelshot: wrote %s (%dx%d)\n", file.c_str(), pixbuf->get_width(), pixbuf->get_height());
         }
+    }
+
+    {
+        const char *width = std::getenv("STEEP_PANEL_SHOT_WIDTH");
+        shootCurves(base, width ? std::atoi(width) : 340);
     }
 
     // A panel that has been in use for years, drawn the same way, to tell

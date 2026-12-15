@@ -18,6 +18,8 @@
  */
 #include "rgbcurves.h"
 
+#include <algorithm>
+
 #include "guiutils.h"
 #include "options.h"
 #include "widgets/curves/curveeditor.h"
@@ -34,6 +36,9 @@ const Glib::ustring RGBCurves::TOOL_NAME = "rgbcurves";
 RGBCurves::RGBCurves () : FoldableToolPanel(this, TOOL_NAME, M("TP_RGBCURVES_LABEL"), false, true), lastLumamode(false)
 {
     auto& options = App::get().mut_options();
+    constexpr int kMinGraphSize = 160;
+    constexpr int kMaxGraphSize = 260;
+    const int graphSize = std::max(kMinGraphSize, std::min(kMaxGraphSize, options.rgbCurveSize));
     // Pass blank=1 with empty label to suppress the "Curves:" header text
     curveEditorG = new CurveEditorGroup (options.lastRgbCurvesDir, "", 1);
     curveEditorG->setCurveListener (this);
@@ -109,9 +114,12 @@ RGBCurves::RGBCurves () : FoldableToolPanel(this, TOOL_NAME, M("TP_RGBCURVES_LAB
         setExpandAlignProperties(rightSpacer, true, false, Gtk::ALIGN_FILL, Gtk::ALIGN_CENTER);
         headerRow->attach(*rightSpacer, 8, 0, 1, 1);
 
-        // Create cog button — toggles editing controls visibility
-        auto* cogBtn = Gtk::manage(new Gtk::Button());
+        // The cog opens the curve's options: editing controls and graph size.
+        auto* cogBtn = Gtk::manage(new Gtk::MenuButton());
         auto* cogLabel = Gtk::manage(new Gtk::Label("\xe2\x9a\x99")); // ⚙ gear symbol (U+2699)
+        if (cogBtn->get_child()) {
+            cogBtn->remove();
+        }
         cogBtn->add(*cogLabel);
         cogBtn->set_relief(Gtk::RELIEF_NONE);
         cogBtn->set_can_focus(false);
@@ -131,9 +139,32 @@ RGBCurves::RGBCurves () : FoldableToolPanel(this, TOOL_NAME, M("TP_RGBCURVES_LAB
         cogBtn->set_margin_start(2);
         headerRow->attach(*cogBtn, 7, 0, 1, 1);
 
-        cogBtn->signal_clicked().connect([this]() {
+        auto* popover = Gtk::manage(new Gtk::Popover(*cogBtn));
+        auto* menu = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 6));
+        menu->set_border_width(8);
+        auto* tools = Gtk::manage(new Gtk::CheckButton(M("TP_RGBCURVES_SHOW_TOOLS")));
+        tools->signal_toggled().connect([this]() {
             curveEditorG->toggleCompactDisplay();
         });
+        menu->pack_start(*tools, Gtk::PACK_SHRINK);
+
+        menu->pack_start(*Gtk::manage(new Gtk::Label(M("TP_RGBCURVES_GRAPH_SIZE"), Gtk::ALIGN_START)), Gtk::PACK_SHRINK);
+        auto* size = Gtk::manage(new Gtk::Scale(Gtk::ORIENTATION_HORIZONTAL));
+        size->set_size_request(180, -1);
+        size->set_range(kMinGraphSize, kMaxGraphSize);
+        size->set_increments(1, 10);
+        size->set_digits(0);
+        size->set_value_pos(Gtk::POS_RIGHT);
+        size->set_value(graphSize);
+        size->signal_value_changed().connect([this, size]() {
+            const int pixels = static_cast<int>(size->get_value());
+            App::get().mut_options().rgbCurveSize = pixels;
+            curveEditorG->setCurveGraphSize(pixels);
+        });
+        menu->pack_start(*size, Gtk::PACK_SHRINK);
+        menu->show_all();
+        popover->add(*menu);
+        cogBtn->set_popover(*popover);
     }
 
     // Tool button shrink when revealed via the cog lives in
@@ -141,7 +172,8 @@ RGBCurves::RGBCurves () : FoldableToolPanel(this, TOOL_NAME, M("TP_RGBCURVES_LAB
 
     // Keep the curve graph inside the right sidebar instead of letting GTK
     // expand it under the vertical scrollbar.
-    curveEditorG->setCurveGraphSize(230);
+    curveEditorG->setCurveGraphSize(graphSize);
+    curveEditorG->enableGraphZoom();
 
     // Set all curves to Spline identity so the graph is always available
     const std::vector<double> splineIdentity{DCT_Spline, 0.0, 0.0, 1.0, 1.0};

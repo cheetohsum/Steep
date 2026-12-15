@@ -1668,6 +1668,29 @@ void DiagonalCurveEditorSubGroup::markPresetCustom()
     presetComboConn_.block(false);
 }
 
+void DiagonalCurveEditorSubGroup::enableGraphZoom()
+{
+    for (auto* graph : {customCurve, NURBSCurve, paramCurve}) {
+        graph->enableZoom();
+    }
+}
+
+void DiagonalCurveEditorSubGroup::previewChannel(CurveEditor* channel)
+{
+    CurveOverlay preview{};
+    const LUTu* histogram = nullptr;
+    if (channel && channel->hasDrawColor()) {
+        preview.points = channel->getCurve();
+        channel->getDrawColor(preview.r, preview.g, preview.b);
+        if (channel->bgHistValid) {
+            histogram = &channel->histogram;
+        }
+    }
+    for (auto* graph : {customCurve, NURBSCurve, paramCurve}) {
+        graph->setChannelPreview(preview, histogram);
+    }
+}
+
 void DiagonalCurveEditorSubGroup::setCurveGraphSize(int size)
 {
     fixedGraphSize_ = size;

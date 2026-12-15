@@ -98,6 +98,8 @@ public:
     Gtk::Widget* takeCenterButton();
     void updateBackgroundHistogram (CurveEditor* ce) override;
     void setCurveGraphSize(int size) override;
+    void enableGraphZoom();
+    void previewChannel(CurveEditor* channel);
     void switchGUI() override;
     void refresh(CurveEditor *curveToRefresh) override;
     void editModeSwitchedOff () override;

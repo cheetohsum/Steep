@@ -5585,12 +5585,15 @@ TP_RETINEX_VIEW_UNSHARP;Unsharp mask
 TP_RGBCURVES_ALL;All
 TP_RGBCURVES_BLUE;B
 TP_RGBCURVES_CHANNEL;
-TP_RGBCURVES_CHANNEL_OPTIONS;Channel selection
+TP_RGBCURVES_CHANNEL_OPTIONS;Curve options
 TP_RGBCURVES_GREEN;G
 TP_RGBCURVES_LABEL;Curve
 TP_RGBCURVES_LUMAMODE;Luminosity mode
 TP_RGBCURVES_LUMAMODE_TOOLTIP;<b>Luminosity mode</b> allows to vary the contribution of R, G and B channels to the luminosity of the image, without altering image color.
 TP_RGBCURVES_RED;R
+TP_RGBCURVES_GRAPH_SIZE;Graph size
+TP_RGBCURVES_SHOW_TOOLS;Show editing controls
+TP_RGBCURVES_ZOOM;Scroll to zoom at the pointer. Scroll down to return to the full curve.
 TP_ROTATE_DEGREE;Rotate
 TP_ROTATE_LABEL;Rotate
 TP_ROTATE_LABEL_LEVEL;Level

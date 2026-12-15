@@ -548,6 +548,7 @@ void Options::setDefaults()
     histogramChroma = false;
     histogramBar = true;
     histogramHeight = 200;
+    rgbCurveSize = 230;
     histogramDrawMode = 0;
     histogramScopeType = ScopeType::HISTOGRAM;
     histogramShowOptionButtons = false;
@@ -2179,6 +2180,10 @@ void Options::readFromFile(Glib::ustring fname)
                     histogramBar = keyFile.get_boolean("GUI", "HistogramBar");
                 }
 
+                if (keyFile.has_key("GUI", "RGBCurveSize")) {
+                    rgbCurveSize = keyFile.get_integer("GUI", "RGBCurveSize");
+                }
+
                 if (keyFile.has_key("GUI", "HistogramHeight")) {
                     histogramHeight = keyFile.get_integer("GUI", "HistogramHeight");
                 }
@@ -3254,6 +3259,7 @@ Glib::ustring Options::serializeKeyFile()
         keyFile.set_boolean("GUI", "HistogramChroma", histogramChroma);
         keyFile.set_boolean("GUI", "HistogramBar", histogramBar);
         keyFile.set_integer("GUI", "HistogramHeight", histogramHeight);
+        keyFile.set_integer("GUI", "RGBCurveSize", rgbCurveSize);
         keyFile.set_integer("GUI", "HistogramDrawMode", histogramDrawMode);
         keyFile.set_integer("GUI", "HistogramScopeType", rtengine::toUnderlying(histogramScopeType));
         keyFile.set_boolean("GUI", "HistogramShowOptionButtons", histogramShowOptionButtons);

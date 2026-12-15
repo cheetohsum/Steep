@@ -464,6 +464,7 @@ public:
     bool histogramLuma, histogramChroma;
     bool histogramBar;
     int histogramHeight;
+    int rgbCurveSize;
     int histogramDrawMode;
     ScopeType histogramScopeType;
     bool histogramShowOptionButtons;

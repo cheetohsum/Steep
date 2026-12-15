@@ -232,6 +232,20 @@ void CurveEditorGroup::toggleCompactDisplay()
     }
 }
 
+void CurveEditorGroup::enableGraphZoom()
+{
+    if (diagonalSubGroup) {
+        diagonalSubGroup->enableGraphZoom();
+    }
+}
+
+void CurveEditorGroup::previewChannel(CurveEditor* channel)
+{
+    if (diagonalSubGroup) {
+        diagonalSubGroup->previewChannel(channel);
+    }
+}
+
 void CurveEditorGroup::setCurveGraphSize(int size)
 {
     if (diagonalSubGroup) {

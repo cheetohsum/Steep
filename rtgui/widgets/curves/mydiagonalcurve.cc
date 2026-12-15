@@ -16,6 +16,8 @@
  *  You should have received a copy of the GNU General Public License
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include <gdkmm/types.h>
@@ -23,6 +25,7 @@
 
 #include "mydiagonalcurve.h"
 
+#include "multilangmgr.h"
 #include "editcallbacks.h"
 
 #include "rtengine/curves.h"
@@ -230,6 +233,71 @@ void MyDiagonalCurve::get_LUT (LUTf &lut)
     return;
 }
 
+void MyDiagonalCurve::enableZoom()
+{
+    zoomEnabled_ = true;
+    add_events(Gdk::SCROLL_MASK | Gdk::SMOOTH_SCROLL_MASK);
+    set_tooltip_text(M("TP_RGBCURVES_ZOOM"));
+}
+
+void MyDiagonalCurve::calcGraphDimensions()
+{
+    MyCurve::calcDimensions();
+    if (zoom_ > 1.0) {
+        // Project the whole graph into the widget's clip. Drawing, picking,
+        // snapping and drag deltas all use this same pixel coordinate system.
+        graphW = graphH = std::round(graphW * zoom_);
+        graphX -= viewLeft_ * graphW;
+        graphY += viewBottom_ * graphH;
+    }
+}
+
+bool MyDiagonalCurve::zoomAtCursor(const GdkEventScroll& event)
+{
+    if (!zoomEnabled_ || grab_point >= 0) {
+        return false;
+    }
+    double steps = 0.0;
+    switch (event.direction) {
+        case GDK_SCROLL_UP: steps = 1.0; break;
+        case GDK_SCROLL_DOWN: steps = -1.0; break;
+        case GDK_SCROLL_SMOOTH: steps = -event.delta_y; break;
+        default: return false;
+    }
+    const double next = std::max(1.0, std::min(8.0, zoom_ * std::pow(1.25, steps)));
+    if (next == zoom_) {
+        return zoom_ > 1.0;
+    }
+
+    // Preserve the input/output pair beneath the pointer. At the edges,
+    // constrain the visible window to the unit square.
+    const double x = (event.x - graphX) / graphW;
+    const double y = (graphY - event.y) / graphH;
+    MyCurve::calcDimensions();
+    const double width = std::round(graphW * next);
+    const double maxOffset = 1.0 - graphW / width;
+    viewLeft_ = std::max(0.0, std::min(maxOffset, x - (event.x - graphX) / width));
+    viewBottom_ = std::max(0.0, std::min(maxOffset, y - (graphY - event.y) / width));
+    zoom_ = next;
+    calcGraphDimensions();
+    lit_point = -1;
+    addPreview_ = false;
+    queue_draw();
+    return true;
+}
+
+void MyDiagonalCurve::setChannelPreview(const CurveOverlay& channel, const LUTu* histogram)
+{
+    preview_ = channel;
+    previewHistogram_.clear();
+    if (histogram && histogram->getSize() >= 256) {
+        for (int i = 0; i < 256; ++i) {
+            previewHistogram_.push_back((*histogram)[i]);
+        }
+    }
+    queue_draw();
+}
+
 void MyDiagonalCurve::interpolate ()
 {
 
@@ -264,17 +332,9 @@ void MyDiagonalCurve::updateDrawingArea (const int handle, const ::Cairo::RefPtr
         return;
     }
 
-    // re-calculate curve if dimensions changed
-    int currLUTSize = point.getUpperBound();
-
-    if (curveIsDirty
-        || (currLUTSize == GRAPH_SIZE && (graphW > GRAPH_SIZE))
-        || (currLUTSize >  GRAPH_SIZE && (graphW <= GRAPH_SIZE || graphW != currLUTSize)) )
-    {
-        interpolate ();
+    if (curveIsDirty || point.getSize() != static_cast<unsigned int>(graphW)) {
+        interpolate();
     }
-
-    currLUTSize = point.getUpperBound();
 
     Gtk::StateFlags state = !is_sensitive() ? Gtk::STATE_FLAG_INSENSITIVE : Gtk::STATE_FLAG_NORMAL;
 
@@ -332,7 +392,8 @@ void MyDiagonalCurve::updateDrawingArea (const int handle, const ::Cairo::RefPtr
     }
 
     // histogram in the background
-    if (bghistRGBvalid) {
+    const bool preview = !preview_.points.empty();
+    if (!preview && bghistRGBvalid) {
         // find shared max across all 3 channels
         unsigned int valMax = 0;
         for (int i = 0; i < 256; i++) {
@@ -376,28 +437,32 @@ void MyDiagonalCurve::updateDrawingArea (const int handle, const ::Cairo::RefPtr
                 cr->stroke();
             }
         }
-    } else if (bghistvalid) {
+    } else if (preview ? !previewHistogram_.empty() : bghistvalid) {
+        const auto* hist = preview ? previewHistogram_.data() : bghist;
+        const double red = preview ? preview_.r : bghistTintR;
+        const double green = preview ? preview_.g : bghistTintG;
+        const double blue = preview ? preview_.b : bghistTintB;
         // find highest bin
-        unsigned int valMax = 0;
+        unsigned int valMax = 1;
 
         for (int i = 0; i < 256; i++)
-            if (bghist[i] > valMax) {
-                valMax = bghist[i];
+            if (hist[i] > valMax) {
+                valMax = hist[i];
             }
 
         // draw histogram - use tint color if set, otherwise default gray
         cr->set_line_width (1.0);
         double stepSize = graphW / 255.0;
         cr->move_to (graphX, graphY);
-        if (bghistTinted) {
-            cr->set_source_rgba(bghistTintR, bghistTintG, bghistTintB, 0.25);
+        if (preview || bghistTinted) {
+            cr->set_source_rgba(red, green, blue, 0.25);
         } else {
             c = style->get_color(state);
             cr->set_source_rgba (c.get_red(), c.get_green(), c.get_blue(), 0.2);
         }
 
         for (int i = 0; i < 256; i++) {
-            double val = double(bghist[i]) * double(graphH - 2) / double(valMax);
+            double val = double(hist[i]) * double(graphH - 2) / double(valMax);
             cr->line_to (graphX + double(i)*stepSize, graphY - val);
         }
 
@@ -406,12 +471,12 @@ void MyDiagonalCurve::updateDrawingArea (const int handle, const ::Cairo::RefPtr
         cr->fill ();
 
         // Stroke outline for definition when tinted
-        if (bghistTinted) {
-            cr->set_source_rgba(bghistTintR, bghistTintG, bghistTintB, 0.4);
+        if (preview || bghistTinted) {
+            cr->set_source_rgba(red, green, blue, 0.4);
             cr->set_line_width(1.0);
             cr->move_to(graphX, graphY);
             for (int i = 0; i < 256; i++) {
-                double val = double(bghist[i]) * double(graphH - 2) / double(valMax);
+                double val = double(hist[i]) * double(graphH - 2) / double(valMax);
                 cr->line_to(graphX + double(i) * stepSize, graphY - val);
             }
             cr->stroke();
@@ -425,19 +490,21 @@ void MyDiagonalCurve::updateDrawingArea (const int handle, const ::Cairo::RefPtr
     const Gdk::RGBA accent = themeColor(*this, "steep_accent", Gdk::RGBA("#2d7fd3"));
     cr->set_antialias (Cairo::ANTIALIAS_NONE);
 
+    // Finer steps as the graph is zoomed, still with every other one faint.
+    const int divisions = zoom_ >= 5.0 ? 32 : zoom_ >= 2.0 ? 16 : 8;
     for (int pass = 0; pass < 2; ++pass) {
         cr->set_source_rgba (c.get_red(), c.get_green(), c.get_blue(), pass == 0 ? 0.04 : 0.10);
 
-        for (int i = 0; i <= 8; i++) {
+        for (int i = 0; i <= divisions; i++) {
             if ((i % 2 == 0) != (pass == 1)) {
                 continue;
             }
 
             // horizontal lines
-            cr->move_to     (graphX - 0.5 - 0.5, graphY + 0.5 + 0.5 - (graphH + 1. + 1.) * (double)i / 8.);
+            cr->move_to     (graphX - 0.5 - 0.5, graphY + 0.5 + 0.5 - (graphH + 1. + 1.) * (double)i / divisions);
             cr->rel_line_to (graphW + 1. + 1., 0.);
             // vertical lines
-            cr->move_to     (graphX - 0.5 - 0.5 + (graphW + 1. + 1.) * (double)i / 8., graphY + 0.5 + 0.5);
+            cr->move_to     (graphX - 0.5 - 0.5 + (graphW + 1. + 1.) * (double)i / divisions, graphY + 0.5 + 0.5);
             cr->rel_line_to (0., -graphH - 1. - 1.);
         }
 
@@ -460,6 +527,26 @@ void MyDiagonalCurve::updateDrawingArea (const int handle, const ::Cairo::RefPtr
 
     cr->set_antialias (Cairo::ANTIALIAS_SUBPIXEL);
     cr->set_line_width (1.0);
+
+    if (preview) {
+        // The hover preview must never replace the editable points or LUT.
+        rtengine::DiagonalCurve channel(preview_.points, CURVES_MIN_POLY_POINTS);
+        cr->set_source_rgb(preview_.r, preview_.g, preview_.b);
+        cr->set_line_width(1.6);
+        cr->move_to(graphX, graphY - graphH * channel.getVal(0.0));
+        for (int i = 1; i <= graphW; ++i) {
+            cr->line_to(graphX + i, graphY - graphH * channel.getVal(i / graphW));
+        }
+        cr->stroke();
+        if (preview_.points.front() != DCT_Parametric) {
+            for (size_t i = 1; i + 1 < preview_.points.size(); i += 2) {
+                cr->arc(graphX + graphW * preview_.points[i], graphY - graphH * preview_.points[i + 1],
+                        RADIUS, 0, 2 * rtengine::RT_PI);
+                cr->fill();
+            }
+        }
+        return;
+    }
 
     // draw upper and lower bounds
     if (curve.type == DCT_Parametric && activeParam > 0 && lpoint.getUpperBound() > 1 && upoint.getUpperBound() > 1) {
@@ -719,7 +806,10 @@ bool MyDiagonalCurve::on_draw(const ::Cairo::RefPtr< Cairo::Context> &cr)
 {
     // Draw drawing area
     // Note: As drawing area surface is updated inside on_draw function, hidpi is automatically supported
-    updateDrawingArea(lit_point, cr);
+    calcGraphDimensions();
+    if (graphW > 1 && graphH > 1) {
+        updateDrawingArea(lit_point, cr);
+    }
 
     return false;
 }
@@ -733,9 +823,9 @@ bool MyDiagonalCurve::handleEvents (GdkEvent* event)
     int num = (int)curve.x.size();
 
     /* graphW and graphH are the size of the graph */
-    calcDimensions();
+    calcGraphDimensions();
 
-    if ((graphW < 0) || (graphH < 0)) {
+    if (graphW <= 1 || graphH <= 1) {
         return false;
     }
 
@@ -743,6 +833,8 @@ bool MyDiagonalCurve::handleEvents (GdkEvent* event)
     double minDistanceY = double(MIN_DISTANCE) / graphH;
 
     switch (event->type) {
+    case GDK_SCROLL:
+        return zoomAtCursor(event->scroll);
     case GDK_BUTTON_PRESS:
         snapToElmt = -100;
 
@@ -1151,7 +1243,7 @@ void MyDiagonalCurve::pipetteMouseOver (CurveEditor *ce, EditDataProvider *provi
     }
 
     /* graphW and graphH are the size of the graph */
-    calcDimensions();
+    calcGraphDimensions();
 
     if (graphW < 0. || graphH < 0.) {
         return;
@@ -1204,7 +1296,7 @@ bool MyDiagonalCurve::pipetteButton1Pressed(EditDataProvider *provider, int modi
     int num = (int)curve.x.size();
 
     /* graphW and graphH are the size of the graph */
-    calcDimensions();
+    calcGraphDimensions();
 
     if (graphW < 0. || graphH < 0.) {
         return false;
@@ -1279,7 +1371,7 @@ void MyDiagonalCurve::pipetteButton1Released(EditDataProvider *provider)
     }
 
     /* graphW and graphH are the size of the graph */
-    calcDimensions();
+    calcGraphDimensions();
 
     if (graphW < 0. || graphH < 0.) {
         return;
@@ -1323,7 +1415,7 @@ void MyDiagonalCurve::pipetteDrag(EditDataProvider *provider, int modifierKey)
     snapToElmt = -100;
 
     /* graphW and graphH are the size of the graph */
-    calcDimensions();
+    calcGraphDimensions();
 
     getCursorPosition(Gdk::MOTION_NOTIFY, false, cursorX + graphX, graphY - cursorY + provider->deltaPrevScreen.y, Gdk::ModifierType(modifierKey));
 
