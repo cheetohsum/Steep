@@ -1103,7 +1103,7 @@ FileCatalog::FileCatalog (CoarsePanel* cp, ToolBar* tb, FilePanel* filepanel) :
     exifInfo->set_relief (Gtk::RELIEF_NONE);
     exifInfo->set_tooltip_markup (M("FILEBROWSER_SHOWEXIFINFO"));
     exifInfo->set_active( options.showFileNames );
-    exifInfo->signal_toggled().connect(sigc::mem_fun(*this, &FileCatalog::exifInfoButtonToggled));
+    exifInfoConnection_ = exifInfo->signal_toggled().connect(sigc::mem_fun(*this, &FileCatalog::exifInfoButtonToggled));
 
     // thumbnail zoom slider — MyHScale in zoom style (pill trough + round knob)
     zoomSlider_ = Gtk::manage(new MyHScale());
@@ -1865,7 +1865,6 @@ void FileCatalog::enableTabMode(bool enable)
         hideToolBar();
 
         fltrVbox1->hide();
-        exifInfo->set_active( options.filmStripShowFileNames );
 
     } else {
         get_style_context()->remove_class("filmstrip");
@@ -1876,9 +1875,14 @@ void FileCatalog::enableTabMode(bool enable)
         hbToolBar1->show();
         filterRevealer_->show();
         fltrVbox1->show();
-        exifInfo->set_active( options.showFileNames );
     }
 
+    // Reflect the saved preference without resizing every thumbnail in the
+    // outgoing layout. enableTabMode applies the new geometry just below.
+    {
+        ConnectionBlocker block(exifInfoConnection_);
+        exifInfo->set_active(enable ? options.filmStripShowFileNames : options.showFileNames);
+    }
     fileBrowser->enableTabMode(inTabMode);
 
     filmstripCenterConnection_.disconnect();

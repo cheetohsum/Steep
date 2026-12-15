@@ -108,11 +108,10 @@ protected:
     virtual void savePreviewSlotExtras (PreviewSlot& slot) const { (void)slot; }
     virtual void loadPreviewSlotExtras (const PreviewSlot& slot) { (void)slot; }
 
-    // Copy the live preview into the slot matching `size` (must be called with
-    // the write lock held). Returns false when there is nothing worth keeping.
-    bool stashPreviewForSize (hidpi::LogicalSize size, int deviceScale);
-    // Restore a previously rendered preview for `size`, if one is retained.
-    bool restorePreviewForSize (hidpi::LogicalSize size, int deviceScale);
+    // Called under the entry write lock after calcThumbnailSize has established
+    // the final destination. Queue entries manage their own preview updates.
+    virtual void onPreviewResized (hidpi::LogicalSize) {}
+    bool switchPreviewForSize (hidpi::LogicalSize previousSize);
     void invalidatePreviewSlots ();
 
     Glib::ustring dispname;

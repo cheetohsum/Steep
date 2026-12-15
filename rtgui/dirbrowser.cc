@@ -1847,68 +1847,74 @@ void DirBrowser::selectDir (Glib::ustring dir)
 
 bool DirBrowser::onMotionNotify(GdkEventMotion* event)
 {
-    {
-        Gtk::TreeModel::Path row;
-        Gtk::TreeViewColumn* col = nullptr;
-        int cx = 0, cy = 0;
-        if (!dirtree->get_path_at_pos(static_cast<int>(event->x), static_cast<int>(event->y), row, col, cx, cy)) {
-            row = Gtk::TreeModel::Path();
-        }
-        if (row != hoverRow_) {
-            hoverRow_ = row;
-            dirtree->queue_draw();
-        }
-    }
-
-    // Over a chip its tooltip takes the place of the thumbnail popup.
-    if (statsChipAt(static_cast<int>(event->x), static_cast<int>(event->y), nullptr, nullptr, nullptr)) {
-        hideHoverPopup();
-        return false;
-    }
-
-    // The rows already show their photos; the popup would repeat them.
-    if (App::get().options().folderPreviews) {
-        hideHoverPopup();
-        return false;
-    }
-
+    const int bx = static_cast<int>(event->x);
+    const int by = static_cast<int>(event->y);
     Gtk::TreeModel::Path path;
     Gtk::TreeViewColumn* column = nullptr;
-    int cell_x, cell_y;
+    int cx = 0, cy = 0;
+    if (!dirtree->get_path_at_pos(bx, by, path, column, cx, cy) || path.empty()) {
+        return onLeaveNotify(nullptr);
+    }
 
-    if (dirtree->get_path_at_pos(static_cast<int>(event->x), static_cast<int>(event->y),
-                                  path, column, cell_x, cell_y)) {
-        if (hoveredPath_.empty() || path != hoveredPath_) {
-            hoveredPath_ = path;
+    // GTK cannot compare an empty path. Only the two star cells change.
+    if (hoverRow_.empty() || path != hoverRow_) {
+        invalidateHoverRow(hoverRow_);
+        hoverRow_ = path;
+        invalidateHoverRow(hoverRow_);
+    }
 
-            if (popupVisible_) {
-                // Popup already showing — update immediately for new row
-                showHoverPopup(path);
-            } else {
-                // Start/restart delay timer — fires for whichever row is
-                // current when it expires (not the row at connect time)
-                hoverTimer_.disconnect();
-                hoverTimer_ = Glib::signal_timeout().connect([this]() -> bool {
-                    if (!hoveredPath_.empty()) {
-                        showHoverPopup(hoveredPath_);
-                    }
-                    return false;
-                }, 300);
-            }
+    // Inline previews never need a popup. Skip the chip text layout on
+    // this common path. Tooltip queries do their own chip hit testing.
+    if (App::get().options().folderPreviews ||
+        (column == &tvc && statsChipAt(path, bx, nullptr, nullptr))) {
+        if (!hoveredPath_.empty() || popupVisible_ || hoverTimer_.connected()) {
+            hideHoverPopup();
         }
-    } else {
-        hideHoverPopup();
+        return false;
+    }
+
+    if (hoveredPath_.empty() || path != hoveredPath_) {
+        hoveredPath_ = path;
+
+        if (popupVisible_) {
+            // Popup already showing — update immediately for new row
+            showHoverPopup(path);
+        } else {
+            // Start/restart delay timer — fires for whichever row is
+            // current when it expires (not the row at connect time)
+            hoverTimer_.disconnect();
+            hoverTimer_ = Glib::signal_timeout().connect([this]() -> bool {
+                if (!hoveredPath_.empty()) {
+                    showHoverPopup(hoveredPath_);
+                }
+                return false;
+            }, 300);
+        }
     }
     return false;  // don't consume — let hover_selection work
+}
+
+void DirBrowser::invalidateHoverRow(const Gtk::TreeModel::Path& path)
+{
+    if (path.empty() || !dirTreeModel || !dirTreeModel->get_iter(path)) {
+        return;
+    }
+    if (auto window = dirtree->get_bin_window()) {
+        Gdk::Rectangle area;
+        dirtree->get_background_area(path, tvc, area);
+        window->invalidate_rect(area, false);
+    }
 }
 
 bool DirBrowser::onLeaveNotify(GdkEventCrossing*)
 {
     if (!hoverRow_.empty()) {
+        invalidateHoverRow(hoverRow_);
         hoverRow_ = Gtk::TreeModel::Path();
-        dirtree->queue_draw();
     }
-    hideHoverPopup();
+    if (!hoveredPath_.empty() || popupVisible_ || hoverTimer_.connected()) {
+        hideHoverPopup();
+    }
     return false;
 }
 
@@ -3019,16 +3025,10 @@ void DirBrowser::queueFolderStatsRefresh (const Glib::ustring& dirname)
     }, 400);
 }
 
-// (bx, by) in the tree's bin-window coordinates.
-bool DirBrowser::statsChipAt (int bx, int by, Gtk::TreeModel::Path* pathOut, int* chipOut, Gdk::Rectangle* rectOut)
+// The row and horizontal position come from the same bin-window hit test.
+bool DirBrowser::statsChipAt (const Gtk::TreeModel::Path& path, int bx, int* chipOut, Gdk::Rectangle* rectOut)
 {
     if (!crt || !dirTreeModel) {
-        return false;
-    }
-    Gtk::TreeModel::Path path;
-    Gtk::TreeViewColumn* column = nullptr;
-    int cx = 0, cy = 0;
-    if (!dirtree->get_path_at_pos(bx, by, path, column, cx, cy) || column != &tvc) {
         return false;
     }
     auto iter = dirTreeModel->get_iter(path);
@@ -3057,9 +3057,6 @@ bool DirBrowser::statsChipAt (int bx, int by, Gtk::TreeModel::Path* pathOut, int
         const int left = x0 + c.x - kChipGap / 2;
         const int right = x0 + c.x + c.w + kChipGap / 2;
         if (bx >= left && bx < right) {
-            if (pathOut) {
-                *pathOut = path;
-            }
             if (chipOut) {
                 *chipOut = c.kind;
             }
@@ -3084,13 +3081,13 @@ bool DirBrowser::onQueryTooltip (int x, int y, bool keyboard, const Glib::RefPtr
     Gtk::TreeModel::Path path;
     int chip = 0;
     Gdk::Rectangle rect;
-    if (!statsChipAt(bx, by, &path, &chip, &rect)) {
+    Gtk::TreeViewColumn* column = nullptr;
+    int cx = 0, cy = 0;
+    if (!crt || !dirTreeModel || !dirtree->get_path_at_pos(bx, by, path, column, cx, cy) || column != &tvc) {
+        return false;
+    }
+    if (!statsChipAt(path, bx, &chip, &rect)) {
         // A name cut short shows in full.
-        Gtk::TreeViewColumn* column = nullptr;
-        int cx = 0, cy = 0;
-        if (!crt || !dirTreeModel || !dirtree->get_path_at_pos(bx, by, path, column, cx, cy) || column != &tvc) {
-            return false;
-        }
         auto row = dirTreeModel->get_iter(path);
         if (!row) {
             return false;

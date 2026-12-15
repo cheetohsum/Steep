@@ -652,43 +652,36 @@ bool FileBrowserEntry::imageUpdateMatchesCurrentPreview (hidpi::LogicalSize size
 void FileBrowserEntry::calcThumbnailSize ()
 {
     if (thumbnail) {
-        int ow = previewSize.width, oh = previewSize.height;
         thumbnail->getThumbnailSize(previewSize.width, previewSize.height);
         if (deliveredPreviewAspectRatio_ > 0.0) {
             previewSize.width = std::max(
                 1,
                 static_cast<int>(std::lround(previewSize.height * deliveredPreviewAspectRatio_)));
         }
-
-        hidpi::ScaledDeviceSize device = previewSize.scaleToDevice(activeDeviceScale);
-        size_t expected_size = [&]() {
-            int dataSize = device.width * device.height * 3;
-            return static_cast<size_t>(dataSize);
-        }();
-
-        if (ow != previewSize.width || oh != previewSize.height || preview.size() != expected_size) {
-            liveEditorPreview_.store(false, std::memory_order_release);
-            thumbnailRetryCount_.store(0, std::memory_order_release);
-            thumbnailRetryGeneration_.fetch_add(1, std::memory_order_acq_rel);
-            lazyThumbnailRequestPending.store(false, std::memory_order_release);
-
-            // A preview rendered earlier at exactly this size (typically the
-            // other view's thumbnail height) can be put straight back on
-            // screen — no worker job, no disk read, no pipeline run.
-            if (restorePreviewForSize(previewSize, pendingDeviceScale)) {
-                thumbnailPreviewUsable_.store(true, std::memory_order_release);
-                return;
-            }
-
-            thumbnailPreviewUsable_.store(false, std::memory_order_release);
-
-            // Nothing retained for the new size: keep the stale pixels so the
-            // cell keeps showing the photo (updateBackBuffer scales them to
-            // fit) instead of flashing an empty tile. The re-render is left to
-            // the viewport scan in ThumbBrowserBase::Internal::on_draw, which
-            // only queues work for entries the user can actually see.
-        }
     }
+}
+
+void FileBrowserEntry::onPreviewResized (hidpi::LogicalSize previousSize)
+{
+    if (!thumbnail) {
+        return;
+    }
+
+    const auto device = previewSize.scaleToDevice(activeDeviceScale);
+    if (previousSize == previewSize && activeDeviceScale == pendingDeviceScale
+            && previewDataLayout.width == device.width && previewDataLayout.height == device.height
+            && preview.size() == static_cast<std::size_t>(device.width) * device.height * 3) {
+        return;
+    }
+
+    liveEditorPreview_.store(false, std::memory_order_release);
+    thumbnailRetryCount_.store(0, std::memory_order_release);
+    thumbnailRetryGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    lazyThumbnailRequestPending.store(false, std::memory_order_release);
+
+    // The viewport scan queues visible misses. Keep the old pixels as a
+    // scaled placeholder until then, and reuse a retained size immediately.
+    thumbnailPreviewUsable_.store(switchPreviewForSize(previousSize), std::memory_order_release);
 }
 
 void FileBrowserEntry::savePreviewSlotExtras (PreviewSlot& slot) const

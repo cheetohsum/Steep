@@ -83,6 +83,7 @@ class FileBrowserEntry final : public ThumbBrowserEntryBase,
     void updateCursor (int x, int y);
     void drawStraightenGuide (Cairo::RefPtr<Cairo::Context> c);
     void customBackBufferUpdate (Cairo::RefPtr<Cairo::Context> c) override;
+    void onPreviewResized (hidpi::LogicalSize previousSize) override;
     void savePreviewSlotExtras (PreviewSlot& slot) const override;
     void loadPreviewSlotExtras (const PreviewSlot& slot) override;
     void refreshThumbnailImage(bool upgradeHint);

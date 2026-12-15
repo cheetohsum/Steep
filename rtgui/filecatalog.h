@@ -167,6 +167,7 @@ private:
     Gtk::ToggleButton* bRecursive;
     Gtk::ToggleButton* categoryButtons[23];
     Gtk::ToggleButton* exifInfo;
+    sigc::connection exifInfoConnection_;
     sigc::connection bCateg[23];
     Gtk::Image* iFilterClear, *igFilterClear;
     Gtk::Image* iranked[5], *igranked[5], *iUnRanked, *igUnRanked;

@@ -667,94 +667,66 @@ void ThumbBrowserEntryBase::getTextSizes (int& infow, int& infoh)
     textMetricsFont_ = fontKey;
 }
 
-bool ThumbBrowserEntryBase::stashPreviewForSize (hidpi::LogicalSize size, int deviceScale)
+bool ThumbBrowserEntryBase::switchPreviewForSize (hidpi::LogicalSize previousSize)
 {
-    if (preview.empty() || previewDataLayout.width <= 0 || previewDataLayout.height <= 0) {
-        return false;
-    }
+    const auto oldDevice = previousSize.scaleToDevice(activeDeviceScale);
+    const bool retain = activeDeviceScale == pendingDeviceScale && !preview.empty()
+        && oldDevice.width == previewDataLayout.width && oldDevice.height == previewDataLayout.height
+        && preview.size() == static_cast<std::size_t>(oldDevice.width) * oldDevice.height * 3;
 
-    if (preview.size() != static_cast<std::size_t>(previewDataLayout.width) * previewDataLayout.height * 3) {
-        return false;
-    }
-
-    const auto renderedSize = size.scaleToDevice(deviceScale);
-    if (renderedSize.width != previewDataLayout.width || renderedSize.height != previewDataLayout.height) {
-        return false; // A scaled placeholder is not a finished render at this size.
-    }
-
-    // Reuse the slot already describing this size, otherwise the oldest one.
-    PreviewSlot* target = nullptr;
+    const auto saveMetadata = [&](PreviewSlot& slot) {
+        slot.logicalSize = previousSize;
+        slot.deviceScale = activeDeviceScale;
+        slot.layout = previewDataLayout;
+        slot.valid = true;
+        slot.lastUse = ++previewSlotClock_;
+        savePreviewSlotExtras(slot);
+    };
 
     for (auto& slot : previewSlots_) {
-        if (slot.valid && slot.logicalSize == size && slot.deviceScale == deviceScale) {
-            target = &slot;
-            break;
-        }
-    }
-
-    if (!target) {
-        for (auto& slot : previewSlots_) {
-            if (!slot.valid) {
-                target = &slot;
-                break;
-            }
-        }
-    }
-
-    if (!target) {
-        target = &previewSlots_[0];
-
-        for (auto& slot : previewSlots_) {
-            if (slot.lastUse < target->lastUse) {
-                target = &slot;
-            }
-        }
-    }
-
-    target->logicalSize = size;
-    target->deviceScale = deviceScale;
-    target->layout = previewDataLayout;
-    target->data = preview;
-    target->valid = true;
-    target->lastUse = ++previewSlotClock_;
-    savePreviewSlotExtras(*target);
-
-    return true;
-}
-
-bool ThumbBrowserEntryBase::restorePreviewForSize (hidpi::LogicalSize size, int deviceScale)
-{
-    for (auto& slot : previewSlots_) {
-        if (!slot.valid || slot.deviceScale != deviceScale || !(slot.logicalSize == size)) {
+        if (!slot.valid || slot.deviceScale != pendingDeviceScale || !(slot.logicalSize == previewSize)) {
             continue;
         }
 
-        const std::size_t expectedSize =
-            static_cast<std::size_t>(slot.layout.width) * slot.layout.height * 3;
-
-        if (slot.data.size() != expectedSize || expectedSize == 0) {
+        const auto device = previewSize.scaleToDevice(pendingDeviceScale);
+        if (slot.layout.width != device.width || slot.layout.height != device.height || slot.data.empty()
+                || slot.data.size() != static_cast<std::size_t>(device.width) * device.height * 3) {
             slot.valid = false;
             continue;
         }
 
-        // Hand the pixels over rather than copying them: the live `preview`
-        // becomes the only copy of this size again, so an entry never holds
-        // more than one retained size plus the one on screen.
-        preview = std::move(slot.data);
-        previewDataLayout = slot.layout;
-        activeDeviceScale = deviceScale;
-        loadPreviewSlotExtras(slot);
-        slot.data.clear();
-        slot.data.shrink_to_fit();
-        slot.valid = false;
-
-        if (backBuffer) {
-            backBuffer->setDirty(true);
+        // Warm grid/filmstrip switch: exchange ownership of both RGB buffers
+        // and move the corresponding metadata with them. A scaled placeholder
+        // must never become a cached render of the size it was standing in for.
+        PreviewSlot outgoing;
+        if (retain) {
+            saveMetadata(outgoing);
+            outgoing.data.swap(preview);
         }
-
+        preview.swap(slot.data);
+        previewDataLayout = slot.layout;
+        activeDeviceScale = slot.deviceScale;
+        loadPreviewSlotExtras(slot);
+        slot = std::move(outgoing);
         return true;
     }
 
+    if (retain) {
+        // On a miss keep the current pixels on screen until the worker delivers
+        // the requested size. Only this path needs a second copy.
+        PreviewSlot* target = &previewSlots_[0];
+        for (auto& slot : previewSlots_) {
+            if (slot.valid && slot.deviceScale == activeDeviceScale && slot.logicalSize == previousSize) {
+                target = &slot;
+                break;
+            }
+            if (!slot.valid || (target->valid && slot.lastUse < target->lastUse)) {
+                target = &slot;
+            }
+        }
+        target->data = preview;
+        saveMetadata(*target);
+    }
     return false;
 }
 
@@ -797,12 +769,7 @@ void ThumbBrowserEntryBase::resize (int h)
 
     height = h;
 
-    // Retain the pixels rendered for the size we are leaving. The grid and the
-    // filmstrip ask for different heights, so keeping both lets a view switch
-    // restore finished thumbnails instead of re-rendering the folder.
-    if (activeDeviceScale == pendingDeviceScale) {
-        stashPreviewForSize(previewSize, activeDeviceScale);
-    }
+    const auto previousSize = previewSize;
 
     // dimensions of the button set (hidden if nothing to show)
     // In filmstrip mode, don't reserve space — overlays are drawn on the image
@@ -851,6 +818,7 @@ void ThumbBrowserEntryBase::resize (int h)
     }
 
     calcThumbnailSize ();  // recalculates previewSize
+    onPreviewResized(previousSize);
 
     width = previewSize.width + 2 * sideMargin + 2 * borderWidth;
 
@@ -866,11 +834,7 @@ void ThumbBrowserEntryBase::resize (int h)
         width = bsw + 2 * sideMargin + 2 * borderWidth;
     }
 
-    // calcThumbnailSize() above already reacted to the size change: it retains
-    // the outgoing pixels in a per-size slot, restores a previously rendered
-    // preview when one exists, and otherwise keeps the stale pixels as a
-    // scaled placeholder. Dropping the preview a second time here would undo
-    // that and force a full re-render of the whole folder on every view switch.
+    // The restored image or the scaled placeholder must appear on the next draw.
     if (backBuffer) {
         backBuffer->setDirty(true);    // This will force a backBuffer update on queue_draw
     }

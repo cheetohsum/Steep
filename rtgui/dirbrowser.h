@@ -159,7 +159,8 @@ private:
     void schedulePersistStats ();
     std::set<std::string> statsInFlight_;
     std::set<std::string> statsRedo_;
-    bool statsChipAt (int bx, int by, Gtk::TreeModel::Path* pathOut, int* chipOut, Gdk::Rectangle* rectOut);
+    void invalidateHoverRow(const Gtk::TreeModel::Path& path);
+    bool statsChipAt (const Gtk::TreeModel::Path& path, int bx, int* chipOut, Gdk::Rectangle* rectOut);
     bool onQueryTooltip (int x, int y, bool keyboard, const Glib::RefPtr<Gtk::Tooltip>& tooltip);
     std::set<std::string> pendingStatDirs_;
     sigc::connection statRefreshConn_;

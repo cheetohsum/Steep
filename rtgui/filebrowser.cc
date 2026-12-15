@@ -807,6 +807,12 @@ FileBrowser::FileBrowser () :
         atk_object_set_role(recentTagsIcon_->get_accessible()->gobj(), ATK_ROLE_PUSH_BUTTON);
         editTagsItem_->add(*tagsRow);
         photoTagsMenu_ = Gtk::manage(new Gtk::Menu());
+        // Keep the submenu accessible to keyboard navigation before it
+        // first opens. Only count tags when the user opens this submenu.
+        auto* placeholder = Gtk::manage(new Gtk::MenuItem(M("TAGS_MANAGE")));
+        photoTagsMenu_->append(*placeholder);
+        placeholder->show();
+        photoTagsMenu_->signal_show().connect(sigc::mem_fun(*this, &FileBrowser::rebuildPhotoTagsMenu_), false);
         editTagsItem_->set_submenu(*photoTagsMenu_);
         pmenu->attach(*editTagsItem_, 0, 1, p, p + 1);
         ++p;
@@ -1760,6 +1766,50 @@ FileBrowser::FileBrowser () :
     cachemenu->set_no_show_all(true);
     cachemenu->hide();
 
+    // The entries dispatch against the current selection at activation time.
+    // Keep their menu identities stable across popups and repeated actions.
+    {
+        // submenuDF
+        int rowIndex = 0;
+        Gtk::Menu* submenuDF = Gtk::manage (new Gtk::Menu ());
+        submenuDF->attach (*Gtk::manage(selectDF = new MyImageMenuItem (M("FILEBROWSER_SELECTDARKFRAME"), "menu-darkframe")), 0, 1, rowIndex, rowIndex + 1);
+        rowIndex++;
+        submenuDF->attach (*Gtk::manage(autoDF = new MyImageMenuItem (M("FILEBROWSER_AUTODARKFRAME"), "menu-darkframe-auto")), 0, 1, rowIndex, rowIndex + 1);
+        rowIndex++;
+        submenuDF->attach (*Gtk::manage(thisIsDF = new MyImageMenuItem (M("FILEBROWSER_MOVETODARKFDIR"), "menu-darkframe-move")), 0, 1, rowIndex, rowIndex + 1);
+        selectDF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), selectDF));
+        autoDF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), autoDF));
+        thisIsDF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), thisIsDF ));
+        submenuDF->show_all ();
+        menuDF->set_submenu (*submenuDF);
+
+        // submenuFF
+        rowIndex = 0;
+        Gtk::Menu* submenuFF = Gtk::manage (new Gtk::Menu ());
+        submenuFF->attach (*Gtk::manage(selectFF = new MyImageMenuItem (M("FILEBROWSER_SELECTFLATFIELD"), "menu-flatfield")), 0, 1, rowIndex, rowIndex + 1);
+        rowIndex++;
+        submenuFF->attach (*Gtk::manage(autoFF = new MyImageMenuItem (M("FILEBROWSER_AUTOFLATFIELD"), "menu-flatfield-auto")), 0, 1, rowIndex, rowIndex + 1);
+        rowIndex++;
+        submenuFF->attach (*Gtk::manage(thisIsFF = new MyImageMenuItem (M("FILEBROWSER_MOVETOFLATFIELDDIR"), "menu-flatfield-move")), 0, 1, rowIndex, rowIndex + 1);
+        selectFF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), selectFF));
+        autoFF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), autoFF));
+        thisIsFF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), thisIsFF ));
+        submenuFF->show_all ();
+        menuFF->set_submenu (*submenuFF);
+
+        // build cache sub menu
+        rowIndex = 0;
+        Gtk::Menu* cachesubmenu = Gtk::manage (new Gtk::Menu ());
+        cachesubmenu->attach (*Gtk::manage(clearFromCache = new MyImageMenuItem (M("FILEBROWSER_CACHECLEARFROMPARTIAL"), "menu-cache-partial")), 0, 1, rowIndex, rowIndex + 1);
+        rowIndex++;
+        cachesubmenu->attach (*Gtk::manage(clearFromCacheFull = new MyImageMenuItem (M("FILEBROWSER_CACHECLEARFROMFULL"), "menu-cache-clear")), 0, 1, rowIndex, rowIndex + 1);
+        rowIndex++;
+        clearFromCache->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), clearFromCache));
+        clearFromCacheFull->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), clearFromCacheFull));
+        cachesubmenu->show_all ();
+        cachemenu->set_submenu (*cachesubmenu);
+    }
+
         // Bottom tools group: hovering (or clicking) an icon opens that
         // tool's options menu directly below it (sort, file operations,
         // open-with, dark frame, flat field, cache)
@@ -2494,40 +2544,41 @@ std::vector<Glib::ustring> FileBrowser::selectedTagPaths_()
 {
     std::vector<Glib::ustring> paths;
     MYREADERLOCK(lock, entryRW);
+    paths.reserve(selected.size());
     for (auto* entry : selected) paths.push_back(entry->filename);
     return paths;
 }
 
 void FileBrowser::rebuildPhotoTagsMenu_()
 {
-    const auto paths = selectedTagPaths_();
-    editTagsItem_->set_sensitive(!paths.empty());
+    const auto paths = std::make_shared<const std::vector<Glib::ustring>>(selectedTagPaths_());
     for (auto* child : photoTagsMenu_->get_children()) photoTagsMenu_->remove(*child);
     const auto definitions = PhotoTags::instance().definitions();
     std::map<std::string, size_t> counts;
-    for (const auto& path : paths) for (const auto& key : PhotoTags::instance().tags(path)) ++counts[key];
-    auto* heading = Gtk::manage(new Gtk::MenuItem(Glib::ustring::compose(M("TAGS_SELECTION"), paths.size())));
+    for (const auto& path : *paths) for (const auto& key : PhotoTags::instance().tags(path)) ++counts[key];
+    auto* heading = Gtk::manage(new Gtk::MenuItem(Glib::ustring::compose(M("TAGS_SELECTION"), paths->size())));
     heading->set_sensitive(false);
     photoTagsMenu_->append(*heading);
-    if (!PhotoTags::instance().recentTags().empty()) {
+    const auto recentTags = PhotoTags::instance().recentTags();
+    if (!recentTags.empty()) {
         auto* recent = Gtk::manage(new Gtk::MenuItem(M("TAGS_RECENT")));
         auto* recentMenu = Gtk::manage(new Gtk::Menu());
         const auto last = PhotoTags::instance().lastAppliedTags();
         if (!last.empty()) {
             auto* repeat = Gtk::manage(new Gtk::MenuItem(M("TAGS_REPEAT_LAST")));
             repeat->signal_activate().connect([this, paths, last]() {
-                applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), paths, last);
+                applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), *paths, last);
             });
             recentMenu->append(*repeat);
             recentMenu->append(*Gtk::manage(new Gtk::SeparatorMenuItem()));
         }
-        for (const auto& key : PhotoTags::instance().recentTags()) {
+        for (const auto& key : recentTags) {
             const auto d = definitions.find(key);
             if (d == definitions.end()) continue;
             auto* item = Gtk::manage(new Gtk::MenuItem(d->second.name));
             item->set_tooltip_text(d->second.description);
             item->signal_activate().connect([this, paths, key]() {
-                applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), paths, {key});
+                applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), *paths, {key});
             });
             recentMenu->append(*item);
         }
@@ -2537,14 +2588,14 @@ void FileBrowser::rebuildPhotoTagsMenu_()
     }
     photoTagsMenu_->append(*Gtk::manage(new Gtk::SeparatorMenuItem()));
     for (const auto& d : definitions) {
-        auto* item = Gtk::manage(new Gtk::CheckMenuItem(Glib::ustring::compose("%1  (%2/%3)", d.second.name, counts[d.first], paths.size())));
-        item->set_active(!paths.empty() && counts[d.first] == paths.size());
-        item->set_inconsistent(counts[d.first] > 0 && counts[d.first] < paths.size());
+        auto* item = Gtk::manage(new Gtk::CheckMenuItem(Glib::ustring::compose("%1  (%2/%3)", d.second.name, counts[d.first], paths->size())));
+        item->set_active(!paths->empty() && counts[d.first] == paths->size());
+        item->set_inconsistent(counts[d.first] > 0 && counts[d.first] < paths->size());
         item->set_tooltip_text(d.second.description + "\n" + M("TAGS_QUICK_HINT"));
         item->signal_activate().connect([this, paths, key = d.first, item]() {
             // A mixed selection always adds the tag; only a fully checked row removes it.
             const bool add = item->get_inconsistent() || item->get_active();
-            applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), paths,
+            applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), *paths,
                            add ? PhotoTags::Tags{key} : PhotoTags::Tags{},
                            add ? PhotoTags::Tags{} : PhotoTags::Tags{key});
         });
@@ -2553,17 +2604,16 @@ void FileBrowser::rebuildPhotoTagsMenu_()
     photoTagsMenu_->append(*Gtk::manage(new Gtk::SeparatorMenuItem()));
     auto* manage = Gtk::manage(new Gtk::MenuItem(M("TAGS_MANAGE")));
     manage->signal_activate().connect([this, paths]() {
-        editPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), paths);
+        editPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), *paths);
     });
     photoTagsMenu_->append(*manage);
-    photoTagsMenu_->show_all();
-    if (recentTagsIcon_) recentTagsIcon_->set_visible(!paths.empty() && !PhotoTags::instance().recentTags().empty());
+    for (auto* child : photoTagsMenu_->get_children()) child->show_all();
 }
 
 void FileBrowser::showRecentPhotoTags_()
 {
-    const auto paths = selectedTagPaths_();
-    if (paths.empty()) return;
+    const auto paths = std::make_shared<const std::vector<Glib::ustring>>(selectedTagPaths_());
+    if (paths->empty()) return;
     if (!recentTagsPopover_) recentTagsPopover_ = std::make_unique<steepui::ListPopover>(*this);
     recentTagsPopover_->clear();
     const auto definitions = PhotoTags::instance().definitions();
@@ -2578,7 +2628,7 @@ void FileBrowser::showRecentPhotoTags_()
         }
         auto* repeat = recentTagsPopover_->addItem(M("TAGS_REPEAT_LAST"), [this, paths, last]() {
             recentTagsPopover_->popdown();
-            applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), paths, last);
+            applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), *paths, last);
         });
         repeat->set_tooltip_text(names);
         recentTagsPopover_->addSeparator();
@@ -2588,7 +2638,7 @@ void FileBrowser::showRecentPhotoTags_()
         if (d == definitions.end()) continue;
         auto* row = recentTagsPopover_->addItem(d->second.name, [this, paths, key]() {
             recentTagsPopover_->popdown();
-            applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), paths, {key});
+            applyPhotoTags(dynamic_cast<Gtk::Window*>(get_toplevel()), *paths, {key});
         });
         row->set_tooltip_text(d->second.description);
     }
@@ -2601,10 +2651,11 @@ void FileBrowser::showRecentPhotoTags_()
 
 void FileBrowser::rightClicked ()
 {
-    rebuildPhotoTagsMenu_();
-
+    const bool hasRecentTags = !PhotoTags::instance().recentTags().empty();
     {
         MYREADERLOCK(l, entryRW);
+        editTagsItem_->set_sensitive(!selected.empty());
+        if (recentTagsIcon_) recentTagsIcon_->set_visible(!selected.empty() && hasRecentTags);
 
         trash->set_sensitive (false);
         untrash->set_sensitive (false);
@@ -2630,46 +2681,6 @@ void FileBrowser::rightClicked ()
         autoEditMenu->set_sensitive(!quickActionRunning_ && !selected.empty());
         autoLevel->set_sensitive(!quickActionRunning_ && !selected.empty());
     }
-
-    // submenuDF
-    int p = 0;
-    Gtk::Menu* submenuDF = Gtk::manage (new Gtk::Menu ());
-    submenuDF->attach (*Gtk::manage(selectDF = new MyImageMenuItem (M("FILEBROWSER_SELECTDARKFRAME"), "menu-darkframe")), 0, 1, p, p + 1);
-    p++;
-    submenuDF->attach (*Gtk::manage(autoDF = new MyImageMenuItem (M("FILEBROWSER_AUTODARKFRAME"), "menu-darkframe-auto")), 0, 1, p, p + 1);
-    p++;
-    submenuDF->attach (*Gtk::manage(thisIsDF = new MyImageMenuItem (M("FILEBROWSER_MOVETODARKFDIR"), "menu-darkframe-move")), 0, 1, p, p + 1);
-    selectDF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), selectDF));
-    autoDF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), autoDF));
-    thisIsDF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), thisIsDF ));
-    submenuDF->show_all ();
-    menuDF->set_submenu (*submenuDF);
-
-    // submenuFF
-    p = 0;
-    Gtk::Menu* submenuFF = Gtk::manage (new Gtk::Menu ());
-    submenuFF->attach (*Gtk::manage(selectFF = new MyImageMenuItem (M("FILEBROWSER_SELECTFLATFIELD"), "menu-flatfield")), 0, 1, p, p + 1);
-    p++;
-    submenuFF->attach (*Gtk::manage(autoFF = new MyImageMenuItem (M("FILEBROWSER_AUTOFLATFIELD"), "menu-flatfield-auto")), 0, 1, p, p + 1);
-    p++;
-    submenuFF->attach (*Gtk::manage(thisIsFF = new MyImageMenuItem (M("FILEBROWSER_MOVETOFLATFIELDDIR"), "menu-flatfield-move")), 0, 1, p, p + 1);
-    selectFF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), selectFF));
-    autoFF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), autoFF));
-    thisIsFF->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), thisIsFF ));
-    submenuFF->show_all ();
-    menuFF->set_submenu (*submenuFF);
-
-    // build cache sub menu
-    p = 0;
-    Gtk::Menu* cachesubmenu = Gtk::manage (new Gtk::Menu ());
-    cachesubmenu->attach (*Gtk::manage(clearFromCache = new MyImageMenuItem (M("FILEBROWSER_CACHECLEARFROMPARTIAL"), "menu-cache-partial")), 0, 1, p, p + 1);
-    p++;
-    cachesubmenu->attach (*Gtk::manage(clearFromCacheFull = new MyImageMenuItem (M("FILEBROWSER_CACHECLEARFROMFULL"), "menu-cache-clear")), 0, 1, p, p + 1);
-    p++;
-    clearFromCache->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), clearFromCache));
-    clearFromCacheFull->signal_activate().connect (sigc::bind(sigc::mem_fun(*this, &FileBrowser::menuItemActivated), clearFromCacheFull));
-    cachesubmenu->show_all ();
-    cachemenu->set_submenu (*cachesubmenu);
 
     // Save-image and external-editor live in the inline Actions row now;
     // their identity items stay hidden in every mode.
