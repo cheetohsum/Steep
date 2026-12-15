@@ -311,6 +311,9 @@ struct LensBlurParams {
     // from it. Needs no depth map.
     int focusMode;
     double planeAngle;     // degrees, 0 = a horizontal band, -90..90
+    // Scene depth with no focus point placed: focus where the subject model
+    // finds the subject; off (or no subject found) uses `depth`.
+    bool focusSubject;
     double glow;           // 0-100: wide-open veil, when no lens is chosen
 
     LensBlurParams();

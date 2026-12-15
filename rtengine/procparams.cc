@@ -756,6 +756,7 @@ LensBlurParams::LensBlurParams():
     focusY(-1.0),
     focusMode(0),
     planeAngle(0.0),
+    focusSubject(true),
     glow(0.0)
 {
 }
@@ -777,6 +778,7 @@ bool LensBlurParams::operator==(const LensBlurParams &other) const
         && focusY == other.focusY
         && focusMode == other.focusMode
         && planeAngle == other.planeAngle
+        && focusSubject == other.focusSubject
         && glow == other.glow;
 }
 
@@ -4401,6 +4403,7 @@ int ProcParams::save(const Glib::ustring& fname, const Glib::ustring& fname2, bo
         saveToKeyfile(!pedited || pedited->lensBlur.focusY, "Lens Blur", "FocusY", lensBlur.focusY, keyFile);
         saveToKeyfile(!pedited || pedited->lensBlur.focusMode, "Lens Blur", "FocusMode", lensBlur.focusMode, keyFile);
         saveToKeyfile(!pedited || pedited->lensBlur.planeAngle, "Lens Blur", "PlaneAngle", lensBlur.planeAngle, keyFile);
+        saveToKeyfile(!pedited || pedited->lensBlur.focusSubject, "Lens Blur", "FocusSubject", lensBlur.focusSubject, keyFile);
         saveToKeyfile(!pedited || pedited->lensBlur.glow, "Lens Blur", "Glow", lensBlur.glow, keyFile);
 
 // Channel mixer
@@ -6016,6 +6019,17 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
             assignFromKeyfile(keyFile, "Lens Blur", "FocusY", lensBlur.focusY, pedited->lensBlur.focusY);
             assignFromKeyfile(keyFile, "Lens Blur", "FocusMode", lensBlur.focusMode, pedited->lensBlur.focusMode);
             assignFromKeyfile(keyFile, "Lens Blur", "PlaneAngle", lensBlur.planeAngle, pedited->lensBlur.planeAngle);
+            if (keyFile.has_key("Lens Blur", "FocusSubject")) {
+                assignFromKeyfile(keyFile, "Lens Blur", "FocusSubject", lensBlur.focusSubject, pedited->lensBlur.focusSubject);
+            } else if (lensBlur.enabled && lensBlur.amount > 0.0 && lensBlur.focusMode != 1) {
+                // Saved with the blur in use before focus could follow the
+                // subject: it focused at the Focus depth slider, and keeps
+                // doing so.
+                lensBlur.focusSubject = false;
+                if (pedited) {
+                    pedited->lensBlur.focusSubject = true;
+                }
+            }
             assignFromKeyfile(keyFile, "Lens Blur", "Glow", lensBlur.glow, pedited->lensBlur.glow);
         }
 
@@ -6054,6 +6068,7 @@ int ProcParams::load(const Glib::ustring& fname, ParamsEdited* pedited, bool fil
                     pedited->lensBlur.range = pedited->lensBlur.model = pedited->lensBlur.lens = true;
                     pedited->lensBlur.aperture = pedited->lensBlur.focusX = pedited->lensBlur.focusY = true;
                     pedited->lensBlur.focusMode = pedited->lensBlur.planeAngle = pedited->lensBlur.glow = true;
+                    pedited->lensBlur.focusSubject = true;
                 }
             }
         }

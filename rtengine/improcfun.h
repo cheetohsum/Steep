@@ -729,6 +729,8 @@ enum class BlurType {
     static bool lensBlurSceneActive(const procparams::LensBlurParams &params);
     // False for a tilted focus plane, which is drawn without a depth map.
     static bool lensBlurSceneNeedsDepth(const procparams::LensBlurParams &params);
+    // ...and where in that depth the subject is (PartnerDepth::subjectDepth).
+    static bool lensBlurSceneNeedsSubject(const procparams::LensBlurParams &params);
     // Everything lensBlurScene's result depends on besides its source image
     // and the depth map, for a caller that keeps the result.
     static std::string lensBlurSceneKey(const procparams::LensBlurParams &params, double expcomp);

@@ -46,6 +46,14 @@ struct PartnerDepth {
     // DepthEstimator::depth): relative distance at `d` is 1 / (1 - d * (1 -
     // farRatio)). Only scene maps carry it; 0 reads as "out to infinity".
     float farRatio = 0.f;
+    // Scene maps asked for with `findSubject`: the depth value (as in
+    // `depth`) of what the subject model picks out -- the median over its
+    // pixels, weighted by how surely each is subject. Negative when there is
+    // no subject model or nothing in the frame stands out as one.
+    float subjectDepth = -1.f;
+    // Looked for, whatever came of it. Stays false when the model failed to
+    // run (out of memory), so that it is tried again.
+    bool subjectResolved = false;
 
     bool valid() const
     {
@@ -108,10 +116,13 @@ public:
     // full size, which the returned map covers. Estimated on the calling
     // thread the first time; afterwards reused while the frame keeps its
     // shape and content, so a preview's map also serves the detail windows
-    // and an export from the same session.
+    // and an export from the same session. `findSubject` also fills in
+    // subjectDepth, for a map already in the store too; only then is the
+    // subject model loaded or run.
     std::shared_ptr<const PartnerDepth> getSceneDepth(const std::string& imageId, const Imagefloat& source,
                                                       int fullWidth, int fullHeight, const Glib::ustring& workingProfile,
-                                                      const std::function<void(std::shared_ptr<const PartnerDepth>)>& onBase = {});
+                                                      const std::function<void(std::shared_ptr<const PartnerDepth>)>& onBase = {},
+                                                      bool findSubject = false);
 
     // Cache-only: the newest scene map of imageId whose frame has this
     // shape, or nullptr. Never runs the model, so a filter can ask on every

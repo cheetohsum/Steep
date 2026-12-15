@@ -56,6 +56,8 @@ public:
     // GPU) tries again, after freeing the other models; at most every 30 s,
     // blocking. True when the model is loaded.
     bool retryLoad();
+    // Not loaded, but only for want of memory: there is a model to try again.
+    bool loadPending() const;
 
     // Planar linear RGB [0,65535] in, one saliency map in 0..1 at the same
     // size out. Empty when the model is unavailable.

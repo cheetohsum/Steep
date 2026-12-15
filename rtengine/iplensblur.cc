@@ -2400,6 +2400,9 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
 
         if (pointed) {
             focusAtPoint(*depth, params.focusX * fullW, params.focusY * fullH, uFocus);
+        } else if (params.focusSubject && depth->subjectDepth >= 0.f) {
+            // No point placed: the subject is what a photographer focuses on.
+            uFocus = lenscharacter::inverseDistance(depth->subjectDepth, depth->farRatio);
         }
     }
 
@@ -2693,14 +2696,20 @@ bool ImProcFunctions::lensBlurSceneNeedsDepth(const LensBlurParams &params)
     return lensBlurSceneActive(params) && params.focusMode != 1;
 }
 
+bool ImProcFunctions::lensBlurSceneNeedsSubject(const LensBlurParams &params)
+{
+    return lensBlurSceneNeedsDepth(params) && params.focusSubject && (params.focusX < 0.0 || params.focusY < 0.0);
+}
+
 std::string ImProcFunctions::lensBlurSceneKey(const LensBlurParams &params, double expcomp)
 {
     char numbers[256];
     // Exposure compensation is not part of it: see depthLensBlur's white.
     (void)expcomp;
-    std::snprintf(numbers, sizeof(numbers), "%d|%.4f|%.4f|%.4f|%d|%d|%.4f|%.6f|%.6f|%d|%.4f|%.4f|", params.model,
+    std::snprintf(numbers, sizeof(numbers), "%d|%.4f|%.4f|%.4f|%d|%d|%.4f|%.6f|%.6f|%d|%.4f|%.4f|%d|", params.model,
                   params.amount, params.cateye, params.bokeh, params.depth, params.range, params.aperture,
-                  params.focusX, params.focusY, params.focusMode, params.planeAngle, params.glow);
+                  params.focusX, params.focusY, params.focusMode, params.planeAngle, params.glow,
+                  params.focusSubject ? 1 : 0);
     return std::string(numbers) + params.shape.raw() + "|" + params.lens.raw();
 }
 

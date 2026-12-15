@@ -697,6 +697,7 @@ public:
         std::unique_ptr<Imagefloat> input;
         int fullW = 0;
         int fullH = 0;
+        bool findSubject = false;
     };
 
     static SceneDepthWorker& instance()
@@ -719,13 +720,16 @@ public:
     // a few, so one estimated here may have been pushed out by other photos
     // since; that is estimated again, but not more often than every few
     // seconds, so a map that can never be found cannot spin the pipeline.
-    bool known(const std::string& imageId, std::uint64_t key, bool haveMap, const void* owner,
+    // `haveSubject`: that map has had its subject looked for, if one is
+    // wanted. Failing that takes a minute's wait, as the model ran out of
+    // memory and each try is seconds of work.
+    bool known(const std::string& imageId, std::uint64_t key, bool haveMap, bool haveSubject, const void* owner,
                std::function<void(bool)>& onReady, SceneDepthRequest& state)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (doneId_ == imageId && doneKey_ == key) {
-            if (doneOk_ && !haveMap
-                    && std::chrono::steady_clock::now() - doneAt_ > std::chrono::seconds(5)) {
+            if (doneOk_ && !(haveMap && haveSubject)
+                    && std::chrono::steady_clock::now() - doneAt_ > std::chrono::seconds(haveMap ? 60 : 5)) {
                 return false;
             }
             state = doneOk_ ? SceneDepthRequest::READY : SceneDepthRequest::UNAVAILABLE;
@@ -880,7 +884,7 @@ private:
                     job->imageId, *job->input, job->fullW, job->fullH, job->workingProfile,
                     [&](std::shared_ptr<const PartnerDepth> base) {
                         publishBase(*job, std::move(base), startUs);
-                    });
+                    }, job->findSubject);
                 ok = depth && depth->valid();
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "Scene depth: estimation threw: %s\n", e.what());
@@ -940,15 +944,15 @@ private:
     std::chrono::steady_clock::time_point doneAt_;
 };
 
-// Everything the depth estimate depends on: the frame's geometry and the
-// profile its pixels are in.
-std::uint64_t sceneDepthKey(const procparams::ProcParams& params)
+// Everything the depth estimate depends on: the frame's geometry, the
+// profile its pixels are in and whether the subject is looked for too.
+std::uint64_t sceneDepthKey(const procparams::ProcParams& params, bool findSubject)
 {
     std::uint64_t key = aiMaskGeometryKey(params);
     for (const char c : params.icm.workingProfile.raw()) {
         key = (key ^ static_cast<unsigned char>(c)) * 1099511628211ull;
     }
-    return key;
+    return findSubject ? (key ^ 1u) * 1099511628211ull : key;
 }
 
 }
@@ -963,7 +967,8 @@ void warmSceneDepthModel()
 std::shared_ptr<const PartnerDepth> previewSceneDepth(const std::string& imageId,
                        const procparams::ProcParams& params, int fullW, int fullH)
 {
-    return SceneDepthWorker::instance().preview(imageId, sceneDepthKey(params), fullW, fullH);
+    const bool findSubject = ImProcFunctions::lensBlurSceneNeedsSubject(params.lensBlur);
+    return SceneDepthWorker::instance().preview(imageId, sceneDepthKey(params, findSubject), fullW, fullH);
 }
 
 SceneDepthRequest requestSceneDepth(ImageSource* source, const procparams::ProcParams& params,
@@ -975,15 +980,19 @@ SceneDepthRequest requestSceneDepth(ImageSource* source, const procparams::ProcP
     }
 
     const std::string imageId = source->getFileName().raw();
-    const std::uint64_t key = sceneDepthKey(params);
+    const bool needSubject = ImProcFunctions::lensBlurSceneNeedsSubject(params.lensBlur);
     SceneDepthWorker& worker = SceneDepthWorker::instance();
     SceneDepthRequest state = SceneDepthRequest::UNAVAILABLE;
     int fullW = 0;
     int fullH = 0;
     source->getFullSize(fullW, fullH, getCoarseBitMask(params.coarse));
-    const bool haveMap = static_cast<bool>(
-        PartnerDepthStore::getInstance().peekSceneDepth(imageId, fullW, fullH, params.icm.workingProfile));
-    if (worker.known(imageId, key, haveMap, owner, onReady, state)) {
+    const auto map = PartnerDepthStore::getInstance().peekSceneDepth(imageId, fullW, fullH, params.icm.workingProfile);
+    const bool haveMap = bool(map);
+    const bool haveSubject = !needSubject || (map && map->subjectResolved);
+    // Placing a focus point over a map that has its subject asks for nothing new.
+    const bool findSubject = needSubject || (map && map->subjectResolved);
+    const std::uint64_t key = sceneDepthKey(params, findSubject);
+    if (worker.known(imageId, key, haveMap, haveSubject, owner, onReady, state)) {
         return state;
     }
 
@@ -998,6 +1007,7 @@ SceneDepthRequest requestSceneDepth(ImageSource* source, const procparams::ProcP
     job->imageId = imageId;
     job->key = key;
     job->workingProfile = params.icm.workingProfile;
+    job->findSubject = findSubject;
     job->input = std::move(input);
     worker.submit(std::move(job), owner, onReady);
     return SceneDepthRequest::PENDING;
@@ -1019,10 +1029,13 @@ std::shared_ptr<const PartnerDepth> prepareSceneDepth(ImageSource* source, const
     int fullH = 0;
     source->getFullSize(fullW, fullH, getCoarseBitMask(params.coarse));
     const std::string imageId = source->getFileName().raw();
+    const bool findSubject = ImProcFunctions::lensBlurSceneNeedsSubject(params.lensBlur);
     const auto depth = PartnerDepthStore::getInstance().getSceneDepth(imageId, *input, fullW, fullH,
-                                                                      params.icm.workingProfile);
-    const bool ok = depth && depth->valid();
-    SceneDepthWorker::instance().markDone(imageId, sceneDepthKey(params), ok);
+                                                                      params.icm.workingProfile, {}, findSubject);
+    // Without the subject the export would focus at the Focus depth slider,
+    // and not look like the photo in the editor.
+    const bool ok = depth && depth->valid() && (depth->subjectResolved || !findSubject);
+    SceneDepthWorker::instance().markDone(imageId, sceneDepthKey(params, findSubject), ok);
     return ok ? depth : nullptr;
 }
 

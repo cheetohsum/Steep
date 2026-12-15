@@ -84,6 +84,7 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     EvLensBlurAperture = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_APERTURE");
     EvLensBlurFocusPoint = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_FOCUSPOINT");
     EvLensBlurFocusMode = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_FOCUSMODE");
+    EvLensBlurFocusSubject = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_FOCUSSUBJECT");
     EvLensBlurPlaneAngle = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_PLANEANGLE");
     EvLensBlurGlow = m->newEvent(RGBCURVE, "HISTORY_MSG_LENSBLUR_GLOW");
 
@@ -254,6 +255,13 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
     pickRow->pack_start(*clearFocus, Gtk::PACK_SHRINK);
     focusContent->pack_start(*pickRow, Gtk::PACK_SHRINK);
 
+    // Without a point, focus where the subject is; off, Focus depth decides.
+    focusSubject = Gtk::manage(new Gtk::CheckButton(M("TP_LENSBLUR_FOCUSSUBJECT")));
+    focusSubject->set_tooltip_text(M("TP_LENSBLUR_FOCUSSUBJECT_TOOLTIP"));
+    focusSubject->set_active(true);
+    focusSubjectConn = focusSubject->signal_toggled().connect(sigc::mem_fun(*this, &LensBlur::focusSubjectToggled));
+    focusContent->pack_start(*focusSubject, Gtk::PACK_SHRINK);
+
     depth = Gtk::manage(new Adjuster(M("TP_LENSBLUR_DEPTH"), 0., 100., 1., 50.));
     depth->setAdjusterListener(this);
     std::vector<GradientMilestone> depthGrad;
@@ -383,6 +391,16 @@ void LensBlur::focusModeChanged()
     }
 }
 
+void LensBlur::focusSubjectToggled()
+{
+    updateSensitivity();
+    model = 2;
+    autoEnable();
+    if (listener && getEnabled()) {
+        listener->panelChanged(EvLensBlurFocusSubject, focusSubject->get_active() ? M("GENERAL_ENABLED") : M("GENERAL_DISABLED"));
+    }
+}
+
 void LensBlur::lensChanged()
 {
     // A heading is not a lens: put the last real choice back.
@@ -413,7 +431,13 @@ void LensBlur::updateSensitivity()
     clearFocus->set_sensitive(focusX >= 0.0 && focusY >= 0.0);
     // Show only the controls that affect the current focus mode.
     const bool plane = planeMode();
+    // A placed point decides the distance; without one the subject does,
+    // when asked to, and otherwise the slider.
+    const bool pointed = focusX >= 0.0 && focusY >= 0.0;
+    focusSubject->set_visible(!plane);
+    focusSubject->set_sensitive(!pointed);
     depth->set_visible(!plane);
+    depth->set_sensitive(!pointed && !focusSubject->get_active());
     nearFarBox->set_visible(!plane);
     planeAngle->set_visible(plane);
 }
@@ -691,6 +715,13 @@ void LensBlur::read(const ProcParams *pp, const ParamsEdited *pedited)
             lensConn.block(false);
         }
     }
+    {
+        const bool wasBlocked = focusSubjectConn.block(true);
+        focusSubject->set_active(pp->lensBlur.focusSubject);
+        if (!wasBlocked) {
+            focusSubjectConn.block(false);
+        }
+    }
     setFocusPoint(pp->lensBlur.focusX, pp->lensBlur.focusY, false);
 
     shape = pp->lensBlur.shape;
@@ -710,6 +741,7 @@ void LensBlur::write(ProcParams *pp, ParamsEdited *pedited)
     pp->lensBlur.glow = glow->getValue();
     pp->lensBlur.planeAngle = planeAngle->getValue();
     pp->lensBlur.focusMode = planeMode() ? 1 : 0;
+    pp->lensBlur.focusSubject = focusSubject->get_active();
     pp->lensBlur.lens = lens->get_active_id();
     pp->lensBlur.focusX = focusX;
     pp->lensBlur.focusY = focusY;
@@ -729,6 +761,7 @@ void LensBlur::write(ProcParams *pp, ParamsEdited *pedited)
         pedited->lensBlur.glow = glow->getEditedState();
         pedited->lensBlur.planeAngle = planeAngle->getEditedState();
         pedited->lensBlur.focusMode = true;
+        pedited->lensBlur.focusSubject = true;
         pedited->lensBlur.lens = true;
         pedited->lensBlur.focusX = true;
         pedited->lensBlur.focusY = true;

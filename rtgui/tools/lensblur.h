@@ -51,6 +51,9 @@ private:
     // "0": blur from the scene depth map. "1": a tilted focus plane.
     MyComboBoxText *focusMode;
     sigc::connection focusModeConn;
+    // Scene depth, no point placed: focus on the detected subject.
+    Gtk::CheckButton *focusSubject;
+    sigc::connection focusSubjectConn;
     Gtk::Box *nearFarBox;
 
     // Focus point on the canvas: placed by clicking or dragging on the
@@ -91,6 +94,7 @@ private:
     rtengine::ProcEvent EvLensBlurAperture;
     rtengine::ProcEvent EvLensBlurFocusPoint;
     rtengine::ProcEvent EvLensBlurFocusMode;
+    rtengine::ProcEvent EvLensBlurFocusSubject;
     rtengine::ProcEvent EvLensBlurPlaneAngle;
     rtengine::ProcEvent EvLensBlurGlow;
 
@@ -100,6 +104,7 @@ private:
     void toggleFocus();
     void lensChanged();
     void focusModeChanged();
+    void focusSubjectToggled();
     bool planeMode() const;
     void pickToggled();
     void clearFocusPoint();

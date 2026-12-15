@@ -379,6 +379,12 @@ bool AISubjectEngine::retryLoad()
     return init(path);
 }
 
+bool AISubjectEngine::loadPending() const
+{
+    std::lock_guard<std::mutex> lock(pImpl->initMutex);
+    return !pImpl->initialized && !pImpl->retryPath.empty();
+}
+
 void AISubjectEngine::waitForDeferredInit() const
 {
     std::unique_lock<std::mutex> lock(pImpl->loadMutex);

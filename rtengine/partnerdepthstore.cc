@@ -33,14 +33,131 @@
 #include <glibmm/miscutils.h>
 
 #include "aiidlereaper.h"
+#ifdef RT_AI_MASKING
+#include "aisubjectmodel.h"
+#endif
 #include "cache.h"
+#include "color.h"
 #include "compositemath.h"
 #include "depthestimator.h"
+#include "iccstore.h"
 #include "imagefloat.h"
 #include "partnerimagestore.h"
 
 namespace rtengine
 {
+
+namespace
+{
+
+// How surely each pixel of the scene frame is subject, 0..1 at the frame's
+// size; empty when there is no subject model. `failed` when there is one but
+// it could not run.
+array2D<float> subjectSaliency(const Imagefloat& source, const Glib::ustring& workingProfile, bool& failed)
+{
+    array2D<float> saliency;
+    failed = false;
+#ifdef RT_AI_MASKING
+    AISubjectEngine& engine = getAISubjectEngine();
+
+    if (!engine.isInitialized()) {
+        engine.waitForDeferredInit();
+    }
+
+    if (!engine.isInitialized() && !engine.retryLoad()) {
+        failed = engine.loadPending();
+        return saliency;
+    }
+
+    // The model is given sRGB primaries, as the AI masks give it.
+    const int w = source.getWidth();
+    const int h = source.getHeight();
+    const auto matrix = ICCStore::getInstance()->workingSpaceMatrix(workingProfile);
+    Imagefloat srgb(w, h);
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            float X, Y, Z;
+            Color::rgbxyz(source.r(y, x), source.g(y, x), source.b(y, x), X, Y, Z, matrix);
+            Color::xyz2srgb(X, Y, Z, srgb.r(y, x), srgb.g(y, x), srgb.b(y, x));
+        }
+    }
+
+    array2D<float> map = engine.saliency(srgb.r.ptrs, srgb.g.ptrs, srgb.b.ptrs, w, h, true);
+
+    if (map.getWidth() == w && map.getHeight() == h) {
+        saliency(w, h);
+        for (int y = 0; y < h; ++y) {
+            std::copy(map[y], map[y] + w, saliency[y]);
+        }
+    } else {
+        failed = true;
+    }
+#else
+    (void)source;
+    (void)workingProfile;
+#endif
+    return saliency;
+}
+
+// Where the subject is, in the map's depth values. A weighted median, so the
+// subject's outline (where the map ramps into the background) and a stray
+// bright patch of background carry little weight. -1 without a clear subject
+// (under 0.5% of the frame surely subject).
+float subjectDepthOf(const PartnerDepth& depth, const array2D<float>& saliency)
+{
+    const int sw = saliency.getWidth();
+    const int sh = saliency.getHeight();
+
+    if (sw < 1 || sh < 1) {
+        return -1.f;
+    }
+
+    std::vector<std::pair<float, float>> samples;   // depth, weight
+    samples.reserve(static_cast<size_t>(depth.width) * depth.height / 4);
+    double total = 0.0;
+    int sure = 0;
+
+    for (int y = 0; y < depth.height; ++y) {
+        const int sy = std::min(sh - 1, static_cast<int>((y + 0.5) * sh / depth.height));
+
+        for (int x = 0; x < depth.width; ++x) {
+            const float d = depth.depth[y][x];
+            const int sx = std::min(sw - 1, static_cast<int>((x + 0.5) * sw / depth.width));
+            const float s = saliency[sy][sx];
+
+            if (d < 0.f || !(s >= 0.5f)) {
+                continue;
+            }
+
+            // Weight rises from nothing at 0.5 to full at 1: the outline's
+            // half-sure pixels count least.
+            const float weight = 2.f * (s - 0.5f);
+            samples.emplace_back(d, weight);
+            total += weight;
+            sure += s >= 0.9f;
+        }
+    }
+
+    if (sure < 0.005 * depth.width * depth.height || total <= 0.0) {
+        return -1.f;
+    }
+
+    std::sort(samples.begin(), samples.end());
+    double run = 0.0;
+
+    for (const auto& sample : samples) {
+        run += sample.second;
+
+        if (run >= 0.5 * total) {
+            return sample.first;
+        }
+    }
+
+    return samples.back().first;
+}
+
+}
 
 float PartnerDepth::sample(float u, float v) const
 {
@@ -346,7 +463,8 @@ std::shared_ptr<const PartnerDepth> PartnerDepthStore::getDepth(const Glib::ustr
 
 std::shared_ptr<const PartnerDepth> PartnerDepthStore::getSceneDepth(const std::string& imageId, const Imagefloat& source,
                                                                      int fullWidth, int fullHeight, const Glib::ustring& workingProfile,
-                                                                     const std::function<void(std::shared_ptr<const PartnerDepth>)>& onBase)
+                                                                     const std::function<void(std::shared_ptr<const PartnerDepth>)>& onBase,
+                                                                     bool findSubject)
 {
     if (imageId.empty() || source.getWidth() < 8 || source.getHeight() < 8 || !available()) {
         return nullptr;
@@ -369,12 +487,41 @@ std::shared_ptr<const PartnerDepth> PartnerDepthStore::getSceneDepth(const std::
         return nullptr;
     };
 
-    {
+    const auto lookUp = [&]() {
         std::lock_guard<std::mutex> lock(impl->sceneMutex);
+        return find();
+    };
+    auto hit = lookUp();
 
-        if (auto hit = find()) {
-            return hit;
+    if (hit && (hit->subjectResolved || !findSubject)) {
+        return hit;
+    }
+
+    // Before taking the estimator: the subject model may have to load, and
+    // frees other models when memory is short.
+    bool subjectFailed = false;
+    const array2D<float> saliency = findSubject ? subjectSaliency(source, workingProfile, subjectFailed) : array2D<float>();
+
+    // The same map with its subject filled in. Maps are shared with renders
+    // in progress, so it replaces the stored one rather than changing it.
+    const auto withSubject = [&](const std::shared_ptr<PartnerDepth>& plain) {
+        if (subjectFailed) {
+            return plain;
         }
+        auto found = std::make_shared<PartnerDepth>(*plain);
+        found->subjectDepth = subjectDepthOf(*plain, saliency);
+        found->subjectResolved = true;
+        std::lock_guard<std::mutex> lock(impl->sceneMutex);
+        for (auto& entry : impl->scenes) {
+            if (entry.depth == plain) {
+                entry.depth = found;
+            }
+        }
+        return found;
+    };
+
+    if (hit) {
+        return withSubject(hit);
     }
 
     std::unique_ptr<Imagefloat> map;
@@ -394,6 +541,10 @@ std::shared_ptr<const PartnerDepth> PartnerDepthStore::getSceneDepth(const std::
                 result->depth[y][x] = std::isfinite(d) && d >= 0.f ? std::min(1.f, d / 65535.f) : -1.f;
             }
         }
+        if (findSubject && !subjectFailed) {
+            result->subjectDepth = subjectDepthOf(*result, saliency);
+            result->subjectResolved = true;
+        }
         return result;
     };
     std::function<void(const Imagefloat&)> preview;
@@ -406,11 +557,9 @@ std::shared_ptr<const PartnerDepth> PartnerDepthStore::getSceneDepth(const std::
     // lens job could miss the same map during conversion and repeat all six
     // tiles. Readers of the finished maps only take sceneMutex.
     std::lock_guard<std::mutex> estimating(impl->mutex);
-    {
-        std::lock_guard<std::mutex> sceneLock(impl->sceneMutex);
-        if (auto hit = find()) {
-            return hit;
-        }
+    hit = lookUp();
+    if (hit) {
+        return hit->subjectResolved || !findSubject ? hit : withSubject(hit);
     }
 
     map = estimateWithRetry(impl->estimator, "Scene depth", [&](DepthEstimator& estimator) {

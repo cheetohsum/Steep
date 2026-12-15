@@ -284,6 +284,7 @@ void ParamsEdited::set(bool v)
     lensBlur.focusY = v;
     lensBlur.focusMode = v;
     lensBlur.planeAngle = v;
+    lensBlur.focusSubject = v;
     lensBlur.glow = v;
     rgbCurves.enabled = v;
     rgbCurves.lumamode       = v;
@@ -1194,6 +1195,7 @@ void ParamsEdited::initFrom(const std::vector<rtengine::procparams::ProcParams>&
         lensBlur.focusY = lensBlur.focusY && p.lensBlur.focusY == other.lensBlur.focusY;
         lensBlur.focusMode = lensBlur.focusMode && p.lensBlur.focusMode == other.lensBlur.focusMode;
         lensBlur.planeAngle = lensBlur.planeAngle && p.lensBlur.planeAngle == other.lensBlur.planeAngle;
+        lensBlur.focusSubject = lensBlur.focusSubject && p.lensBlur.focusSubject == other.lensBlur.focusSubject;
         lensBlur.glow = lensBlur.glow && p.lensBlur.glow == other.lensBlur.glow;
 
         rgbCurves.enabled = rgbCurves.enabled && p.rgbCurves.enabled == other.rgbCurves.enabled;
@@ -3301,6 +3303,9 @@ void ParamsEdited::combine(rtengine::procparams::ProcParams& toEdit, const rteng
     }
     if (lensBlur.planeAngle) {
         toEdit.lensBlur.planeAngle = mods.lensBlur.planeAngle;
+    }
+    if (lensBlur.focusSubject) {
+        toEdit.lensBlur.focusSubject = mods.lensBlur.focusSubject;
     }
     if (lensBlur.glow) {
         toEdit.lensBlur.glow = mods.lensBlur.glow;

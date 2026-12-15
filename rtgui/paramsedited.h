@@ -187,6 +187,7 @@ struct LensBlurParamsEdited {
     bool focusY;
     bool focusMode;
     bool planeAngle;
+    bool focusSubject;
     bool glow;
 };
 

@@ -2013,6 +2013,7 @@ HISTORY_MSG_LENSBLUR_RANGE;Lens blur - Range
 HISTORY_MSG_LENSBLUR_LENS;Lens blur - Lens
 HISTORY_MSG_LENSBLUR_APERTURE;Lens blur - Aperture
 HISTORY_MSG_LENSBLUR_FOCUSPOINT;Lens blur - Focus point
+HISTORY_MSG_LENSBLUR_FOCUSSUBJECT;Lens blur - Focus on subject
 HISTORY_MSG_LENSBLUR_FOCUSMODE;Lens blur - Focus from
 HISTORY_MSG_LENSBLUR_PLANEANGLE;Lens blur - Plane angle
 HISTORY_MSG_LENSBLUR_GLOW;Lens blur - Glow
@@ -4139,7 +4140,9 @@ TP_LENSBLUR_CATEYE;Cat eye
 TP_LENSBLUR_BOKEH;Boost
 TP_LENSBLUR_FOCUSRANGE_SECTION;Focus range
 TP_LENSBLUR_DEPTH;Focus depth
-TP_LENSBLUR_DEPTH_TOOLTIP;Distance kept sharp, from near to far, on the photo's depth map (estimated the first time the tool is used on a photo). Ignored while a focus point is placed.
+TP_LENSBLUR_DEPTH_TOOLTIP;Distance kept sharp, from near to far, on the photo's depth map (estimated the first time the tool is used on a photo). Ignored while a focus point is placed or Focus on subject is on.
+TP_LENSBLUR_FOCUSSUBJECT;Focus on subject
+TP_LENSBLUR_FOCUSSUBJECT_TOOLTIP;Keep the detected subject sharp. Turn off to set the distance with Focus depth. A focus point picked on the photo takes precedence. If no clear subject is found, Focus depth decides.
 TP_LENSBLUR_NEAR;Near
 TP_LENSBLUR_FAR;Far
 TP_LENSBLUR_RANGE;Depth of field
@@ -4160,7 +4163,7 @@ TP_LENSBLUR_APERTURE_TOOLTIP;Stopping down shrinks the discs, lets the blades sh
 TP_LENSBLUR_PICKFOCUS;Pick focus
 TP_LENSBLUR_PICKFOCUS_TOOLTIP;Click or drag to place focus. In Tilted plane mode, drag either end handle to rotate around the focus point.
 TP_LENSBLUR_CLEARFOCUS;Clear
-TP_LENSBLUR_CLEARFOCUS_TOOLTIP;Remove the focus point; Focus Depth decides again.
+TP_LENSBLUR_CLEARFOCUS_TOOLTIP;Remove the focus point; the subject (or Focus depth) decides again.
 TP_LENSBLUR_FOCUSPOINT_NONE;None
 TP_LENSBLUR_FOCUSMODE_DEPTH;Scene depth
 TP_LENSBLUR_FOCUSMODE_PLANE;Tilted plane

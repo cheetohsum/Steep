@@ -266,6 +266,7 @@ void applyEdit(rtengine::procparams::ProcParams& p, const std::string& target, i
         p.lensBlur.enabled = true;
         p.lensBlur.model = 2;
         p.lensBlur.focusMode = target == "lensdepth" ? 0 : 1;
+        p.lensBlur.focusSubject = false;
         p.lensBlur.amount = 30 + 5 * wave;
         event = -RGBCURVE;
     } else if (target == "gradient") {
