@@ -291,6 +291,8 @@ protected:
     // Grade strength scales whatever grade is in place, from the grade it was
     // first moved on, so going down and back up loses nothing.
     void applyGradeStyle();
+    void previewGradeStyle(int style);
+    void watchGradeStyles();
     void scaleGrade(double value);
     Gtk::ComboBoxText* gradeStyle_ = nullptr;
     Gtk::Widget* gradeRow_ = nullptr;
@@ -300,6 +302,8 @@ protected:
     rtengine::procparams::ColorGradingParams gradeBase_;
     rtengine::procparams::ColorGradingParams gradeScaled_;
     sigc::connection gradeApplyConn_;
+    sigc::connection gradeHoverConn_;
+    int gradeHover_ = -1;
 
     struct GradeAmountListener final : public AdjusterListener {
         std::function<void(double)> changed;
@@ -352,6 +356,8 @@ private:
     // The last Auto result, so a click applies what the hover worked out.
     struct QuickAutoResult;
     std::unique_ptr<QuickAutoResult> quickAutoResult_;
+    struct QuickWheels;
+    std::shared_ptr<QuickWheels> quickWheels_;
     // Pointer-position polls that close the hover dropdowns. They capture
     // `this`, so the destructor must be able to stop them.
     std::vector<std::shared_ptr<sigc::connection>> hoverMenuPollConns_;

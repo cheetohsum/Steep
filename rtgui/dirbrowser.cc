@@ -1724,6 +1724,12 @@ Glib::ustring DirBrowser::highlightDirInternal (const Glib::ustring& dirname, bo
     const bool alreadyHighlighted = isSamePath(currentDir_, absDirPath) && currentRowRef_.is_valid();
 
     if (alreadyHighlighted && !collapseTree) {
+        // The row is known, but it may have been folded away, scrolled off or
+        // deselected since.
+        const Gtk::TreePath path = currentRowRef_.get_path();
+        dirtree->expand_to_path (path);
+        dirtree->scroll_to_row (path);
+        dirtree->get_selection()->select (path);
         return absDirPath;
     }
 

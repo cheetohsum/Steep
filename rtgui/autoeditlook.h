@@ -163,11 +163,11 @@ inline ColorLimits colorLimits(const SteepAutoLook& look, double saturation, dou
     // can still tone a monochrome frame. Roll off colour near channel clips.
     const double color = look.style == SteepAutoLook::Style::Adaptive
         ? unit((saturation - 0.015) / 0.075) : 1.0;
-    const double styleScale = look.style == SteepAutoLook::Style::Natural ? 0.55 : 1.0;
-    const double chroma = color * styleScale * (1.0 - 0.45 * unit((saturation - 0.32) / 0.25));
+    const double styleScale = look.style == SteepAutoLook::Style::Natural ? 0.85 : 1.0;
+    const double chroma = color * styleScale * (1.0 - 0.30 * unit((saturation - 0.32) / 0.25));
     const double hot = std::max(unit((clipped - 0.002) / 0.025), unit((highlights - 0.16) / 0.25));
-    return {chroma * (1.0 - 0.30 * skin), chroma * (1.0 - 0.65 * skin),
-            chroma * (1.0 - 0.20 * skin) * (1.0 - 0.60 * hot), chroma};
+    return {chroma * (1.0 - 0.20 * skin), chroma * (1.0 - 0.35 * skin),
+            chroma * (1.0 - 0.15 * skin) * (1.0 - 0.40 * hot), chroma};
 }
 
 } // namespace autograde

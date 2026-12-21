@@ -3513,12 +3513,7 @@ void EditorPanel::scheduleEditorDirSync(const Glib::ustring& dirName, const char
 
             pendingEditorDirSyncDir_.clear();
             pendingEditorDirSyncDue_ = std::chrono::steady_clock::time_point{};
-            editorDirBrowser_->highlightDir(dirName);
-            lastSyncedEditorDir_ = dirName;
-
-            if (albumBrowser_) {
-                albumBrowser_->setCurrentDirectory(dirName);
-            }
+            showEditorDir(dirName);
 
             if (logDirSync) {
                 EDITOR_OPEN_LOG("[editorOpen] dir sync opened duration=%lldms file=%s\n",
@@ -3534,7 +3529,50 @@ void EditorPanel::scheduleEditorDirSync(const Glib::ustring& dirName, const char
 
 void EditorPanel::syncDirectoryHighlight(const Glib::ustring& directory)
 {
-    scheduleEditorDirSync(directory, "viewSwitch", 0);
+    const Glib::ustring dir = directory.empty() ? browserDirectory() : directory;
+
+    if (!realized || !editorDirBrowser_ || dir.empty() || !isLeftPanelVisible()) {
+        scheduleEditorDirSync(dir, "viewSwitch", 0);
+        return;
+    }
+
+    // At once: waiting for the photo to load left the last folder selected
+    // for seconds. The browser's tree has just read the same folders.
+    deferredDirSyncConn_.disconnect();
+    ++editorDirSyncGeneration_;
+    pendingEditorDirSyncDir_.clear();
+    pendingEditorDirSyncDue_ = std::chrono::steady_clock::time_point{};
+    showEditorDir(dir);
+}
+
+void EditorPanel::showEditorDir(const Glib::ustring& directory)
+{
+    editorDirBrowser_->highlightDir(directory);
+    lastSyncedEditorDir_ = directory;
+
+    if (editorPlacesBrowser_) {
+        editorPlacesBrowser_->dirSelected(directory, "");
+    }
+    if (albumBrowser_) {
+        albumBrowser_->setCurrentDirectory(directory);
+    }
+}
+
+Glib::ustring EditorPanel::browserDirectory() const
+{
+    Glib::ustring dir;
+    if (fPanel && fPanel->fileCatalog) {
+        dir = fPanel->fileCatalog->lastSelectedDir();
+    }
+    // Albums and the all-folders view have no folder of their own; the tree
+    // still shows the one they were opened from.
+    if (dir.empty() && fPanel && fPanel->dirBrowser) {
+        dir = fPanel->dirBrowser->getHighlightedDir();
+    }
+    if (dir.empty() && !fname.empty()) {
+        dir = Glib::path_get_dirname(fname);
+    }
+    return dir;
 }
 
 
@@ -6119,14 +6157,7 @@ void EditorPanel::openPhaseB (Thumbnail* tmb)
     // Defer directory-tree highlighting so filesystem traversal cannot delay
     // the image from appearing (notably on cross-filesystem WSL2 mounts).
     if (editorDirBrowser_) {
-        Glib::ustring dirName;
-        if (fPanel && fPanel->fileCatalog) {
-            dirName = fPanel->fileCatalog->lastSelectedDir();
-        }
-        if (dirName.empty()) {
-            dirName = Glib::path_get_dirname(fname);
-        }
-        scheduleEditorDirSync(dirName, "openPhaseB", kEditorDirSyncAfterOpenDelayMs);
+        scheduleEditorDirSync(browserDirectory(), "openPhaseB", kEditorDirSyncAfterOpenDelayMs);
     }
 
     if (logOpen) {
@@ -7023,23 +7054,14 @@ void EditorPanel::hideHistoryActivated ()
         slideLeft(true);
 
         Glib::ustring dirToSync = pendingEditorDirSyncDir_;
-        if (dirToSync.empty() && fPanel && fPanel->fileCatalog) {
-            dirToSync = fPanel->fileCatalog->lastSelectedDir();
-        }
-        if (dirToSync.empty() && !fname.empty()) {
-            dirToSync = Glib::path_get_dirname(fname);
+        if (dirToSync.empty()) {
+            dirToSync = browserDirectory();
         }
         pendingEditorDirSyncDir_.clear();
         pendingEditorDirSyncDue_ = std::chrono::steady_clock::time_point{};
         scheduleEditorDirSync(dirToSync, "leftPanelShown", 0);
     } else {
-        Glib::ustring dirToSync;
-        if (fPanel && fPanel->fileCatalog) {
-            dirToSync = fPanel->fileCatalog->lastSelectedDir();
-        }
-        if (dirToSync.empty() && !fname.empty()) {
-            dirToSync = Glib::path_get_dirname(fname);
-        }
+        const Glib::ustring dirToSync = browserDirectory();
         if (!dirToSync.empty()) {
             deferredDirSyncConn_.disconnect();
             ++editorDirSyncGeneration_;

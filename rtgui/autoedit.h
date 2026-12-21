@@ -135,10 +135,11 @@ const char* autoEditModeName(SteepAutoEditMode mode);
 // set; see the definition for the variables it reads.
 void runSteepAutoEditSelfTest();
 
-// Read the current edit without its existing grade. The caller commits only
-// the wheels, preserving edits made while the worker was running.
-bool buildSteepAutoWheels(Thumbnail& thumbnail, rtengine::procparams::ProcParams& source,
-                          const SteepAutoLook& look);
+// Read the current edit without its existing grade and work out the wheels for
+// every style, indexed by SteepAutoLook::Style: the reading is the slow part.
+// Empty if the photo cannot be read.
+std::vector<rtengine::procparams::ColorGradingParams> buildSteepAutoWheels(
+    Thumbnail& thumbnail, rtengine::procparams::ProcParams source, SteepAutoLook look);
 
 // Produces the same scene-analyzed profile used by the file-browser Auto Edit
 // actions while preserving the source image's framing and alignment.

@@ -252,21 +252,21 @@ void MyDiagonalCurve::calcGraphDimensions()
     }
 }
 
-bool MyDiagonalCurve::zoomAtCursor(const GdkEventScroll& event)
+void MyDiagonalCurve::zoomAtCursor(const GdkEventScroll& event)
 {
     if (!zoomEnabled_ || grab_point >= 0) {
-        return false;
+        return;
     }
     double steps = 0.0;
     switch (event.direction) {
         case GDK_SCROLL_UP: steps = 1.0; break;
         case GDK_SCROLL_DOWN: steps = -1.0; break;
         case GDK_SCROLL_SMOOTH: steps = -event.delta_y; break;
-        default: return false;
+        default: return;
     }
     const double next = std::max(1.0, std::min(8.0, zoom_ * std::pow(1.25, steps)));
     if (next == zoom_) {
-        return zoom_ > 1.0;
+        return;
     }
 
     // Preserve the input/output pair beneath the pointer. At the edges,
@@ -283,7 +283,6 @@ bool MyDiagonalCurve::zoomAtCursor(const GdkEventScroll& event)
     lit_point = -1;
     addPreview_ = false;
     queue_draw();
-    return true;
 }
 
 void MyDiagonalCurve::setChannelPreview(const CurveOverlay& channel, const LUTu* histogram)
@@ -834,7 +833,10 @@ bool MyDiagonalCurve::handleEvents (GdkEvent* event)
 
     switch (event->type) {
     case GDK_SCROLL:
-        return zoomAtCursor(event->scroll);
+        // Fully zoomed in or out the wheel still belongs to the curve: letting
+        // it through would scroll the tool panel away under the pointer.
+        zoomAtCursor(event->scroll);
+        return zoomEnabled_;
     case GDK_BUTTON_PRESS:
         snapToElmt = -100;
 

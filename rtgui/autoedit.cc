@@ -2315,34 +2315,37 @@ struct GradeRecipe {
     double highlightSplit;
 };
 
+// Wheel hues are Lab angles, as the engine reads them: 65-75 is amber, 90
+// yellow, 135 green, 215 teal, 260 blue. Saturation 1 is a shift of 40 Lab
+// units before blending, so these land beside the bundled grading presets.
 //                shadow hue/sat/lum   midtone hue/sat/lum  highlight hue/sat/lum
 //                blend  balance  pastels sat contrast splitDepth  shSplit hiSplit
 const GradeRecipe kGradeNeutral{
-    218.0, 0.085,  1.0,   32.0, 0.030, 1.0,   42.0, 0.075, -1.0,
-    70.0,   0.0,   14.0,  2.0,  2.0,   1.00,   1.00, 1.00};
+    250.0, 0.360,  0.0,   70.0, 0.240, 0.5,   76.0, 0.420, -1.0,
+    78.0,   0.0,   18.0,  3.0,  3.0,   1.50,   1.00, 1.00};
 // A tint on a face in shadow is the one an audience spots at once, so this
-// recipe grades the highlights and very nearly leaves the shadows alone.
+// recipe leans on the highlights and goes easy on the shadows.
 const GradeRecipe kGradePortrait{
-    216.0, 0.045,  1.0,   28.0, 0.045, 1.5,   40.0, 0.060, -0.5,
-    74.0,   8.0,   10.0, -2.0,  1.0,   0.75,   0.45, 1.05};
+    258.0, 0.340,  1.0,   58.0, 0.250, 2.0,   68.0, 0.420, -0.5,
+    78.0,   8.0,   12.0, -2.0,  1.0,   1.10,   0.45, 1.05};
 // Late light: the warmest and widest split of the six, amber over real blue.
 const GradeRecipe kGradeLowSun{
-    204.0, 0.105,  1.0,   34.0, 0.055, 1.0,   52.0, 0.125, -1.5,
-    68.0,   5.0,   12.0,  0.0,  1.0,   1.15,   1.20, 1.45};
+    265.0, 0.440,  0.0,   66.0, 0.380, 1.0,   74.0, 0.540, -1.0,
+    80.0,   5.0,   16.0,  2.0,  2.0,   1.70,   1.20, 1.45};
 // Open ground: shadows take the colour of what is above them, which outdoors
-// under foliage and sky is green, not blue-violet.
+// under foliage and sky is green-teal, not blue-violet.
 const GradeRecipe kGradeOpen{
-    172.0, 0.075,  1.0,  150.0, 0.025, 1.0,   58.0, 0.070, -1.0,
-    70.0,  -4.0,   18.0,  3.0,  3.0,   1.00,   0.85, 0.95};
+    200.0, 0.380,  0.0,  130.0, 0.200, 0.5,   88.0, 0.420, -1.0,
+    78.0,  -4.0,   22.0,  4.0,  4.0,   1.50,   0.85, 0.95};
 // Night. Teal rather than blue-violet is most of the difference between a
 // frame that reads as night and one that reads as underexposed.
 const GradeRecipe kGradeDark{
-    192.0, 0.130, -1.0,  198.0, 0.040, 0.5,   34.0, 0.085, -1.0,
-    64.0, -12.0,   9.0,  -3.0,  2.0,   1.35,   1.55, 0.90};
-// A city after dark: cool cyan shade against sodium light.
+    225.0, 0.500, -1.5,  242.0, 0.300, -1.0,  72.0, 0.360, -1.0,
+    80.0, -12.0,   10.0, -4.0,  4.0,   1.90,   1.55, 0.90};
+// A city: cool cyan shade against sodium light.
 const GradeRecipe kGradeUrban{
-    198.0, 0.095,  1.0,   30.0, 0.020, 1.0,   36.0, 0.075, -1.0,
-    66.0,  -3.0,   11.0,  0.0,  3.0,   1.10,   1.25, 1.15};
+    212.0, 0.460, -0.5,  228.0, 0.180, 0.0,   60.0, 0.420, -0.5,
+    80.0,  -3.0,   12.0, -2.0,  5.0,   1.65,   1.25, 1.15};
 
 // A colour wheel mixed as an angle is nonsense: a frame that is half open
 // landscape (green midtones, 150 degrees) and half low sun (orange, 32) would
@@ -2439,7 +2442,9 @@ void applySteepAutoGrade(
     grade = rtengine::procparams::ColorGradingParams();
     grade.enabled = true;
     grade.shadowsHue = shadows.hue();
-    grade.shadowsSat = shadows.sat() * limits.shadows * amount;
+    // The shadow wheel is strongest at black, so a frame that is mostly black
+    // would come back as a sheet of colour.
+    grade.shadowsSat = shadows.sat() * limits.shadows * amount * (1.0 - 0.40 * ramp(shadowShare, 0.35, 0.80));
     grade.shadowsLum = shadowsLum * amount;
     grade.midtonesHue = midtones.hue();
     grade.midtonesSat = midtones.sat() * limits.midtones * amount;
@@ -3263,24 +3268,27 @@ AutoGradeFeatures buildSteepAutoEditParamsInternal(
 
 }
 
-bool buildSteepAutoWheels(Thumbnail& thumbnail, rtengine::procparams::ProcParams& source,
-                          const SteepAutoLook& look)
+std::vector<rtengine::procparams::ColorGradingParams> buildSteepAutoWheels(
+    Thumbnail& thumbnail, rtengine::procparams::ProcParams source, SteepAutoLook look)
 {
+    std::vector<rtengine::procparams::ColorGradingParams> grades;
     if (look.grade <= 0) {
-        return false;
+        return grades;
     }
     // Analyze a single thumbnail of the current edit. Never grade a previous
     // wheel choice into the next one when auditioning different styles.
-    const auto previous = source.colorGrading;
     source.colorGrading.enabled = false;
     auto features = analyzeProfile(thumbnail, source);
-    source.colorGrading = previous;
     if (!features.valid) {
-        return false;
+        return grades;
     }
     refineSteepLook(features);
-    applySteepAutoGrade(features, {}, source, look, look.grade / 100.0, true);
-    return true;
+    for (int i = 0; i < int(Style::Count); ++i) {
+        look.style = static_cast<Style>(i);
+        applySteepAutoGrade(features, {}, source, look, look.grade / 100.0, true);
+        grades.push_back(source.colorGrading);
+    }
+    return grades;
 }
 
 AutoGradeFeatures buildSteepAutoEditParamsFeatures(

@@ -302,6 +302,9 @@ public:
     bool isLeftPanelVisible() const { return hidehp && hidehp->get_active(); }
     void setLeftPanelVisible(bool visible) { if (hidehp && hidehp->get_active() != visible) hidehp->set_active(visible); }
     void syncDirectoryHighlight(const Glib::ustring& directory);
+    void showEditorDir(const Glib::ustring& directory);
+    /// The folder the browser view is on, or that of the open photo.
+    Glib::ustring browserDirectory() const;
 
     void defaultMonitorProfileChanged (const Glib::ustring &profile_name, bool auto_monitor_profile);
 

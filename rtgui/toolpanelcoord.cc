@@ -2943,6 +2943,7 @@ void ToolPanelCoordinator::populateEditPanel()
     gradeAmount_ = gradeAmount;
     gradeRow_ = gradeRow;
     bindSteepGradeDefaults(*gradeStyle, *gradeAmount, [this]() { applyGradeStyle(); });
+    watchGradeStyles();
     gradeStrength_ = gradeAmount->getValue();
     gradeStyle->set_tooltip_text(M("QUICKEDIT_WHEELS_STYLE"));
     gradeStyle->get_accessible()->set_name(M("QUICKEDIT_WHEELS_STYLE"));
@@ -3629,6 +3630,7 @@ ToolPanelCoordinator::~ToolPanelCoordinator ()
     quickPreviewFinalizeConn_.disconnect();
     quickPreviewRestoreConn_.disconnect();
     gradeApplyConn_.disconnect();
+    gradeHoverConn_.disconnect();
     for (auto& conn : hoverMenuPollConns_) {
         if (conn) {
             conn->disconnect();
@@ -4732,6 +4734,80 @@ struct ToolPanelCoordinator::QuickAutoResult {
     ProcParams params;
 };
 
+// Every style's wheels for one photo as edited. Shared with the worker.
+struct ToolPanelCoordinator::QuickWheels {
+    std::mutex mutex;
+    SteepAutoLook look;
+    ProcParams source;
+    std::vector<ColorGradingParams> grades;
+
+    bool find(const SteepAutoLook& wanted, const ProcParams& edit, ColorGradingParams& grade)
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        SteepAutoLook key = wanted;
+        key.style = look.style;
+        const size_t style = static_cast<size_t>(wanted.style);
+        if (style >= grades.size() || !(key == look) || !(edit == source)) {
+            return false;
+        }
+        grade = grades[style];
+        return true;
+    }
+};
+
+void ToolPanelCoordinator::watchGradeStyles()
+{
+    // A combo box says nothing about the row under the pointer, so ask its
+    // menu while it is open.
+    GList* const attached = gtk_menu_get_for_attach_widget(GTK_WIDGET(gradeStyle_->gobj()));
+    if (!attached) {
+        return;
+    }
+    Gtk::Menu* const menu = Glib::wrap(GTK_MENU(attached->data));
+
+    // Picking the style already shown changes nothing in the combo box, but it
+    // is still a pick.
+    for (auto* row : menu->get_children()) {
+        if (auto* item = dynamic_cast<Gtk::MenuItem*>(row)) {
+            item->signal_activate().connect([this]() { applyGradeStyle(); });
+        }
+    }
+
+    menu->signal_map().connect([this, menu]() {
+        gradeHover_ = -1;
+        gradeHoverConn_.disconnect();
+        gradeHoverConn_ = Glib::signal_timeout().connect([this, menu]() {
+            const auto rows = menu->get_children();
+            const auto row = std::find(rows.begin(), rows.end(), menu->get_selected_item());
+            const int hovered = row == rows.end() ? -1 : int(row - rows.begin());
+            if (hovered != gradeHover_) {
+                gradeHover_ = hovered;
+                if (hovered >= 0) {
+                    previewGradeStyle(hovered);
+                } else {
+                    endQuickPreview();
+                }
+            }
+            return true;
+        }, 40);
+    });
+    menu->signal_unmap().connect([this]() {
+        gradeHoverConn_.disconnect();
+        endQuickPreview();
+    });
+}
+
+void ToolPanelCoordinator::previewGradeStyle(int style)
+{
+    if (!ipc || maskModeActive_ || style < 0 || style >= int(SteepAutoLook::Style::Count)) {
+        return;
+    }
+    auto look = steepAutoLook();
+    look.style = static_cast<SteepAutoLook::Style>(style);
+    look.grade = gradeAmount_->getIntValue() > 0 ? gradeAmount_->getIntValue() : 100;
+    requestQuickAutoParams(1, M("QUICKEDIT_AUTOGRADE"), false, &look);
+}
+
 void ToolPanelCoordinator::applyGradeStyle()
 {
     // A pick made while the last one is still being worked out waits for it.
@@ -4837,6 +4913,27 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
         return;
     }
 
+    if (wheels) {
+        if (!quickWheels_) {
+            quickWheels_ = std::make_shared<QuickWheels>();
+        }
+        ProcParams edit = source;
+        edit.colorGrading = ColorGradingParams();
+        ColorGradingParams grade;
+        if (quickWheels_->find(look, edit, grade)) {
+            quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
+            quickAutoEditCommitPending_ = false;
+            if (commit) {
+                commitGradeWheels(grade, descr);
+                endQuickPreview();
+            } else {
+                source.colorGrading = grade;
+                applyQuickEditParams(std::move(source), descr, false);
+            }
+            return;
+        }
+    }
+
     if (!quickAutoPreview_) {
         quickAutoPreview_ = std::make_shared<SteepAutoPreview>();
     }
@@ -4855,7 +4952,7 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
         targetIpc,
         preview = quickAutoPreview_,
         look,
-        wheelsOnly = wheels != nullptr,
+        wheelCache = wheels ? quickWheels_ : nullptr,
         source = std::move(source),
         mode,
         descr,
@@ -4869,10 +4966,23 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
         ProcParams params;
         const auto previousGrade = source.colorGrading;
         std::shared_ptr<QuickAutoResult> result;
+        const bool wheelsOnly = wheelCache != nullptr;
         bool valid = true;
         if (wheelsOnly) {
-            valid = buildSteepAutoWheels(*thumbnail, source, look);
-            params.colorGrading = source.colorGrading;
+            source.colorGrading = ColorGradingParams();
+            valid = wheelCache->find(look, source, params.colorGrading);
+            if (!valid) {
+                auto grades = buildSteepAutoWheels(*thumbnail, source, look);
+                {
+                    // Kept even if this row was left meanwhile: the next one
+                    // hovered needs the same reading.
+                    const std::lock_guard<std::mutex> lock(wheelCache->mutex);
+                    wheelCache->look = look;
+                    wheelCache->source = source;
+                    wheelCache->grades = std::move(grades);
+                }
+                valid = wheelCache->find(look, source, params.colorGrading);
+            }
         } else {
             buildSteepAutoEditParams(
                 *thumbnail,
@@ -4936,6 +5046,11 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
                     // A manual wheel edit made during analysis takes priority.
                     ProcParams current;
                     if (quickPreviewSource(current) && current.colorGrading == previousGrade) {
+                        if (!commit) {
+                            current.colorGrading = params.colorGrading;
+                            applyQuickEditParams(std::move(current), descr, false);
+                            return false;
+                        }
                         commitGradeWheels(params.colorGrading, descr);
                     }
                 }
@@ -5856,11 +5971,13 @@ void ToolPanelCoordinator::closeImage()
     quickAutoEditThumbnail_ = nullptr;
     quickAutoPreview_.reset();
     quickAutoResult_.reset();
+    quickWheels_.reset();
     quickAutoEditCommitPending_ = false;
     quickPreviewActive_ = false;
     quickPreviewFinalizeConn_.disconnect();
     quickPreviewRestoreConn_.disconnect();
     gradeApplyConn_.disconnect();
+    gradeHoverConn_.disconnect();
     deferredPanelChangePending_ = false;
     deferredPanelChangeTimerActive_ = false;
     deferredPanelChangeConn_.disconnect();
@@ -6951,6 +7068,7 @@ void ToolPanelCoordinator::setThumbnail(Thumbnail* thm)
     quickAutoEditThumbnail_ = thm;
     quickAutoPreview_.reset();
     quickAutoResult_.reset();
+    quickWheels_.reset();
     quickAutoEditCommitPending_ = false;
     toolPanelEditLog(
         "[quickEdit] thumbnail=%s\n",

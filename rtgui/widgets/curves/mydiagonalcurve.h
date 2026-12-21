@@ -61,7 +61,7 @@ private:
     double viewBottom_ = 0.0;
     bool zoomEnabled_ = false;
     void calcGraphDimensions();
-    bool zoomAtCursor(const GdkEventScroll& event);
+    void zoomAtCursor(const GdkEventScroll& event);
 
 protected:
     DiagonalCurveDescr curve;
