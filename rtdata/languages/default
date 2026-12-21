@@ -3450,7 +3450,7 @@ TP_DOUBLEEXPOSURE_BLEND_DIFFERENCE;Difference
 TP_DOUBLEEXPOSURE_BLEND_LIGHTEN;Comparative bright (lighten)
 TP_DOUBLEEXPOSURE_BLEND_MULTIPLY;Slide sandwich (multiply)
 TP_DOUBLEEXPOSURE_BLEND_SCREEN;Screen
-TP_DOUBLEEXPOSURE_CHOOSE;Double exposure
+TP_DOUBLEEXPOSURE_CHOOSE;Choose photos
 TP_DOUBLEEXPOSURE_CLEAR;Remove the double exposure from this image
 TP_DOUBLEEXPOSURE_COMPARE;Compare
 TP_DOUBLEEXPOSURE_COMPARE_CHANNEL;Per channel (legacy)
@@ -4079,8 +4079,6 @@ TP_LENSPROFILE_DEFAULT_AUTO_TOOLTIP;When a photo opens with no lens correction â
 TP_LENSPROFILE_SOURCE_HEADER;Correction
 TP_LENSPROFILE_USE_HEADER;Correct
 TP_LENSPROFILE_USE_VIGNETTING;Vignetting
-TP_LIGHTEFFECTS_AMOUNT;Amount
-TP_LIGHTEFFECTS_SHARED;Shared
 TP_LIGHTEFFECTS_FLARE;Flare
 TP_LIGHTEFFECTS_FLAREANGLE;Flare angle
 TP_LIGHTEFFECTS_FLARELENGTH;Flare length
@@ -4094,7 +4092,7 @@ TP_LIGHTEFFECTS_HALATIONWARMTH;Halation warmth
 TP_LIGHTEFFECTS_HALATION_FILMLAB_TOOLTIP;Film Lab is already adding halation from its film stock, so this halation is not applied. Trim Film Lab's Halation all the way down to use this one instead.
 TP_LIGHTEFFECTS_HALATION_TOOLTIP;A warm fringe hugging the edge of bright areas, as on film where light bounced off the backing. Stands down while the Film Lab tool adds its own halation, so the two never stack.
 TP_LIGHTEFFECTS_LABEL;Glow & halation
-TP_LIGHTEFFECTS_THRESHOLD;Threshold
+TP_LIGHTEFFECTS_THRESHOLD;Light threshold
 TP_LIGHTEFFECTS_THRESHOLD_TOOLTIP;How bright an area must be before it gives off light. All three effects share it.
 TP_LOCALCONTRAST_AMOUNT;Local contrast
 TP_LOCALCONTRAST_DARKNESS;Darkness level
@@ -5655,6 +5653,7 @@ TP_SPOT_DEFAULT_SIZE;Default spot size
 TP_SPOT_ENTRYCHANGED;Point changed
 TP_SPOT_HINT;Click on this button to be able to operate on the preview area.\n\nTo edit a spot, hover the white mark locating an edited area, making the editing geometry appear.\n\nTo add a spot, press Ctrl and left mouse button, drag the circle (Ctrl key can be released) to a source location, then release the mouse button.\n\nTo move the source or destination spot, hover its center then drag it.\n\nThe inner circle (maximum effect area) and the 'feather' circle can be resized by hovering them (the circle becomes orange) and dragging it (the circle becomes red).\n\nWhen the changes are done, right click outside any spot to end the Spot editing mode, or click on this button again.
 TP_SPOT_LABEL;Spot removal
+TP_SPOT_SIZE;Size
 TP_SPOT_METHOD;Mode
 TP_SPOT_METHOD_CLONE;Clone
 TP_SPOT_METHOD_HEAL;Heal

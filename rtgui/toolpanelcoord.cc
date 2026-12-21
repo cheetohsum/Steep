@@ -37,7 +37,6 @@
 #include "autoedit.h"
 #include <atkmm/object.h>
 #include <gtkmm/comboboxtext.h>
-#include <gtkmm/scale.h>
 #include "imagearea.h"
 #include "maskdisplay.h"
 #include "rtengine/imagedata.h"
@@ -508,6 +507,104 @@ const ToolPanelCoordinator::ToolLayout PANEL_TOOLS = {
 
 std::unordered_map<std::string, Tool> ToolPanelCoordinator::toolNamesReverseMap;
 
+namespace
+{
+
+// One tool built ahead of the coordinator that will own it.
+template <typename T>
+struct PreparedTool {
+    static T* widget;
+
+    static void build()
+    {
+        if (!widget) {
+            widget = Gtk::manage(new T());
+        }
+    }
+};
+
+template <typename T>
+T* PreparedTool<T>::widget = nullptr;
+
+template <typename T>
+T* takeTool()
+{
+    PreparedTool<T>::build();
+    T* const tool = PreparedTool<T>::widget;
+    PreparedTool<T>::widget = nullptr;
+    return tool;
+}
+
+}
+
+bool ToolPanelCoordinator::prepareNextTool()
+{
+    static void (* const steps[])() = {
+        &PreparedTool<ToneCurve>::build,
+        &PreparedTool<ShadowsHighlights>::build,
+        &PreparedTool<AIDenoise>::build,
+        &PreparedTool<Defringe>::build,
+        &PreparedTool<Spot>::build,
+        &PreparedTool<DirPyrDenoise>::build,
+        &PreparedTool<Sharpening>::build,
+        &PreparedTool<LCurve>::build,
+        &PreparedTool<RGBCurves>::build,
+        &PreparedTool<ColorGrading>::build,
+        &PreparedTool<LensGeometry>::build,
+        &PreparedTool<LensProfilePanel>::build,
+        &PreparedTool<Distortion>::build,
+        &PreparedTool<Rotate>::build,
+        &PreparedTool<Vibrance>::build,
+        &PreparedTool<WhiteBalance>::build,
+        &PreparedTool<Vignetting>::build,
+        &PreparedTool<Gradient>::build,
+        &PreparedTool<Locallab>::build,
+        &PreparedTool<PCVignette>::build,
+        &PreparedTool<PerspCorrection>::build,
+        &PreparedTool<CACorrection>::build,
+        &PreparedTool<BlackWhite>::build,
+        &PreparedTool<Resize>::build,
+        &PreparedTool<PrSharpening>::build,
+        &PreparedTool<Framing>::build,
+        &PreparedTool<Crop>::build,
+        &PreparedTool<ICMPanel>::build,
+        &PreparedTool<MetaDataPanel>::build,
+        &PreparedTool<HSVEqualizer>::build,
+        &PreparedTool<PointColor>::build,
+        &PreparedTool<Texture>::build,
+        &PreparedTool<Clarity>::build,
+        &PreparedTool<Grain>::build,
+        &PreparedTool<LightEffects>::build,
+        &PreparedTool<LensBlur>::build,
+        &PreparedTool<FilmPresets>::build,
+        &PreparedTool<SoftLight>::build,
+        &PreparedTool<Dehaze>::build,
+        &PreparedTool<DoubleExposure>::build,
+        &PreparedTool<SensorBayer>::build,
+        &PreparedTool<SensorXTrans>::build,
+        &PreparedTool<BayerProcess>::build,
+        &PreparedTool<XTransProcess>::build,
+        &PreparedTool<BayerPreProcess>::build,
+        &PreparedTool<PreProcess>::build,
+        &PreparedTool<DarkFrame>::build,
+        &PreparedTool<FlatField>::build,
+        &PreparedTool<RAWCACorr>::build,
+        &PreparedTool<RAWExposure>::build,
+        &PreparedTool<PreprocessWB>::build,
+        &PreparedTool<BayerRAWExposure>::build,
+        &PreparedTool<XTransRAWExposure>::build,
+        &PreparedTool<FilmNegative>::build,
+        &PreparedTool<PdSharpening>::build,
+    };
+    static std::size_t next = 0;
+
+    if (next < sizeof(steps) / sizeof(steps[0])) {
+        steps[next++]();
+    }
+
+    return next < sizeof(steps) / sizeof(steps[0]);
+}
+
 ToolPanelCoordinator::ToolPanelCoordinator (bool batch) : ipc (nullptr), favoritePanelSW(nullptr), hasChanged (false), batch(batch), editDataProvider (nullptr), imageArea_(nullptr), photoLoadedOnce(false), ornamentSurface(new RTSurface("ornament1.svg")), prevMode(EditorMode::EDIT)
 {
     quickAutoEditPool_.reset(new Glib::ThreadPool(1, true));
@@ -654,76 +751,63 @@ ToolPanelCoordinator::ToolPanelCoordinator (bool batch) : ipc (nullptr), favorit
         }
         return;
     }
-    toneCurve           = Gtk::manage (new ToneCurve ());
-    shadowshighlights   = Gtk::manage (new ShadowsHighlights ());
-    toneEqualizer       = Gtk::manage (new ToneEqualizer ());
-    impulsedenoise      = Gtk::manage (new ImpulseDenoise ());
-    aidenoise           = Gtk::manage (new AIDenoise ());
-    defringe            = Gtk::manage (new Defringe ());
-    spot                = Gtk::manage (new Spot ());
-    dirpyrdenoise       = Gtk::manage (new DirPyrDenoise ());
-    epd                 = Gtk::manage (new EdgePreservingDecompositionUI ());
-    sharpening          = Gtk::manage (new Sharpening ());
-    localContrast       = Gtk::manage(new LocalContrast());
-    sharpenEdge         = Gtk::manage(new SharpenEdge());
-    sharpenMicro        = Gtk::manage(new SharpenMicro());
-    lcurve              = Gtk::manage(new LCurve());
-    rgbcurves           = Gtk::manage(new RGBCurves());
-    colortoning         = Gtk::manage(new ColorToning());
-    colorgrading        = Gtk::manage(new ColorGrading());
-    lensgeom            = Gtk::manage(new LensGeometry());
-    lensProf            = Gtk::manage(new LensProfilePanel());
-    distortion          = Gtk::manage(new Distortion());
-    rotate              = Gtk::manage(new Rotate());
-    vibrance            = Gtk::manage(new Vibrance());
-    colorappearance     = Gtk::manage(new ColorAppearance());
-    whitebalance        = Gtk::manage(new WhiteBalance());
-    compressgamut       = Gtk::manage (new Compressgamut ());
-    vignetting          = Gtk::manage(new Vignetting());
-    retinex             = Gtk::manage(new Retinex());
-    gradient            = Gtk::manage(new Gradient());
-    locallab            = Gtk::manage(new Locallab());
-    pcvignette          = Gtk::manage(new PCVignette());
-    perspective         = Gtk::manage(new PerspCorrection());
-    cacorrection        = Gtk::manage(new CACorrection());
-    chmixer             = Gtk::manage(new ChMixer());
-    blackwhite          = Gtk::manage(new BlackWhite());
-    resize              = Gtk::manage(new Resize());
-    prsharpening        = Gtk::manage(new PrSharpening());
-    framing             = Gtk::manage(new Framing());
-    crop                = Gtk::manage(new Crop());
-    icm                 = Gtk::manage(new ICMPanel());
-    metadata            = Gtk::manage(new MetaDataPanel());
-    wavelet             = Gtk::manage(new Wavelet());
-    dirpyrequalizer     = Gtk::manage(new DirPyrEqualizer());
-    hsvequalizer        = Gtk::manage(new HSVEqualizer());
-    pointcolor          = Gtk::manage(new PointColor());
-    texture             = Gtk::manage(new Texture());
-    clarity             = Gtk::manage(new Clarity());
-    grain               = Gtk::manage(new Grain());
-    lighteffects        = Gtk::manage(new LightEffects());
-    lensblur            = Gtk::manage(new LensBlur());
-    filmSimulation      = Gtk::manage(new FilmSimulation());
-    filmPresets         = Gtk::manage(new FilmPresets());
-    softlight           = Gtk::manage(new SoftLight());
-    dehaze              = Gtk::manage(new Dehaze());
-    doubleExposure      = Gtk::manage(new DoubleExposure());
-    sensorbayer         = Gtk::manage(new SensorBayer());
-    sensorxtrans        = Gtk::manage(new SensorXTrans());
-    bayerprocess        = Gtk::manage(new BayerProcess());
-    xtransprocess       = Gtk::manage(new XTransProcess());
-    bayerpreprocess     = Gtk::manage(new BayerPreProcess());
-    preprocess          = Gtk::manage(new PreProcess());
-    darkframe           = Gtk::manage(new DarkFrame());
-    flatfield           = Gtk::manage(new FlatField());
-    rawcacorrection     = Gtk::manage(new RAWCACorr());
-    rawexposure         = Gtk::manage(new RAWExposure());
-    preprocessWB        = Gtk::manage (new PreprocessWB ());
-    bayerrawexposure    = Gtk::manage(new BayerRAWExposure());
-    xtransrawexposure   = Gtk::manage(new XTransRAWExposure());
-    fattal              = Gtk::manage(new FattalToneMapping());
-    filmNegative        = Gtk::manage (new FilmNegative());
-    pdSharpening        = Gtk::manage (new PdSharpening());
+    toneCurve           = takeTool<ToneCurve>();
+    shadowshighlights   = takeTool<ShadowsHighlights>();
+    aidenoise           = takeTool<AIDenoise>();
+    defringe            = takeTool<Defringe>();
+    spot                = takeTool<Spot>();
+    dirpyrdenoise       = takeTool<DirPyrDenoise>();
+    sharpening          = takeTool<Sharpening>();
+    lcurve              = takeTool<LCurve>();
+    rgbcurves           = takeTool<RGBCurves>();
+    colorgrading        = takeTool<ColorGrading>();
+    lensgeom            = takeTool<LensGeometry>();
+    lensProf            = takeTool<LensProfilePanel>();
+    distortion          = takeTool<Distortion>();
+    rotate              = takeTool<Rotate>();
+    vibrance            = takeTool<Vibrance>();
+    whitebalance        = takeTool<WhiteBalance>();
+    vignetting          = takeTool<Vignetting>();
+    gradient            = takeTool<Gradient>();
+    locallab            = takeTool<Locallab>();
+    pcvignette          = takeTool<PCVignette>();
+    perspective         = takeTool<PerspCorrection>();
+    cacorrection        = takeTool<CACorrection>();
+    blackwhite          = takeTool<BlackWhite>();
+    resize              = takeTool<Resize>();
+    prsharpening        = takeTool<PrSharpening>();
+    framing             = takeTool<Framing>();
+    crop                = takeTool<Crop>();
+    icm                 = takeTool<ICMPanel>();
+    metadata            = takeTool<MetaDataPanel>();
+    hsvequalizer        = takeTool<HSVEqualizer>();
+    pointcolor          = takeTool<PointColor>();
+    texture             = takeTool<Texture>();
+    clarity             = takeTool<Clarity>();
+    grain               = takeTool<Grain>();
+    lighteffects        = takeTool<LightEffects>();
+    lensblur            = takeTool<LensBlur>();
+    filmPresets         = takeTool<FilmPresets>();
+    softlight           = takeTool<SoftLight>();
+    dehaze              = takeTool<Dehaze>();
+    doubleExposure      = takeTool<DoubleExposure>();
+    sensorbayer         = takeTool<SensorBayer>();
+    sensorxtrans        = takeTool<SensorXTrans>();
+    bayerprocess        = takeTool<BayerProcess>();
+    xtransprocess       = takeTool<XTransProcess>();
+    bayerpreprocess     = takeTool<BayerPreProcess>();
+    preprocess          = takeTool<PreProcess>();
+    darkframe           = takeTool<DarkFrame>();
+    flatfield           = takeTool<FlatField>();
+    rawcacorrection     = takeTool<RAWCACorr>();
+    rawexposure         = takeTool<RAWExposure>();
+    preprocessWB        = takeTool<PreprocessWB>();
+    bayerrawexposure    = takeTool<BayerRAWExposure>();
+    xtransrawexposure   = takeTool<XTransRAWExposure>();
+    filmNegative        = takeTool<FilmNegative>();
+    pdSharpening        = takeTool<PdSharpening>();
+    setUpAdvancedTools();
+
     // So Demosaic, Line noise filter, Green Equilibration, Ca-Correction (garder le nom de section identique!) and Black-Level will be moved in a "Bayer sensor" tool,
     // and a separate Demosaic and Black Level tool will be created in an "X-Trans sensor" tool
 
@@ -752,6 +836,11 @@ ToolPanelCoordinator::ToolPanelCoordinator (bool batch) : ipc (nullptr), favorit
             // Add tool to list of expanders and tool panels.
             FoldableToolPanel *const tool_panel = getFoldableToolPanel(*cur_tool);
             if (!tool_panel) {
+                if (AdvancedTool* const unbuilt = findAdvancedTool(cur_tool->id)) {
+                    unbuilt->slot = expList.size();
+                    expList.push_back(nullptr);
+                    toolToDefaultToolTreeMap[cur_tool->id] = cur_tool;
+                }
                 continue;
             }
             expList.push_back(tool_panel->getExpander());
@@ -824,8 +913,10 @@ ToolPanelCoordinator::ToolPanelCoordinator (bool batch) : ipc (nullptr), favorit
     editPanel->pack_start(*detailGroup, Gtk::PACK_SHRINK);
     editPanel->pack_start(*effectsGroup, Gtk::PACK_SHRINK);
     editPanel->pack_start(*calibrationGroup, Gtk::PACK_SHRINK);
-
-    // Metadata is now inside the Advanced group
+    editPanel->pack_start(*advancedGroup, Gtk::PACK_SHRINK);
+    // Shown by updateAdvancedTools, never by a parent's show_all().
+    advancedGroup->set_no_show_all(true);
+    advancedGroup->hide();
 
     // Edit panel scrolled window
     Gtk::Box *editPanelContainer =
@@ -1185,10 +1276,6 @@ ToolPanelCoordinator::ToolPanelCoordinator (bool batch) : ipc (nullptr), favorit
     // Mask pane: Spot Removal open; Masking closed until the first mask.
     spotGroup->setExpanded(true);
     maskingGroup->setExpanded(false);
-
-    // Collapse Color Appearance and Wavelet by default
-    colorappearance->setExpanded(false);
-    wavelet->setExpanded(false);
 
 
     // Hide mask/selective button in batch mode
@@ -2413,6 +2500,7 @@ void ToolPanelCoordinator::modeChanged(EditorMode mode)
     }
     if (prevMode == EditorMode::MASK && mode != EditorMode::MASK) {
         transferGroups(locallabPanel, editPanel, false);
+        editPanel->reorder_child(*advancedGroup, -1);   // stays last
         if (quickEditBar_) {
             editPanel->reorder_child(*quickEditBar_, 0);
         }
@@ -2842,24 +2930,21 @@ void ToolPanelCoordinator::populateEditPanel()
     auto* autoGradeBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2));
     auto* gradeRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
     auto* gradeStyle = Gtk::manage(new Gtk::ComboBoxText());
-    auto* gradeAmount = Gtk::manage(new Gtk::Scale(Gtk::ORIENTATION_HORIZONTAL));
+    auto* gradeAmount = Gtk::manage(new Adjuster(M("QUICKEDIT_GRADE_AMOUNT"), 0, 100, 1, 100));
     auto* applyGrade = Gtk::manage(new Gtk::Button(M("QUICKEDIT_AUTOGRADE")));
-    bindSteepGradeDefaults(*gradeStyle, *gradeAmount);
+    bindSteepGradeDefaults(*gradeStyle, *gradeAmount, *applyGrade);
     gradeStyle->set_tooltip_text(M("QUICKEDIT_WHEELS_STYLE"));
     gradeStyle->get_accessible()->set_name(M("QUICKEDIT_WHEELS_STYLE"));
-    gradeAmount->set_value_pos(Gtk::POS_RIGHT);
     gradeAmount->set_tooltip_text(M("QUICKEDIT_WHEELS_AMOUNT"));
     gradeAmount->get_accessible()->set_name(M("QUICKEDIT_WHEELS_AMOUNT"));
     applyGrade->set_tooltip_text(M("QUICKEDIT_WHEELS_HINT"));
-    applyGrade->set_sensitive(gradeAmount->get_value() > 0);
-    gradeAmount->signal_value_changed().connect([gradeAmount, applyGrade]() {
-        applyGrade->set_sensitive(gradeAmount->get_value() > 0);
-    });
+    gradeAmountListener_.changed = [applyGrade](double value) { applyGrade->set_sensitive(value > 0); };
+    gradeAmount->setAdjusterListener(&gradeAmountListener_);
     applyGrade->signal_clicked().connect([this, gradeStyle, gradeAmount]() {
         if (!ipc || maskModeActive_ || quickAutoEditCommitPending_) return;
         auto look = steepAutoLook();
         look.style = static_cast<SteepAutoLook::Style>(gradeStyle->get_active_row_number());
-        look.grade = int(gradeAmount->get_value() + 0.5);
+        look.grade = gradeAmount->getIntValue();
         if (look.grade <= 0) return;
         endQuickPreview(true);
         requestQuickAutoParams(1, M("QUICKEDIT_AUTOGRADE") + " · " + gradeStyle->get_active_text(), true, &look);
@@ -2867,10 +2952,7 @@ void ToolPanelCoordinator::populateEditPanel()
     gradeRow->pack_start(*gradeStyle, Gtk::PACK_EXPAND_WIDGET);
     gradeRow->pack_start(*applyGrade, Gtk::PACK_SHRINK);
     autoGradeBox->pack_start(*gradeRow, Gtk::PACK_SHRINK);
-    auto* amountRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
-    amountRow->pack_start(*Gtk::manage(new Gtk::Label(M("QUICKEDIT_GRADE_AMOUNT"))), Gtk::PACK_SHRINK);
-    amountRow->pack_start(*gradeAmount, Gtk::PACK_EXPAND_WIDGET);
-    autoGradeBox->pack_start(*amountRow, Gtk::PACK_SHRINK);
+    autoGradeBox->pack_start(*gradeAmount, Gtk::PACK_SHRINK);
     auto* gradeSummary = colorgrading->getSummaryBox();
     gradeSummary->pack_start(*autoGradeBox, Gtk::PACK_SHRINK);
     gradeSummary->reorder_child(*autoGradeBox, 1);
@@ -3018,8 +3100,7 @@ void ToolPanelCoordinator::populateEditPanel()
     // the group reads as one long run of sliders separated only by hairlines.
     // Name each tool instead and drop the hairline.
     {
-        // labelKey null: the tool's own slider already names it (Texture,
-        // Clarity, Grain) or its sections do (Glow, Halation, Flare).
+        // labelKey null: the tool's own sliders already name it.
         auto addLabelledEffect = [this](const char* labelKey, FoldableToolPanel* panel, bool collapse) {
             if (labelKey) {
                 Gtk::Label* heading = Gtk::manage(new Gtk::Label(M(labelKey)));
@@ -3031,7 +3112,9 @@ void ToolPanelCoordinator::populateEditPanel()
                     Gtk::Box* row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
                     row->pack_start(*heading, Gtk::PACK_SHRINK);
                     extra->set_valign(Gtk::ALIGN_CENTER);
-                    row->pack_start(*extra, Gtk::PACK_SHRINK);
+                    extra->set_margin_top(3);   // level with the heading, which has its own
+                    extra->set_margin_end(4);   // in line with the sliders below
+                    row->pack_end(*extra, Gtk::PACK_SHRINK);
                     effectsGroup->getContentBox()->pack_start(*row, Gtk::PACK_SHRINK);
                 } else {
                     effectsGroup->getContentBox()->pack_start(*heading, Gtk::PACK_SHRINK);
@@ -3050,8 +3133,8 @@ void ToolPanelCoordinator::populateEditPanel()
         addLabelledEffect(nullptr, texture, true);
         addLabelledEffect(nullptr, clarity, true);
         addLabelledEffect(nullptr, grain, true);
-        addLabelledEffect(nullptr, lighteffects, false);
-        addLabelledEffect("TP_PCVIGNETTE_LABEL", pcvignette, true);
+        addLabelledEffect(nullptr, lighteffects, true);
+        addLabelledEffect(nullptr, pcvignette, true);
         addLabelledEffect("TP_LENSBLUR_LABEL", lensblur, true);
         addLabelledEffect("TP_FILMPRESETS_LABEL", filmPresets, true);
         addLabelledEffect("TP_DOUBLEEXPOSURE_LABEL", doubleExposure, true);
@@ -3112,44 +3195,15 @@ void ToolPanelCoordinator::populateEditPanel()
     addPanel(bwGroup->getContentBox(), blackwhite, 1);
     blackwhite->setFlatMode(true);
 
-    // Advanced group: Niche/legacy tools (hidden from main panel)
-    addPanel(advancedGroup->getContentBox(), toneEqualizer, 1);
-    toneEqualizer->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), epd, 1);
-    epd->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), dirpyrequalizer, 1);
-    dirpyrequalizer->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), chmixer, 1);
-    chmixer->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), colortoning, 1);
-    colortoning->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), softlight, 1);
-    softlight->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), fattal, 1);
-    fattal->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), compressgamut, 1);
-    compressgamut->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), sharpenMicro, 1);
-    sharpenMicro->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), impulsedenoise, 1);
-    impulsedenoise->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), sharpenEdge, 1);
-    sharpenEdge->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), retinex, 1);
-    retinex->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), colorappearance, 1);
-    colorappearance->setFlatMode(true);
-    addPanel(advancedGroup->getContentBox(), wavelet, 1);
-    wavelet->setFlatMode(true);
-    // Legacy tools whose params the engine still applies from old pp3s and
-    // pasted profiles. Kept out of flat mode on purpose: flat mode hides the
-    // header and its power button, and being able to switch these off is the
-    // whole reason they are listed.
-    addPanel(advancedGroup->getContentBox(), localContrast, 1);
-    addPanel(advancedGroup->getContentBox(), lcurve, 1);
-    addPanel(advancedGroup->getContentBox(), cacorrection, 1);
-    addPanel(advancedGroup->getContentBox(), filmSimulation, 1);
-    advancedGroup->getContentBox()->pack_start(*metadata, Gtk::PACK_SHRINK);
+    // Advanced group: the legacy tools built at start-up. The rest join them
+    // when a photo needs them (updateAdvancedTools). None is in flat mode,
+    // which would hide its off switch.
+    for (const AdvancedTool& tool : advancedTools_) {
+        if (tool.panel) {
+            addPanel(advancedGroup->getContentBox(), tool.panel, 1);
+            tool.panel->getExpander()->hide();
+        }
+    }
 
     // Camera group: Lens tools only
     addPanel(calibrationGroup->getContentBox(), defringe, 1);
@@ -3418,6 +3472,144 @@ void ToolPanelCoordinator::addPanel(Gtk::Box* where, FoldableToolPanel* panel, i
     where->pack_start(*panel->getExpander(), false, false);
 }
 
+void ToolPanelCoordinator::setUpAdvancedTools()
+{
+    // In the order they are listed. A tool without a builder already exists:
+    // Soft light and L*a*b* take part in the Effects reset and the mask
+    // bridge, CA correction has no switch of its own.
+    advancedTools_ = {
+        {Tool::TONE_EQUALIZER, [](const ProcParams& p) { return p.toneEqualizer.enabled; },
+            [this]() -> FoldableToolPanel* { return toneEqualizer = Gtk::manage(new ToneEqualizer()); }, nullptr, 0},
+        {Tool::EPD, [](const ProcParams& p) { return p.epd.enabled; },
+            [this]() -> FoldableToolPanel* { return epd = Gtk::manage(new EdgePreservingDecompositionUI()); }, nullptr, 0},
+        {Tool::DIR_PYR_EQUALIZER, [](const ProcParams& p) { return p.dirpyrequalizer.enabled; },
+            [this]() -> FoldableToolPanel* { return dirpyrequalizer = Gtk::manage(new DirPyrEqualizer()); }, nullptr, 0},
+        {Tool::CH_MIXER, [](const ProcParams& p) { return p.chmixer.enabled; },
+            [this]() -> FoldableToolPanel* { return chmixer = Gtk::manage(new ChMixer()); }, nullptr, 0},
+        {Tool::COLOR_TONING, [](const ProcParams& p) { return p.colorToning.enabled; },
+            [this]() -> FoldableToolPanel* { return colortoning = Gtk::manage(new ColorToning()); }, nullptr, 0},
+        {Tool::SOFT_LIGHT, [](const ProcParams& p) { return p.softlight.enabled; }, nullptr, softlight, 0},
+        {Tool::FATTAL, [](const ProcParams& p) { return p.fattal.enabled; },
+            [this]() -> FoldableToolPanel* { return fattal = Gtk::manage(new FattalToneMapping()); }, nullptr, 0},
+        {Tool::COMPRESSGAMUT_TOOL, [](const ProcParams& p) { return p.cg.enabled; },
+            [this]() -> FoldableToolPanel* { return compressgamut = Gtk::manage(new Compressgamut()); }, nullptr, 0},
+        {Tool::SHARPEN_MICRO, [](const ProcParams& p) { return p.sharpenMicro.enabled; },
+            [this]() -> FoldableToolPanel* { return sharpenMicro = Gtk::manage(new SharpenMicro()); }, nullptr, 0},
+        {Tool::IMPULSE_DENOISE, [](const ProcParams& p) { return p.impulseDenoise.enabled; },
+            [this]() -> FoldableToolPanel* { return impulsedenoise = Gtk::manage(new ImpulseDenoise()); }, nullptr, 0},
+        {Tool::SHARPEN_EDGE, [](const ProcParams& p) { return p.sharpenEdge.enabled; },
+            [this]() -> FoldableToolPanel* { return sharpenEdge = Gtk::manage(new SharpenEdge()); }, nullptr, 0},
+        {Tool::RETINEX_TOOL, [](const ProcParams& p) { return p.retinex.enabled; },
+            [this]() -> FoldableToolPanel* { return retinex = Gtk::manage(new Retinex()); }, nullptr, 0},
+        {Tool::COLOR_APPEARANCE, [](const ProcParams& p) { return p.colorappearance.enabled; },
+            [this]() -> FoldableToolPanel* { return colorappearance = Gtk::manage(new ColorAppearance()); }, nullptr, 0},
+        {Tool::WAVELET, [](const ProcParams& p) { return p.wavelet.enabled; },
+            [this]() -> FoldableToolPanel* { return wavelet = Gtk::manage(new Wavelet()); }, nullptr, 0},
+        {Tool::LOCAL_CONTRAST, [](const ProcParams& p) { return p.localContrast.enabled; },
+            [this]() -> FoldableToolPanel* { return localContrast = Gtk::manage(new LocalContrast()); }, nullptr, 0},
+        {Tool::L_CURVE, [](const ProcParams& p) { return p.labCurve.enabled; }, nullptr, lcurve, 0},
+        {Tool::CA_CORRECTION, [](const ProcParams& p) { return p.cacorrection.red != 0.0 || p.cacorrection.blue != 0.0; }, nullptr, cacorrection, 0},
+        {Tool::FILM_SIMULATION, [](const ProcParams& p) { return p.filmSimulation.enabled; },
+            [this]() -> FoldableToolPanel* { return filmSimulation = Gtk::manage(new FilmSimulation()); }, nullptr, 0},
+    };
+}
+
+ToolPanelCoordinator::AdvancedTool* ToolPanelCoordinator::findAdvancedTool(Tool id)
+{
+    for (AdvancedTool& tool : advancedTools_) {
+        if (tool.id == id) {
+            return &tool;
+        }
+    }
+
+    return nullptr;
+}
+
+void ToolPanelCoordinator::buildAdvancedTool(AdvancedTool& tool)
+{
+    tool.panel = tool.build();
+
+    MyExpander* const expander = tool.panel->getExpander();
+    expander->show_all();
+    expList[tool.slot] = expander;
+    toolPanels.push_back(tool.panel);
+    expanderToToolPanelMap[expander] = tool.panel;
+
+    // Keep the listed order whichever tool is needed first.
+    int position = 0;
+    for (const AdvancedTool& other : advancedTools_) {
+        if (&other == &tool) {
+            break;
+        }
+        position += other.panel != nullptr;
+    }
+    Gtk::Box* const content = advancedGroup->getContentBox();
+    addPanel(content, tool.panel, 1);
+    content->reorder_child(*expander, position);
+
+    expander->updateVScrollbars(App::get().options().hideTPVScrollbar);
+    tool.panel->setListener(this);
+
+    if (toolDefaults_) {
+        tool.panel->setDefaults(toolDefaults_.get());
+    }
+
+    if (editDataProvider) {
+        tool.panel->setEditProvider(editDataProvider);
+    }
+
+    if (tool.panel == retinex) {
+        retinex->FoldableToolPanel::setGrayedOut(!isRawImage_);
+    }
+}
+
+void ToolPanelCoordinator::updateAdvancedTools(const ProcParams& params, bool photoOpened)
+{
+    bool built = false;
+    bool any = false;
+
+    for (AdvancedTool& tool : advancedTools_) {
+        const bool inUse = tool.inUse(params);
+
+        if (!tool.panel) {
+            if (!inUse) {
+                continue;
+            }
+            buildAdvancedTool(tool);
+            built = true;
+        }
+
+        // One that has just been switched off stays listed until another photo
+        // is opened, so it can be switched back on.
+        MyExpander* const expander = tool.panel->getExpander();
+        const bool listed = inUse || (!photoOpened && expander->get_visible());
+        expander->set_visible(listed);
+        any = any || listed;
+    }
+
+    if (built) {
+        connectAdvancedListeners();
+    }
+
+    if (any && !advancedGroup->get_visible()) {
+        advancedGroup->setExpanded(true);
+    }
+    advancedGroup->set_visible(any);
+}
+
+void ToolPanelCoordinator::connectAdvancedListeners()
+{
+    if (!ipc) {
+        return;
+    }
+
+    ipc->setAutoCamListener(colorappearance);
+    ipc->setAutoColorTonListener(colortoning);
+    ipc->setWaveletListener(wavelet);
+    ipc->setRetinexListener(retinex);
+    ipc->setCompgamutListener(compressgamut);
+}
+
 ToolPanelCoordinator::~ToolPanelCoordinator ()
 {
     stripVisibilityConn_.disconnect();
@@ -3458,7 +3650,7 @@ ToolPanelCoordinator::~ToolPanelCoordinator ()
     // of FoldableToolPanel.
     std::unique_ptr<Gtk::Box> hidden_tool_panel_parent(new Gtk::Box());
     for (const auto expander : expList) {
-        if (!expander->get_parent()) {
+        if (expander && !expander->get_parent()) {
             hidden_tool_panel_parent->add(*expander);
         }
     }
@@ -3488,7 +3680,9 @@ void ToolPanelCoordinator::imageTypeChanged(bool isRaw, bool isBayer, bool isXtr
                     flatfield->FoldableToolPanel::show();
                     flatfield->setGainMap(isGainMapSupported);
                     pdSharpening->FoldableToolPanel::show();
-                    retinex->FoldableToolPanel::setGrayedOut(false);
+                    if (retinex) {
+                        retinex->FoldableToolPanel::setGrayedOut(false);
+                    }
                     return false;
                 }
             );
@@ -3510,7 +3704,9 @@ void ToolPanelCoordinator::imageTypeChanged(bool isRaw, bool isBayer, bool isXtr
                     flatfield->FoldableToolPanel::show();
                     flatfield->setGainMap(isGainMapSupported);
                     pdSharpening->FoldableToolPanel::show();
-                    retinex->FoldableToolPanel::setGrayedOut(false);
+                    if (retinex) {
+                        retinex->FoldableToolPanel::setGrayedOut(false);
+                    }
                     return false;
                 }
             );
@@ -3531,7 +3727,9 @@ void ToolPanelCoordinator::imageTypeChanged(bool isRaw, bool isBayer, bool isXtr
                     flatfield->FoldableToolPanel::show();
                     flatfield->setGainMap(isGainMapSupported);
                     pdSharpening->FoldableToolPanel::show();
-                    retinex->FoldableToolPanel::setGrayedOut(false);
+                    if (retinex) {
+                        retinex->FoldableToolPanel::setGrayedOut(false);
+                    }
                     return false;
                 }
             );
@@ -3551,7 +3749,9 @@ void ToolPanelCoordinator::imageTypeChanged(bool isRaw, bool isBayer, bool isXtr
                     preprocess->FoldableToolPanel::hide();
                     flatfield->FoldableToolPanel::hide();
                     pdSharpening->FoldableToolPanel::hide();
-                    retinex->FoldableToolPanel::setGrayedOut(false);
+                    if (retinex) {
+                        retinex->FoldableToolPanel::setGrayedOut(false);
+                    }
                     return false;
                 }
             );
@@ -3572,7 +3772,9 @@ void ToolPanelCoordinator::imageTypeChanged(bool isRaw, bool isBayer, bool isXtr
                 preprocess->FoldableToolPanel::hide();
                 flatfield->FoldableToolPanel::hide();
                 pdSharpening->FoldableToolPanel::hide();
-                retinex->FoldableToolPanel::setGrayedOut(true);
+                if (retinex) {
+                    retinex->FoldableToolPanel::setGrayedOut(true);
+                }
                 return false;
             }
         );
@@ -4303,7 +4505,7 @@ void ToolPanelCoordinator::buildQuickEditBar()
 
     auto* autoDrop = Gtk::manage(new Gtk::MenuButton());
     autoDrop->set_name("QuickEditDrop");
-    autoDrop->set_image(*Gtk::manage(new RTImage("arrow-down-small", Gtk::ICON_SIZE_MENU)));
+    autoDrop->set_image(*Gtk::manage(new RTImage("expander-open-small", Gtk::ICON_SIZE_MENU)));
     autoDrop->set_relief(Gtk::RELIEF_NONE);
     autoDrop->set_tooltip_text(M("QUICKEDIT_AUTO_OPTIONS"));
     autoDrop->set_halign(Gtk::ALIGN_END);
@@ -4405,7 +4607,7 @@ void ToolPanelCoordinator::buildQuickEditBar()
 
     auto* bwDrop = Gtk::manage(new Gtk::MenuButton());
     bwDrop->set_name("QuickEditDrop");
-    bwDrop->set_image(*Gtk::manage(new RTImage("arrow-down-small", Gtk::ICON_SIZE_MENU)));
+    bwDrop->set_image(*Gtk::manage(new RTImage("expander-open-small", Gtk::ICON_SIZE_MENU)));
     bwDrop->set_relief(Gtk::RELIEF_NONE);
     bwDrop->set_tooltip_text(M("QUICKEDIT_BW_OPTIONS"));
     bwDrop->set_halign(Gtk::ALIGN_END);
@@ -5202,6 +5404,10 @@ void ToolPanelCoordinator::profileChange(
     std::unique_ptr<ProcParams> loadSnapshot;
     bool engineStarted = false;
 
+    // Before the engine starts: it reports automatic values to these tools.
+    updateAdvancedTools(*params, event == rtengine::EvPhotoLoaded);
+    logStep("advanced-tools");
+
     if (event == rtengine::EvPhotoLoaded && !spotOnlyChange && !filterRawRefresh) {
         loadSnapshot.reset(new ProcParams(*params));
         ipc->setLocallabMaskVisibility(false, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -5358,6 +5564,7 @@ void ToolPanelCoordinator::profileChange(
 void ToolPanelCoordinator::setDefaults(const ProcParams* defparams)
 {
     if (defparams) {
+        toolDefaults_.reset(new ProcParams(*defparams));   // for tools built later
         for (auto toolPanel : toolPanels) {
             toolPanel->setDefaults(defparams);
         }
@@ -5456,8 +5663,8 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
                 [this]() { if (ipc) ipc->cancelSmartRepairs(); }, [this]() { if (ipc) ipc->retrySmartRepairs(); });
         }
 
+        connectAdvancedListeners();
         ipc->setAutoExpListener(toneCurve);
-        ipc->setAutoCamListener(colorappearance);
         ipc->setAutoBlackListener(bayerrawexposure);
         ipc->setAutoBlackxListener(xtransrawexposure);
         ipc->setAutoBWListener(blackwhite);
@@ -5468,11 +5675,8 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
         ipc->setpdSharpenAutoContrastListener (pdSharpening);
         ipc->setpdSharpenAutoRadiusListener (pdSharpening);
         ipc->setAutoWBListener(whitebalance);
-        ipc->setAutoColorTonListener(colortoning);
         ipc->setAutoprimListener(icm);
         ipc->setAutoChromaListener(dirpyrdenoise);
-        ipc->setWaveletListener(wavelet);
-        ipc->setRetinexListener(retinex);
         ipc->setSizeListener(crop);
         ipc->setSizeListener(resize);
         if (locallab) {
@@ -5480,7 +5684,6 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
         }
         ipc->setImageTypeListener(this);
         ipc->setFilmNegListener(filmNegative);
-        ipc->setCompgamutListener(compressgamut);
         flatfield->setShortcutPath(Glib::path_get_dirname(ipc->getInitialImage()->getFileName()));
         aidenoise->setImagePath(ipc->getInitialImage()->getFileName());
         doubleExposure->setEditedFilePath(ipc->getInitialImage()->getFileName());
@@ -5535,7 +5738,7 @@ void ToolPanelCoordinator::closeAllTools()
 {
     const auto& options = App::get().options();
     for (size_t i = 0; i < options.tpOpen.size(); ++i) {
-        if (i < expList.size()) {
+        if (i < expList.size() && expList[i]) {
             expList[i]->set_expanded(false);
         }
     }
@@ -5545,7 +5748,7 @@ void ToolPanelCoordinator::openAllTools()
 {
     const auto& options = App::get().options();
     for (size_t i = 0; i < options.tpOpen.size(); ++i) {
-        if (i < expList.size()) {
+        if (i < expList.size() && expList[i]) {
             expList[i]->set_expanded(true);
         }
     }
@@ -5556,17 +5759,23 @@ void ToolPanelCoordinator::updateToolState()
     const auto& options = App::get().options();
     if (options.tpOpen.empty()) {
         for (auto expander : expList) {
-            expander->set_expanded(false);
+            if (expander) {
+                expander->set_expanded(false);
+            }
         }
 
-        wavelet->updateToolState({});
-        retinex->updateToolState({});
+        if (wavelet) {
+            wavelet->updateToolState({});
+        }
+        if (retinex) {
+            retinex->updateToolState({});
+        }
 
         return;
     }
 
     for (size_t i = 0; i < options.tpOpen.size(); ++i) {
-        if (i < expList.size()) {
+        if (i < expList.size() && expList[i]) {
             expList[i]->set_expanded(options.tpOpen[i]);
         }
     }
@@ -5580,8 +5789,12 @@ void ToolPanelCoordinator::updateToolState()
             temp.push_back(options.tpOpen[i + expList.size()]);
         }
 
-        wavelet->updateToolState(temp);
-        retinex->updateToolState(temp);
+        if (wavelet) {
+            wavelet->updateToolState(temp);
+        }
+        if (retinex) {
+            retinex->updateToolState(temp);
+        }
     }
 }
 
@@ -5611,11 +5824,20 @@ void ToolPanelCoordinator::writeToolExpandedStatus(std::vector<int> &tpOpen)
     tpOpen.clear();
 
     for (size_t i = 0; i < expList.size(); i++) {
-        tpOpen.push_back(expList.at(i)->get_expanded());
+        tpOpen.push_back(expList[i] && expList[i]->get_expanded());
     }
 
-    wavelet->writeOptions(tpOpen);
-    retinex->writeOptions(tpOpen);
+    // The sections inside these two follow the list, 11 and 1 of them.
+    if (wavelet) {
+        wavelet->writeOptions(tpOpen);
+    } else {
+        tpOpen.insert(tpOpen.end(), 11, 0);
+    }
+    if (retinex) {
+        retinex->writeOptions(tpOpen);
+    } else {
+        tpOpen.push_back(0);
+    }
 
 }
 
@@ -6032,11 +6254,15 @@ void ToolPanelCoordinator::updateCurveBackgroundHistogram(
     const LUTu& histLRETI
 )
 {
-    colorappearance->updateCurveBackgroundHistogram(histToneCurve, histLCurve, histCCurve, histLCAM,  histCCAM, histRed, histGreen, histBlue, histLuma, histLRETI);
+    if (colorappearance) {
+        colorappearance->updateCurveBackgroundHistogram(histToneCurve, histLCurve, histCCurve, histLCAM,  histCCAM, histRed, histGreen, histBlue, histLuma, histLRETI);
+    }
     toneCurve->updateCurveBackgroundHistogram(histToneCurve, histLCurve, histCCurve,histLCAM,  histCCAM, histRed, histGreen, histBlue, histLuma, histLRETI);
     lcurve->updateCurveBackgroundHistogram(histToneCurve, histLCurve, histCCurve, histLCAM, histCCAM, histRed, histGreen, histBlue, histLuma, histLRETI);
     rgbcurves->updateCurveBackgroundHistogram(histToneCurve, histLCurve, histCCurve, histLCAM, histCCAM, histRed, histGreen, histBlue, histLuma, histLRETI);
-    retinex->updateCurveBackgroundHistogram(histToneCurve, histLCurve, histCCurve, histLCAM, histCCAM, histRed, histGreen, histBlue, histLuma, histLRETI);
+    if (retinex) {
+        retinex->updateCurveBackgroundHistogram(histToneCurve, histLCurve, histCCurve, histLCAM, histCCAM, histRed, histGreen, histBlue, histLuma, histLRETI);
+    }
 }
 
 void ToolPanelCoordinator::applyPreviewStripVisibility()
@@ -6197,6 +6423,8 @@ void ToolPanelCoordinator::applyUIComplexity(int complexityLevel)
     for (const auto& tool : allTools) {
         // Spot and Locallab are always visible on the Mask page
         if (tool == Tool::SPOT || tool == Tool::LOCALLAB) continue;
+        // These show only while a photo uses them, whatever the level.
+        if (findAdvancedTool(tool)) continue;
 
         FoldableToolPanel* panel = getFoldableToolPanel(tool);
         if (!panel) continue;
@@ -6236,7 +6464,9 @@ void ToolPanelCoordinator::updateToolLocations(
             continue;
         }
         if (isFavoritable(tool)) {
-            favoritesToolPanels.push_back(getFoldableToolPanel(tool));
+            if (FoldableToolPanel* const panel = getFoldableToolPanel(tool)) {
+                favoritesToolPanels.push_back(panel);
+            }
         }
     }
 }
@@ -6279,7 +6509,9 @@ void ToolPanelCoordinator::updateVScrollbars(bool hide)
     locallabPanelSW->set_policy     (Gtk::POLICY_NEVER, policy);
 
     for (auto currExp : expList) {
-        currExp->updateVScrollbars(hide);
+        if (currExp) {
+            currExp->updateVScrollbars(hide);
+        }
     }
 }
 

@@ -82,9 +82,8 @@ Glib::ustring pillFontName()
         basePt = options.fontSize;
     } else if (auto settings = Gtk::Settings::get_default()) {
         const Pango::FontDescription gtkFont(settings->property_gtk_font_name().get_value());
-        if (!gtkFont.get_family().empty()) {
-            family = gtkFont.get_family();
-        }
+        // Jost leads by default, as in the window's own font rule (rtwindow.cc).
+        family = "Jost, " + (gtkFont.get_family().empty() ? family : Glib::ustring(gtkFont.get_family()));
         if (gtkFont.get_size() > 0) {
             basePt = static_cast<double>(gtkFont.get_size()) / Pango::SCALE;
         }

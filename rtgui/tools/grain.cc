@@ -16,7 +16,6 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "grain.h"
-#include "motion.h"
 
 #include "eventmapper.h"
 
@@ -27,8 +26,7 @@ using namespace rtengine::procparams;
 
 const Glib::ustring Grain::TOOL_NAME = "grain";
 
-Grain::Grain(): FoldableToolPanel(this, TOOL_NAME, M("TP_GRAIN_LABEL"), false, true),
-    detailExpanded_(false)
+Grain::Grain(): FoldableToolPanel(this, TOOL_NAME, M("TP_GRAIN_LABEL"), false, true)
 {
     auto m = ProcEventMapper::getInstance();
     EvGrainEnabled = m->newEvent(EFFECTS, "HISTORY_MSG_GRAIN_ENABLED");
@@ -56,15 +54,6 @@ Grain::Grain(): FoldableToolPanel(this, TOOL_NAME, M("TP_GRAIN_LABEL"), false, t
     });
 
     auto *summaryBox = getSummaryBox();
-    summaryBox->pack_start(*strength);
-
-    // "Advanced" section header expands/collapses the detail sliders
-    detailHeader_ = Gtk::manage(new SectionHeader(M("TP_GENERAL_ADVANCED")));
-    detailHeader_->set_halign(Gtk::ALIGN_FILL);
-    detailHeader_->set_hexpand(true);
-    detailHeader_->setExpanded(detailExpanded_);
-    detailHeader_->setOnToggled([this](bool) { toggleDetail(); });
-    summaryBox->pack_start(*detailHeader_, Gtk::PACK_SHRINK);
 
     style = Gtk::manage(new MyComboBoxText());
     style->append("film", M("TP_GRAIN_STYLE_FILM"));
@@ -83,29 +72,9 @@ Grain::Grain(): FoldableToolPanel(this, TOOL_NAME, M("TP_GRAIN_LABEL"), false, t
     styleRow->pack_start(*styleLabel, Gtk::PACK_SHRINK);
     styleRow->pack_start(*style, Gtk::PACK_EXPAND_WIDGET);
 
-    detailContent_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
-    detailContent_->pack_start(*styleRow, Gtk::PACK_SHRINK);
-    detailContent_->pack_start(*iso);
-    detailContent_->pack_start(*scale);
-    detailContent_->pack_start(*color);
-    detailContent_->show_all();
-
-    detailRevealer_ = Gtk::manage(new Gtk::Revealer());
-    detailRevealer_->set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
-    steep::motion::configureRevealer(*detailRevealer_);
-    detailRevealer_->set_reveal_child(false);
-    detailRevealer_->add(*detailContent_);
-    detailRevealer_->show();
-    summaryBox->pack_start(*detailRevealer_, Gtk::PACK_SHRINK);
+    summaryBox->pack_start(*Gtk::manage(new FoldedSettings(*strength, {styleRow, iso, scale, color})), Gtk::PACK_SHRINK);
 
     summaryBox->show_all();
-}
-
-void Grain::toggleDetail()
-{
-    detailExpanded_ = !detailExpanded_;
-    detailHeader_->setExpanded(detailExpanded_);
-    detailRevealer_->set_reveal_child(detailExpanded_);
 }
 
 void Grain::read(const ProcParams *pp, const ParamsEdited *pedited)

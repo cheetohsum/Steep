@@ -49,7 +49,6 @@ public:
     void updateFilmLabHalation(const rtengine::procparams::FilmPresetsParams& film);
 
 private:
-    Gtk::Label* halationHeading = nullptr;
     bool filmLabHalation = false;
 
     Adjuster* threshold;

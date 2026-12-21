@@ -317,6 +317,8 @@ button.section-header-group label,
 .tool-section-label    { font-size: 0.85em; font-weight: 600; }
 /* Section headers (guiutils.cc SectionHeader) sit on the section rung. */
 button.section-header label { font-size: 0.85em; font-weight: 600; }
+/* A chevron alone, beside a tool's main slider (guiutils.cc FoldedSettings). */
+button.section-header.section-header-bare { padding: 0; margin: 0; }
 /* The one reset affordance (guiutils.cc makeResetButton): groups, crop,
    perspective, smart tools and tool resets all look and behave alike. */
 button.reset-button, #ToolGroupReset, .smart-tool-reset {
@@ -343,13 +345,6 @@ button.reset-button:hover, #ToolGroupReset:hover, .smart-tool-reset:hover {
 /* Pull the section flush left: cancels the 10px flat-mode tool content indent
    so its header aligns with the surrounding group headers. */
 .smart-tools { margin-left: -10px; }
-/* A flat tool whose whole block sits flush (tools/lighteffects.cc): cancels
-   the 10px ExpanderContents inset and the 4px child padding, so its section
-   headings left-align with the tool names and its sliders line up with the
-   summary sliders of neighbouring tools that live outside the inset. Must sit
-   in this layer: the theme's "#ExpanderBox box > box { margin: 0 }" outranks
-   any theme-level rule on specificity. */
-#MyExpander.flat-mode .flush-tool { margin-left: -10px; padding-left: 0; }
 /*** Dropdowns *********************************************************************************/
 /* One dropdown look everywhere (tool panels, dialogs, preferences): a flat
    field on the raised surface with a soft border, same radius as the pills. */

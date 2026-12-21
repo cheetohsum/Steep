@@ -16,6 +16,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "lighteffects.h"
+#include "motion.h"
 
 #include "eventmapper.h"
 
@@ -41,12 +42,12 @@ LightEffects::LightEffects():
     EvFlareLength    = m->newEvent(EFFECTS, "HISTORY_MSG_LIGHTEFFECTS_FLARELENGTH");
     EvFlareAngle     = m->newEvent(EFFECTS, "HISTORY_MSG_LIGHTEFFECTS_FLAREANGLE");
 
-    glow           = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_AMOUNT"), 0., 100., 1., 0.));
+    glow           = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_GLOW"), 0., 100., 1., 0.));
     glowRadius     = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_GLOWRADIUS"), 0., 100., 1., 25.));
-    halation       = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_AMOUNT"), 0., 100., 1., 0.));
+    halation       = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_HALATION"), 0., 100., 1., 0.));
     halationSize   = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_HALATIONSIZE"), 0., 100., 1., 30.));
     halationWarmth = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_HALATIONWARMTH"), 0., 100., 1., 70.));
-    flare          = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_AMOUNT"), 0., 100., 1., 0.));
+    flare          = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_FLARE"), 0., 100., 1., 0.));
     flareLength    = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_FLARELENGTH"), 0., 100., 1., 40.));
     flareAngle     = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_FLAREANGLE"), -180., 180., 1., 0.));
     threshold      = Gtk::manage(new Adjuster(M("TP_LIGHTEFFECTS_THRESHOLD"), 0., 100., 1., 70.));
@@ -68,39 +69,27 @@ LightEffects::LightEffects():
     flare->set_tooltip_text(M("TP_LIGHTEFFECTS_FLARE_TOOLTIP"));
     threshold->set_tooltip_text(M("TP_LIGHTEFFECTS_THRESHOLD_TOOLTIP"));
 
-    // Named sections rather than divider rules: three effects share this
-    // panel and the sliders alone do not say which belongs to which.
-    const auto section = [this](const char* labelKey) {
-        Gtk::Label* heading = Gtk::manage(new Gtk::Label(M(labelKey)));
-        heading->set_halign(Gtk::ALIGN_START);
-        heading->get_style_context()->add_class("tool-section-label");
-        pack_start(*heading, Gtk::PACK_SHRINK);
-        return heading;
-    };
+    auto* glowRow = Gtk::manage(new FoldedSettings(*glow, {glowRadius}));
+    auto* halationRow = Gtk::manage(new FoldedSettings(*halation, {halationSize, halationWarmth}));
+    auto* flareRow = Gtk::manage(new FoldedSettings(*flare, {flareLength, flareAngle}));
 
-    // The whole block sits flush with the tool names (see widgets.css
-    // .flush-tool): its section headings left-align with them and its
-    // sliders line up with the summary sliders of the neighbouring tools.
-    get_style_context()->add_class("flush-tool");
+    // The threshold belongs to all three, so it shows while any is open.
+    auto* shared = Gtk::manage(new Gtk::Revealer());
+    shared->set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+    steep::motion::configureRevealer(*shared);
+    shared->set_reveal_child(false);
+    shared->add(*threshold);
+    threshold->set_margin_start(FoldedSettings::INDENT);
 
-    section("TP_LIGHTEFFECTS_GLOW");
-    pack_start(*glow);
-    pack_start(*glowRadius);
-
-    halationHeading = section("TP_LIGHTEFFECTS_HALATION");
-    pack_start(*halation);
-    pack_start(*halationSize);
-    pack_start(*halationWarmth);
-
-    section("TP_LIGHTEFFECTS_FLARE");
-    pack_start(*flare);
-    pack_start(*flareLength);
-    pack_start(*flareAngle);
-
-    section("TP_LIGHTEFFECTS_SHARED");
-    pack_start(*threshold);
-
-    show_all();
+    auto* summaryBox = getSummaryBox();
+    for (FoldedSettings* row : {glowRow, halationRow, flareRow}) {
+        row->setOnToggled([shared, glowRow, halationRow, flareRow](bool) {
+            shared->set_reveal_child(glowRow->getExpanded() || halationRow->getExpanded() || flareRow->getExpanded());
+        });
+        summaryBox->pack_start(*row, Gtk::PACK_SHRINK);
+    }
+    summaryBox->pack_start(*shared, Gtk::PACK_SHRINK);
+    summaryBox->show_all();
 }
 
 void LightEffects::read(const ProcParams* pp, const ParamsEdited* pedited)
@@ -153,8 +142,6 @@ void LightEffects::updateFilmLabHalation(const FilmPresetsParams& film)
         a->set_sensitive(!active);
     }
 
-    halationHeading->set_sensitive(!active);
-    halationHeading->set_tooltip_text(active ? tip : Glib::ustring());
     halation->set_tooltip_text(tip);
     halationSize->set_tooltip_text(active ? tip : Glib::ustring());
     halationWarmth->set_tooltip_text(active ? tip : Glib::ustring());

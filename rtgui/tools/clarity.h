@@ -27,16 +27,9 @@ class Clarity final : public ToolParamBlock, public AdjusterListener, public Fol
 private:
     Adjuster *amount;
     Adjuster *radius;
-    Gtk::Box* detailContent_;
-    SectionHeader* detailHeader_;
-    Gtk::Revealer* detailRevealer_;
-    bool detailExpanded_;
-
     rtengine::ProcEvent EvClarityEnabled;
     rtengine::ProcEvent EvClarityAmount;
     rtengine::ProcEvent EvClarityRadius;
-
-    void toggleDetail();
 
 public:
     static const Glib::ustring TOOL_NAME;

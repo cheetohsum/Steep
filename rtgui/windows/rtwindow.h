@@ -208,6 +208,8 @@ public:
     // schedules it after the browser's first paint; anything that needs the
     // editor sooner calls this. No-op in tabbed mode.
     void ensureEditor();
+    /// One short step towards the editor; false once it is there.
+    bool prepareEditorStep();
 
     void writeToolExpandedStatus (std::vector<int> &tpOpen);
 

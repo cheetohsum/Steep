@@ -74,7 +74,6 @@ FilmPresets::FilmPresets() :
     FoldableToolPanel(this, TOOL_NAME, M("TP_FILMPRESETS_LABEL"), false, true),
     activePresetIdx_(0),
     hoverPresetIdx_(-1),
-    detailExpanded_(false),
     customDialog_(nullptr),
     dialogScrolled_(nullptr),
     dialogViewport_(nullptr)
@@ -212,15 +211,10 @@ FilmPresets::FilmPresets() :
 
     auto* summaryBox = getSummaryBox();
     summaryBox->pack_start(*headerRow, Gtk::PACK_SHRINK);
-    summaryBox->pack_start(*strength);
-
-    // "Advanced" section header expands/collapses the detail controls
-    detailHeader_ = Gtk::manage(new SectionHeader(M("TP_GENERAL_ADVANCED")));
-    detailHeader_->set_halign(Gtk::ALIGN_FILL);
-    detailHeader_->set_hexpand(true);
-    detailHeader_->setExpanded(detailExpanded_);
-    detailHeader_->setOnToggled([this](bool) { toggleDetail(); });
-    summaryBox->pack_start(*detailHeader_, Gtk::PACK_SHRINK);
+    auto* settings = Gtk::manage(new FoldedSettings(*strength, {}));
+    detailContent_ = settings->getContentBox();
+    detailRevealer_ = settings->getRevealer();
+    summaryBox->pack_start(*settings, Gtk::PACK_SHRINK);
 
     // Sub-section titles inside the detail area: plain labels, styled by CSS
     const auto makeSectionLabel = [](const Glib::ustring& text) {
@@ -232,7 +226,6 @@ FilmPresets::FilmPresets() :
     };
 
     // Detail section
-    detailContent_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
 
     auto* labLabel = makeSectionLabel(M("TP_FILMPRESETS_SECTION_LAB"));
     detailContent_->pack_start(*labLabel, Gtk::PACK_SHRINK, 4);
@@ -490,23 +483,8 @@ FilmPresets::FilmPresets() :
 
     detailContent_->show_all();
 
-    detailRevealer_ = Gtk::manage(new Gtk::Revealer());
-    detailRevealer_->set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
-    steep::motion::configureRevealer(*detailRevealer_);
-    detailRevealer_->set_reveal_child(false);
-    detailRevealer_->add(*detailContent_);
-    detailRevealer_->show();
-    summaryBox->pack_start(*detailRevealer_, Gtk::PACK_SHRINK);
-
     summaryBox->show_all();
     enableCheck_->show();
-}
-
-void FilmPresets::toggleDetail()
-{
-    detailExpanded_ = !detailExpanded_;
-    detailHeader_->setExpanded(detailExpanded_);
-    detailRevealer_->set_reveal_child(detailExpanded_);
 }
 
 void FilmPresets::updateButtonLabel()
@@ -607,6 +585,7 @@ void FilmPresets::openCustomDialog()
         detailContent_->get_parent()->remove(*detailContent_);
     }
     dialogViewport_->add(*detailContent_);
+    detailContent_->set_margin_start(0);
     detailContent_->show_all();
     updateLabControlSensitivity();
     customDialog_->show_all();
@@ -623,6 +602,7 @@ void FilmPresets::restoreCustomControls()
     detailContent_->hide();
     dialogViewport_->remove();
     detailRevealer_->add(*detailContent_);
+    detailContent_->set_margin_start(FoldedSettings::INDENT);
     detailContent_->show_all();
     updateLabControlSensitivity();
 }

@@ -77,9 +77,7 @@ private:
     Gtk::Box* v3Controls_;
 
     Gtk::Box* detailContent_;
-    SectionHeader* detailHeader_;
     Gtk::Revealer* detailRevealer_;
-    bool detailExpanded_;
 
     Gtk::Dialog* customDialog_;
     Gtk::ScrolledWindow* dialogScrolled_;
@@ -127,7 +125,6 @@ private:
     rtengine::ProcEvent EvFilmPresetsBloom;
     rtengine::ProcEvent EvFilmPresetsOutputSoftness;
 
-    void toggleDetail();
     void updateButtonLabel();
     void onEnableToggled();
     void onPresetHover(int idx);

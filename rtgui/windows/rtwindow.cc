@@ -65,6 +65,7 @@
 
 #ifdef _WIN32
 #include "rtengine/leanwindows.h"
+#include "toolpanelcoord.h"
 #endif
 
 // A fallback deadline, never a minimum wait for a responsive workspace.
@@ -609,9 +610,12 @@ RTWindow::RTWindow ()
         // the browser is up -- or at once by ensureEditor() when something
         // needs it sooner, such as opening a photo.
         if (isSingleTabMode()) {
-            Glib::signal_idle().connect_once([this]() { ensureEditor(); }, Glib::PRIORITY_LOW);
+            // One tool per idle, so the browser stays responsive meanwhile.
+            Glib::signal_idle().connect([this]() { return prepareEditorStep(); }, Glib::PRIORITY_LOW);
             // Thumbnail streaming can starve a low-priority idle for a while.
-            Glib::signal_timeout().connect_once([this]() { ensureEditor(); }, 2000);
+            Glib::signal_timeout().connect_once([this]() {
+                Glib::signal_timeout().connect([this]() { return prepareEditorStep(); }, 30);
+            }, 2000);
         }
         mainNB->set_current_page (mainNB->page_num (*fpanel));
 
@@ -2749,6 +2753,20 @@ void RTWindow::ensureEditor()
 
     createSetmEditor();
     epanel->show_all();   // as setEditorMode does for an editor built after startup
+}
+
+bool RTWindow::prepareEditorStep()
+{
+    if (epanel || on_delete_has_run) {
+        return false;
+    }
+
+    if (ToolPanelCoordinator::prepareNextTool()) {
+        return true;
+    }
+
+    ensureEditor();
+    return false;
 }
 
 void RTWindow::createSetmEditor()

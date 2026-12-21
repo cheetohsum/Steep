@@ -36,7 +36,7 @@ GradingPresetMenu::GradingPresetMenu(Capture capture, Apply apply, std::function
     set_relief(Gtk::RELIEF_NONE);
     auto* icons = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 0));
     icons->pack_start(*Gtk::manage(new RTImage("profile-filled", Gtk::ICON_SIZE_MENU)), Gtk::PACK_SHRINK);
-    icons->pack_start(*Gtk::manage(new RTImage("arrow-down-small", Gtk::ICON_SIZE_MENU)), Gtk::PACK_SHRINK);
+    icons->pack_start(*Gtk::manage(new RTImage("expander-open-small", Gtk::ICON_SIZE_MENU)), Gtk::PACK_SHRINK);
     add(*icons);
     icons->show_all();
     signal_clicked().connect([this]() { if (open_) dismiss(); else open(); });

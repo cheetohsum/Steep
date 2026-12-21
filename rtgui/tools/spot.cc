@@ -119,38 +119,6 @@ static bool cycleSample(ImageArea* area, SpotEntry& entry)
     return true;
 }
 
-// ---- Phase 3: SpotSizePreview implementation ----
-
-Spot::SpotSizePreview::SpotSizePreview()
-{
-    set_size_request(24, 24);
-}
-
-void Spot::SpotSizePreview::setValue(int radius)
-{
-    currentRadius = radius;
-    queue_draw();
-}
-
-bool Spot::SpotSizePreview::on_draw(const Cairo::RefPtr<Cairo::Context>& cr)
-{
-    int w = get_allocated_width();
-    int h = get_allocated_height();
-
-    // Map radius [1,400] -> diameter [4px, min(w,h)-2]
-    int maxDia = std::min(w, h) - 2;
-    int minDia = 4;
-    double t = double(currentRadius - 1) / double(400 - 1);
-    int dia = int(minDia + t * (maxDia - minDia) + 0.5);
-    dia = std::max(minDia, std::min(maxDia, dia));
-
-    steepui::setSource(cr, themeColor(*this, "steep_text_dim", Gdk::RGBA("#b3b3b3")), 0.8);
-    cr->arc(w / 2.0, h / 2.0, dia / 2.0, 0, 2.0 * M_PI);
-    cr->fill();
-
-    return true;
-}
-
 // ---- BrushCursorRing implementation ----
 
 void BrushCursorRing::drawInnerGeometry (Cairo::RefPtr<Cairo::Context> &cr, ObjectMOBuffer *objectBuffer, EditCoordSystem &coordSystem)
@@ -405,7 +373,7 @@ Spot::Spot() :
     reset->set_border_width (0);
     reset->signal_clicked().connect ( sigc::mem_fun (*this, &Spot::resetPressed) );
 
-    spotSize = Gtk::manage(new Adjuster("", SpotParams::minRadius, SpotParams::maxRadius, 1, 25));
+    spotSize = Gtk::manage(new Adjuster(M("TP_SPOT_SIZE"), SpotParams::minRadius, SpotParams::maxRadius, 1, 25));
     spotSize->setAdjusterListener(this);
 
     // Phase 1: Method toggle buttons (icon-only toolbar)
@@ -435,9 +403,6 @@ Spot::Spot() :
     methodBox->pack_start(*btnHeal, false, false, 0);
     methodBox->pack_start(*btnErase, false, false, 0);
     methodBox->pack_start(*btnRedEye, false, false, 0);
-
-    // Phase 3: Size preview widget
-    sizePreview = Gtk::manage(new SpotSizePreview());
 
     // Give each tool the full panel width, with its own status and reset.
     aiSection = Gtk::manage(new AdvancedSection(M("TP_SPOT_AI_SECTION")));
@@ -833,11 +798,7 @@ Spot::Spot() :
     labelBox->pack_end (*reset, false, false, 0);
     pack_start (*labelBox);
 
-    // Size row: [size preview] [slider]
-    Gtk::Box* sizeBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
-    sizeBox->pack_start(*sizePreview, false, false, 0);
-    sizeBox->pack_start(*spotSize, true, true, 0);
-    pack_start(*sizeBox);
+    pack_start(*spotSize, Gtk::PACK_SHRINK);
     repairOpacity_ = Gtk::manage(new Adjuster(M("TP_REPAIR_OPACITY"),0,100,1,100));
     repairOpacity_->setAdjusterListener(this);
     pack_start(*repairOpacity_, Gtk::PACK_SHRINK);
@@ -1268,8 +1229,6 @@ void Spot::adjusterChanged(Adjuster* a, double newval)
         return;
     }
     if (a == spotSize) {
-        sizePreview->setValue(int(newval));
-
         // Update cursor preview circle radius if active
         if (cursorPreviewCircle.isVisible()) {
             cursorPreviewCircle.radius = int(newval);

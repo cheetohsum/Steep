@@ -18,6 +18,7 @@
 // %USERPROFILE%\steep-fileSel.log.
 
 #include "autoedit.h"
+#include "widgets/basic/adjuster.h"
 #include "autolookpreview.h"
 
 #include <algorithm>
@@ -134,20 +135,18 @@ SteepAutoLook steepAutoLook()
     return currentLook();
 }
 
-void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Gtk::Scale& amount)
+void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Adjuster& amount, Gtk::Widget& apply)
 {
     for (int i = 0; i < int(Style::Count); ++i) {
         style.append(M(steepAutoStyleKey(static_cast<Style>(i))));
     }
-    amount.set_range(0, 100);
-    amount.set_increments(1, 10);
-    amount.set_digits(0);
-    const auto sync = [&style, &amount]() {
+    const auto sync = [&style, &amount, &apply]() {
         style.set_active(int(currentLook().style));
-        amount.set_value(currentLook().grade);
+        amount.setValue(currentLook().grade);
+        apply.set_sensitive(currentLook().grade > 0);
     };
     sync();
-    gradeDefaultsChanged().connect(sigc::track_obj(sync, style, amount));
+    gradeDefaultsChanged().connect(sigc::track_obj(sync, style, amount, apply));
 }
 
 void configureSteepAutoLook(Gtk::Widget& owner)

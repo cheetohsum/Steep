@@ -2,7 +2,6 @@
  *  This file is part of RawTherapee.
  */
 #include "pcvignette.h"
-#include "motion.h"
 
 #include "rtengine/procparams.h"
 
@@ -11,8 +10,7 @@ using namespace rtengine::procparams;
 
 const Glib::ustring PCVignette::TOOL_NAME = "pcvignette";
 
-PCVignette::PCVignette () : FoldableToolPanel(this, TOOL_NAME, M("TP_PCVIGNETTE_LABEL"), false, true),
-    detailExpanded_(false)
+PCVignette::PCVignette () : FoldableToolPanel(this, TOOL_NAME, M("TP_PCVIGNETTE_LABEL"), false, true)
 {
     strength = Gtk::manage (new Adjuster (M("TP_PCVIGNETTE_STRENGTH"), -6, 6, 0.01, 0));
     strength->set_tooltip_text (M("TP_PCVIGNETTE_STRENGTH_TOOLTIP"));
@@ -34,37 +32,9 @@ PCVignette::PCVignette () : FoldableToolPanel(this, TOOL_NAME, M("TP_PCVIGNETTE_
     });
 
     auto *summaryBox = getSummaryBox();
-    summaryBox->pack_start (*strength);
-
-    // "Advanced" section header expands/collapses the detail sliders
-    detailHeader_ = Gtk::manage(new SectionHeader(M("TP_GENERAL_ADVANCED")));
-    detailHeader_->set_halign(Gtk::ALIGN_FILL);
-    detailHeader_->set_hexpand(true);
-    detailHeader_->setExpanded(detailExpanded_);
-    detailHeader_->setOnToggled([this](bool) { toggleDetail(); });
-    summaryBox->pack_start(*detailHeader_, Gtk::PACK_SHRINK);
-
-    detailContent_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
-    detailContent_->pack_start(*feather);
-    detailContent_->pack_start(*roundness);
-    detailContent_->show_all();
-
-    detailRevealer_ = Gtk::manage(new Gtk::Revealer());
-    detailRevealer_->set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
-    steep::motion::configureRevealer(*detailRevealer_);
-    detailRevealer_->set_reveal_child(false);
-    detailRevealer_->add(*detailContent_);
-    detailRevealer_->show();
-    summaryBox->pack_start(*detailRevealer_, Gtk::PACK_SHRINK);
+    summaryBox->pack_start(*Gtk::manage(new FoldedSettings(*strength, {feather, roundness})), Gtk::PACK_SHRINK);
 
     summaryBox->show_all();
-}
-
-void PCVignette::toggleDetail()
-{
-    detailExpanded_ = !detailExpanded_;
-    detailHeader_->setExpanded(detailExpanded_);
-    detailRevealer_->set_reveal_child(detailExpanded_);
 }
 
 void PCVignette::read (const ProcParams* pp, const ParamsEdited* pedited)

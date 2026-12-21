@@ -210,17 +210,6 @@ private:
     void blockMethodButtons(bool block);
     void onMethodButtonToggled(Gtk::ToggleButton* button, int methodIndex);
 
-    // Phase 3: dynamic size preview widget
-    class SpotSizePreview : public Gtk::DrawingArea {
-    public:
-        SpotSizePreview();
-        void setValue(int radius);
-    protected:
-        bool on_draw(const Cairo::RefPtr<Cairo::Context>& cr) override;
-    private:
-        int currentRadius = 25;
-    };
-
 protected:
     Gtk::Box* labelBox;
     Gtk::CheckButton* editedCheckBox;
@@ -246,9 +235,6 @@ protected:
     Gtk::Box* methodBox;
     bool blockMethodSignal = false;
     sigc::connection cloneConn, healConn, eraseConn, redeyeConn, aiRemoveConn, aiReflectConn, aiFillConn;
-
-    // Phase 3: size preview
-    SpotSizePreview* sizePreview;
 
     AdvancedSection* aiSection;
     sigc::connection editConn, editedConn;

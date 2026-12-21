@@ -31,11 +31,6 @@ private:
     Adjuster *scale;
     Adjuster *color;
     MyComboBoxText *style;
-    Gtk::Box* detailContent_;
-    SectionHeader* detailHeader_;
-    Gtk::Revealer* detailRevealer_;
-    bool detailExpanded_;
-
     rtengine::ProcEvent EvGrainEnabled;
     rtengine::ProcEvent EvGrainStrength;
     rtengine::ProcEvent EvGrainISO;
@@ -43,7 +38,6 @@ private:
     rtengine::ProcEvent EvGrainColor;
     rtengine::ProcEvent EvGrainStyle;
 
-    void toggleDetail();
     void styleChanged();
 
 public:

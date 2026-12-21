@@ -283,7 +283,14 @@ protected:
     Gtk::ScrolledWindow* rawPanelSW;
     Gtk::ScrolledWindow* advancedPanelSW;
 
+    // Open/closed state is saved by position in this list, so a tool that has
+    // not been built keeps its place as a null entry.
     std::vector<MyExpander*> expList;
+
+    struct GradeAmountListener final : public AdjusterListener {
+        std::function<void(double)> changed;
+        void adjusterChanged(Adjuster*, double value) override { if (changed) changed(value); }
+    } gradeAmountListener_;
 
     bool hasChanged;
     bool batch;
@@ -658,6 +665,11 @@ public:
 
     // update the "expanded" state of the Tools
     void updateToolState();
+
+    /// Builds one of the tools the next coordinator needs, ahead of time, and
+    /// returns false once none is left. Lets the window prepare the editor in
+    /// steps short enough not to be felt.
+    static bool prepareNextTool();
     void openAllTools();
     void closeAllTools();
     // read/write the "expanded" state of the expanders & read/write the crop panel settings (ratio, guide type, etc.)
@@ -751,6 +763,28 @@ protected:
 
     FoldableToolPanel *getFoldableToolPanel(Tool tool) const;
     FoldableToolPanel *getFoldableToolPanel(const ToolTree &tool) const;
+
+    // Tools the current editor no longer offers. The engine still applies them
+    // from older photos and pasted profiles, so each is listed under Advanced,
+    // with its off switch, while a photo uses it. The costly ones are not even
+    // built before that: until then a photo's settings for them pass through
+    // the editor untouched.
+    struct AdvancedTool {
+        Tool id;
+        std::function<bool(const rtengine::procparams::ProcParams&)> inUse;
+        std::function<FoldableToolPanel*()> build;
+        FoldableToolPanel* panel;   // null until built
+        std::size_t slot;           // position in expList
+    };
+    std::vector<AdvancedTool> advancedTools_;
+    std::unique_ptr<rtengine::procparams::ProcParams> toolDefaults_;
+
+    void setUpAdvancedTools();
+    AdvancedTool* findAdvancedTool(Tool id);
+    void buildAdvancedTool(AdvancedTool& tool);
+    void updateAdvancedTools(const rtengine::procparams::ProcParams& params, bool photoOpened);
+    void connectAdvancedListeners();
+
     void updateFavoritesPanel(
         const std::vector<Glib::ustring> &favorites, bool cloneFavoriteTools);
     template <typename T>

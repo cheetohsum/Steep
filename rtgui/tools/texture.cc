@@ -16,7 +16,6 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "texture.h"
-#include "motion.h"
 
 #include "eventmapper.h"
 
@@ -27,8 +26,7 @@ using namespace rtengine::procparams;
 
 const Glib::ustring Texture::TOOL_NAME = "texture";
 
-Texture::Texture(): FoldableToolPanel(this, TOOL_NAME, M("TP_TEXTURE_LABEL"), false, true),
-    detailExpanded_(false)
+Texture::Texture(): FoldableToolPanel(this, TOOL_NAME, M("TP_TEXTURE_LABEL"), false, true)
 {
     auto m = ProcEventMapper::getInstance();
     EvTextureEnabled = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_TEXTURE_ENABLED");
@@ -49,36 +47,9 @@ Texture::Texture(): FoldableToolPanel(this, TOOL_NAME, M("TP_TEXTURE_LABEL"), fa
     });
 
     auto *summaryBox = getSummaryBox();
-    summaryBox->pack_start(*amount);
-
-    // "Advanced" section header expands/collapses the detail sliders
-    detailHeader_ = Gtk::manage(new SectionHeader(M("TP_GENERAL_ADVANCED")));
-    detailHeader_->set_halign(Gtk::ALIGN_FILL);
-    detailHeader_->set_hexpand(true);
-    detailHeader_->setExpanded(detailExpanded_);
-    detailHeader_->setOnToggled([this](bool) { toggleDetail(); });
-    summaryBox->pack_start(*detailHeader_, Gtk::PACK_SHRINK);
-
-    detailContent_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
-    detailContent_->pack_start(*radius);
-    detailContent_->show_all();
-
-    detailRevealer_ = Gtk::manage(new Gtk::Revealer());
-    detailRevealer_->set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
-    steep::motion::configureRevealer(*detailRevealer_);
-    detailRevealer_->set_reveal_child(false);
-    detailRevealer_->add(*detailContent_);
-    detailRevealer_->show();
-    summaryBox->pack_start(*detailRevealer_, Gtk::PACK_SHRINK);
+    summaryBox->pack_start(*Gtk::manage(new FoldedSettings(*amount, {radius})), Gtk::PACK_SHRINK);
 
     summaryBox->show_all();
-}
-
-void Texture::toggleDetail()
-{
-    detailExpanded_ = !detailExpanded_;
-    detailHeader_->setExpanded(detailExpanded_);
-    detailRevealer_->set_reveal_child(detailExpanded_);
 }
 
 void Texture::read(const ProcParams *pp, const ParamsEdited *pedited)

@@ -672,9 +672,8 @@ void uiFontBase(Glib::ustring& family, double& basePt)
     } else if (auto settings = Gtk::Settings::get_default()) {
         const Pango::FontDescription gtkFont(settings->property_gtk_font_name().get_value());
 
-        if (!gtkFont.get_family().empty()) {
-            family = gtkFont.get_family();
-        }
+        // Jost leads by default, as in the window's own font rule (rtwindow.cc).
+        family = "Jost, " + (gtkFont.get_family().empty() ? family : Glib::ustring(gtkFont.get_family()));
 
         if (gtkFont.get_size() > 0) {
             basePt = static_cast<double>(gtkFont.get_size()) / Pango::SCALE;
@@ -2900,6 +2899,10 @@ SectionHeader::SectionHeader(const Glib::ustring& label, bool groupLevel) :
     show_all_children();
     summary_->set_no_show_all(true);
     summary_->hide();
+    if (label.empty()) {
+        label_->set_no_show_all(true);
+        label_->hide();
+    }
 }
 
 void SectionHeader::setExpanded(bool expanded)
@@ -2927,6 +2930,43 @@ void SectionHeader::on_clicked()
     if (onToggled_) {
         onToggled_(expanded_);
     }
+}
+
+FoldedSettings::FoldedSettings(Gtk::Widget& main, std::initializer_list<Gtk::Widget*> details) :
+    Gtk::Box(Gtk::ORIENTATION_VERTICAL)
+{
+    header_ = Gtk::manage(new SectionHeader(Glib::ustring()));
+    header_->get_style_context()->add_class("section-header-bare");
+    header_->set_tooltip_text(M("TP_GENERAL_ADVANCED"));
+    header_->get_accessible()->set_name(M("TP_GENERAL_ADVANCED"));
+    setExpandAlignProperties(header_, false, false, Gtk::ALIGN_START, Gtk::ALIGN_CENTER);
+    header_->set_size_request(INDENT, -1);
+
+    auto* row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL));
+    row->pack_start(*header_, Gtk::PACK_SHRINK);
+    row->pack_start(main, Gtk::PACK_EXPAND_WIDGET);
+    pack_start(*row, Gtk::PACK_SHRINK);
+
+    content_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL));
+    content_->set_margin_start(INDENT);   // under the slider, not the chevron
+    for (Gtk::Widget* widget : details) {
+        content_->pack_start(*widget, Gtk::PACK_SHRINK);
+    }
+
+    revealer_ = Gtk::manage(new Gtk::Revealer());
+    revealer_->set_transition_type(Gtk::REVEALER_TRANSITION_TYPE_SLIDE_DOWN);
+    steep::motion::configureRevealer(*revealer_);
+    revealer_->set_reveal_child(false);
+    revealer_->add(*content_);
+    pack_start(*revealer_, Gtk::PACK_SHRINK);
+
+    header_->setOnToggled([this](bool expanded) {
+        revealer_->set_reveal_child(expanded);
+        if (onToggled_) {
+            onToggled_(expanded);
+        }
+    });
+    show_all_children();
 }
 
 Gtk::Button* makeResetButton(const Glib::ustring& tooltip)

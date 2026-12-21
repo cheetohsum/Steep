@@ -19,6 +19,7 @@
 #pragma once
 
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <type_traits>
 
@@ -1008,6 +1009,30 @@ private:
     Gtk::Label* label_;
     Gtk::Label* summary_;
     bool expanded_;
+    std::function<void(bool)> onToggled_;
+};
+
+/// A tool's main slider with its other settings folded away behind a chevron
+/// on the same line, so a closed tool takes one row.
+class FoldedSettings final : public Gtk::Box
+{
+public:
+    /// Width of the chevron's column.
+    static constexpr int INDENT = 20;
+
+    FoldedSettings(Gtk::Widget& main, std::initializer_list<Gtk::Widget*> details);
+
+    Gtk::Box* getContentBox() { return content_; }
+    Gtk::Revealer* getRevealer() { return revealer_; }
+    bool getExpanded() const { return header_->getExpanded(); }
+
+    /// Called after a click opens (true) or closes (false) the settings.
+    void setOnToggled(std::function<void(bool)> callback) { onToggled_ = std::move(callback); }
+
+private:
+    SectionHeader* header_;
+    Gtk::Box* content_;
+    Gtk::Revealer* revealer_;
     std::function<void(bool)> onToggled_;
 };
 
