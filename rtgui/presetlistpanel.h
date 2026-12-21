@@ -200,7 +200,12 @@ private:
     // The second card a favourite gets in the Favourites group.
     std::map<const ProfileStoreEntry*, Gtk::Button*> favCardMap_;
     // Every image showing a preset's preview, by preset key (folder/label).
-    std::map<Glib::ustring, std::vector<Gtk::Image*>> previewImages_;
+    struct CardImage {
+        RTImage* image;
+        Glib::ustring icon;   // shown until the preview is ready
+    };
+    std::map<Glib::ustring, std::vector<CardImage>> previewImages_;
+    bool builtWithWrappers_ = false;
     const ProfileStoreEntry* selectedEntry_;
     Gtk::Widget* selectedWidget_;
 

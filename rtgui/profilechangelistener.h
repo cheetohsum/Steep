@@ -51,4 +51,10 @@ public:
         bool fromLastSaved = false
     ) = 0;
     virtual void setDefaults(const rtengine::procparams::ProcParams* defparams) = 0;
+
+    /// The current edit without any hover preview on top; false without a photo.
+    virtual bool quickPreviewSource(rtengine::procparams::ProcParams&) const { return false; }
+    /// Show parameters without making them an edit.
+    virtual void beginQuickPreview(const rtengine::procparams::ProcParams&, const Glib::ustring&) {}
+    virtual void cancelQuickPreview() {}
 };

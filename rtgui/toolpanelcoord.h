@@ -254,6 +254,7 @@ protected:
     // (white balance, denoise, vignette): under EvExpComp they only re-ran
     // the tone stages, so those edits did not show until something else did.
     rtengine::ProcEvent EvPreviewStripColor;
+    rtengine::ProcEvent EvColorGradingStrength;
     rtengine::ProcEvent EvPreviewStripDetail;
     rtengine::ProcEvent EvPreviewStripEffects;
     // Right-click on a group header: which groups show their preview strip
@@ -286,6 +287,19 @@ protected:
     // Open/closed state is saved by position in this list, so a tool that has
     // not been built keeps its place as a null entry.
     std::vector<MyExpander*> expList;
+
+    // Grade strength scales whatever grade is in place, from the grade it was
+    // first moved on, so going down and back up loses nothing.
+    void applyGradeStyle();
+    void scaleGrade(double value);
+    Gtk::ComboBoxText* gradeStyle_ = nullptr;
+    Gtk::Widget* gradeRow_ = nullptr;
+    Adjuster* gradeAmount_ = nullptr;
+    double gradeStrength_ = 100.0;
+    double gradeBaseStrength_ = 100.0;
+    rtengine::procparams::ColorGradingParams gradeBase_;
+    rtengine::procparams::ColorGradingParams gradeScaled_;
+    sigc::connection gradeApplyConn_;
 
     struct GradeAmountListener final : public AdjusterListener {
         std::function<void(double)> changed;
@@ -334,6 +348,10 @@ private:
     bool quickPreviewActive_ = false;
     int quickPreviewVariant_ = -1;
     sigc::connection quickPreviewFinalizeConn_;
+    sigc::connection quickPreviewRestoreConn_;
+    // The last Auto result, so a click applies what the hover worked out.
+    struct QuickAutoResult;
+    std::unique_ptr<QuickAutoResult> quickAutoResult_;
     // Pointer-position polls that close the hover dropdowns. They capture
     // `this`, so the destructor must be able to stop them.
     std::vector<std::shared_ptr<sigc::connection>> hoverMenuPollConns_;
@@ -403,8 +421,9 @@ private:
                                 const SteepAutoLook* wheels = nullptr);
     void commitGradeWheels(const rtengine::procparams::ColorGradingParams& grade, const Glib::ustring& descr);
     rtengine::procparams::ProcParams makeQuickBWParams(int mode) const;
-    void beginQuickPreview(const rtengine::procparams::ProcParams& params, const Glib::ustring& descr);
-    void endQuickPreview(bool restore);
+    void endQuickPreview();
+    /// Put the unpreviewed parameters back, for a caller about to edit them.
+    void dropQuickPreview(rtengine::procparams::ProcParams* params);
     // What the panels wrote when the photo was opened. Geometry (crop, rotate,
     // perspective) is judged against this, because "uncropped" is a property of
     // the file rather than of the profile.
@@ -752,6 +771,11 @@ public:
     void setLevelingGridCallback(std::function<void(bool)> cb);
 
     void setThumbnail(Thumbnail* thm);
+
+    // Hover previews (see ProfileChangeListener).
+    bool quickPreviewSource(rtengine::procparams::ProcParams& params) const override;
+    void beginQuickPreview(const rtengine::procparams::ProcParams& params, const Glib::ustring& descr) override;
+    void cancelQuickPreview() override;
 
     void setProgressListener(rtengine::ProgressListener *pl);
 

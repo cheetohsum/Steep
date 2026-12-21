@@ -8531,6 +8531,7 @@ bool ProcParams::operator ==(const ProcParams& other) const
         && sharpenMicro == other.sharpenMicro
         && sharpening == other.sharpening
         && prsharpening == other.prsharpening
+        && pdsharpening == other.pdsharpening
         && vibrance == other.vibrance
         && wb == other.wb
         && colorappearance == other.colorappearance
@@ -8541,6 +8542,7 @@ bool ProcParams::operator ==(const ProcParams& other) const
         && fattal == other.fattal
         && defringe == other.defringe
         && sh == other.sh
+        && cg == other.cg
         && toneEqualizer == other.toneEqualizer
         && crop == other.crop
         && coarse == other.coarse
@@ -8564,6 +8566,8 @@ bool ProcParams::operator ==(const ProcParams& other) const
         && wavelet == other.wavelet
         && dirpyrequalizer == other.dirpyrequalizer
         && hsvequalizer == other.hsvequalizer
+        && colorGrading == other.colorGrading
+        && pointcolor == other.pointcolor
         && filmSimulation == other.filmSimulation
         && filmPresets == other.filmPresets
         && softlight == other.softlight

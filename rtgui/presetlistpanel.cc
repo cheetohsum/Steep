@@ -406,6 +406,7 @@ PresetListPanel::~PresetListPanel()
 
 void PresetListPanel::buildContent()
 {
+    builtWithWrappers_ = App::get().options().useBundledProfiles;
     cardMap_.clear();
     favCardMap_.clear();
     previewImages_.clear();
@@ -897,7 +898,7 @@ Gtk::Button* PresetListPanel::createCard(const ProfileStoreEntry* entry, bool fa
         if (cached != thumbCache_.end() && cached->second.pixbuf) {
             img->set(cached->second.pixbuf);
         }
-        previewImages_[key].push_back(img);
+        previewImages_[key].push_back({img, profileCardIcon(entry)});
     }
 
     return card;
@@ -1292,7 +1293,11 @@ void PresetListPanel::initProfile(const Glib::ustring& profileFullPath, ProcPara
     }
     logStep("last-saved");
 
-    updateProfileList();
+    // The cards follow the preset folders, not the photo. The store reports
+    // changes to those, so only the first photo has to build them.
+    if (cardMap_.empty() || builtWithWrappers_ != App::get().options().useBundledProfiles) {
+        updateProfileList();
+    }
     logStep("update-list");
 
     if (lastsaved_) {
@@ -1751,7 +1756,7 @@ void PresetListPanel::startHoverTimer(const ProfileStoreEntry* entry)
     hoverTimeout_ = Glib::signal_timeout().connect([this, entry]() {
         applyHoverPreview(entry);
         return false;
-    }, 400);
+    }, 140);
 }
 
 void PresetListPanel::cancelHover()
@@ -1765,13 +1770,13 @@ void PresetListPanel::cancelHover()
 
 void PresetListPanel::applyHoverPreview(const ProfileStoreEntry* entry)
 {
-    if (!ipc_) return;
+    if (!ipc_ || !tpc_) return;
 
     // Don't preview special entries
     if (entry == customPSE_ || entry == lastSavedPSE_) return;
 
     if (!hasSavedParams_) {
-        ipc_->getParams(&savedParams_, false);
+        if (!tpc_->quickPreviewSource(savedParams_)) return;
         hasSavedParams_ = true;
     }
 
@@ -1781,19 +1786,15 @@ void PresetListPanel::applyHoverPreview(const ProfileStoreEntry* entry)
     ProcParams merged = savedParams_;
     mergePresetPreview(*profile, merged, fillMode_->get_active());
 
-    ProcParams* params = ipc_->beginUpdateParams();
-    *params = merged;
-    ipc_->endUpdateParams(EvProfileChanged);
+    tpc_->beginQuickPreview(merged, entry->label);
 }
 
 void PresetListPanel::revertHoverPreview()
 {
-    if (!ipc_ || !hasSavedParams_) return;
+    if (!hasSavedParams_) return;
 
-    ProcParams* params = ipc_->beginUpdateParams();
-    *params = savedParams_;
-    ipc_->endUpdateParams(EvProfileChanged);
     hasSavedParams_ = false;
+    if (tpc_) tpc_->cancelQuickPreview();
 }
 
 // ============================================================
@@ -1807,6 +1808,13 @@ void PresetListPanel::setThumbnail(::Thumbnail* thm)
         // Another picture: the old previews show the wrong photo.
         thumbCache_.clear();
         previewBaselineValid_ = false;
+        for (const auto& pair : previewImages_) {
+            for (const auto& card : pair.second) {
+                if (card.image->get_storage_type() == Gtk::IMAGE_PIXBUF) {
+                    card.image->set_from_icon_name(card.icon, Gtk::ICON_SIZE_LARGE_TOOLBAR);
+                }
+            }
+        }
     }
     openThm_ = thm;
 }
@@ -1852,8 +1860,8 @@ void PresetListPanel::reapplyPreviews()
         if (cached == thumbCache_.end() || !cached->second.pixbuf) {
             continue;
         }
-        for (auto* img : pair.second) {
-            img->set(cached->second.pixbuf);
+        for (const auto& card : pair.second) {
+            card.image->set(cached->second.pixbuf);
         }
     }
 }
@@ -1996,8 +2004,8 @@ void PresetListPanel::generateThumbnail(const PreviewJob& job, ::Thumbnail* thum
             cached.serial = serial;
             const auto images = previewImages_.find(key);
             if (images != previewImages_.end()) {
-                for (auto* image : images->second) {
-                    image->set(pixbufCopy);
+                for (const auto& card : images->second) {
+                    card.image->set(pixbufCopy);
                 }
             }
         }

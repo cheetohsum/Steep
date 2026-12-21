@@ -65,6 +65,13 @@ struct SteepAutoLook {
         return std::max(1, static_cast<int>(std::min(grain, 100) * amount + 0.5));
     }
 
+    bool operator ==(const SteepAutoLook& other) const
+    {
+        return sameTone(other) && style == other.style && grade == other.grade
+            && separation == other.separation && skin == other.skin && film == other.film
+            && halation == other.halation && grainEnabled == other.grainEnabled && grain == other.grain;
+    }
+
     bool sameTone(const SteepAutoLook& other) const
     {
         return light == other.light && strength == other.strength

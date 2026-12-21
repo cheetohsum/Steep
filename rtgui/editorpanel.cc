@@ -52,6 +52,7 @@
 #include "rtengine/procparams.h"
 #include "rtengine/iccstore.h"
 #include "rtengine/previewquality.h"
+#include "rtengine/profilerefresh.h"
 #include "rtengine/memguard.h"
 #include "rtengine/aidenoise.h"
 
@@ -440,7 +441,7 @@ private:
             omp_set_num_threads(rtengine::rawStageThreadCount(omp_get_num_procs()));
 #endif
             const auto start = std::chrono::steady_clock::now();
-            if (!img->getImageSource()->precomputeFullQuality(params)) {
+            if (!img->getImageSource()->precomputeFullQuality(params, abandoned.get())) {
                 img->decreaseRef();
                 img = nullptr;
             }
@@ -5400,8 +5401,9 @@ bool EditorPanel::setTransientEditPreview(
         }
 
         auto* target = ipc->beginUpdateParams();
+        const int flags = rtengine::refreshBetween(*target, transientEditPreviewRestore_);
         *target = transientEditPreviewRestore_;
-        ipc->endUpdateParams(rtengine::EvProfileChangeNotification);
+        ipc->endUpdateParams(flags);
         scheduleFinalPreviewRefinement();
         return true;
     }
@@ -5416,8 +5418,9 @@ bool EditorPanel::setTransientEditPreview(
     }
 
     auto* target = ipc->beginUpdateParams();
+    const int flags = rtengine::refreshBetween(*target, *params);
     *target = *params;
-    ipc->endUpdateParams(rtengine::EvProfileChangeNotification);
+    ipc->endUpdateParams(flags);
     scheduleFinalPreviewRefinement();
     return true;
 }
@@ -6397,7 +6400,9 @@ void EditorPanel::saveProfile ()
     // If the file was deleted, do not generate ghost entries
     if (Glib::file_test (fname, Glib::FILE_TEST_EXISTS)) {
         ProcParams params;
-        ipc->getParams (&params);
+        if (!tpc || !tpc->quickPreviewSource (params)) {   // never a hover preview
+            ipc->getParams (&params);
+        }
 
         // This runs on every switch back to the browser, and setProcParams
         // rewrites the sidecar, the cache entry and the XMP metadata whenever

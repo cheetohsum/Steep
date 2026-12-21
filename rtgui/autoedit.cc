@@ -135,18 +135,26 @@ SteepAutoLook steepAutoLook()
     return currentLook();
 }
 
-void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Adjuster& amount, Gtk::Widget& apply)
+void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Adjuster& amount, std::function<void()> styleChosen)
 {
     for (int i = 0; i < int(Style::Count); ++i) {
         style.append(M(steepAutoStyleKey(static_cast<Style>(i))));
     }
-    const auto sync = [&style, &amount, &apply]() {
+    // New defaults only fill the controls in; a pick by the user is an edit.
+    const auto syncing = std::make_shared<bool>(false);
+    const auto sync = [&style, &amount, syncing]() {
+        *syncing = true;
         style.set_active(int(currentLook().style));
         amount.setValue(currentLook().grade);
-        apply.set_sensitive(currentLook().grade > 0);
+        *syncing = false;
     };
     sync();
-    gradeDefaultsChanged().connect(sigc::track_obj(sync, style, amount, apply));
+    gradeDefaultsChanged().connect(sigc::track_obj(sync, style, amount));
+    style.signal_changed().connect([syncing, styleChosen]() {
+        if (!*syncing) {
+            styleChosen();
+        }
+    });
 }
 
 void configureSteepAutoLook(Gtk::Widget& owner)

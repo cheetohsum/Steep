@@ -296,6 +296,11 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
     // others -- but does no work; afterwards the whole pass fails cleanly.
     std::atomic<bool> outOfMemory{false};
 
+    // An abandoned precompute stops here, unless it is nearly done anyway.
+    std::atomic<int> tilesStarted{0};
+    std::atomic<bool> cutShort{false};
+    const int tilesWorthFinishing = ((height - 22) / (ts - 16) + 1) * ((width - 22) / (ts - 16) + 1) * 4 / 5;
+
 #ifdef _OPENMP
     #pragma omp parallel
 #endif
@@ -321,7 +326,12 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
 
         for (int top = 3; top < height - 19; top += ts - 16)
             for (int left = 3; left < width - 19; left += ts - 16) {
-                if (!buffer) {
+                if (!buffer || cutShort.load(std::memory_order_relaxed)) {
+                    continue;
+                }
+
+                if (tilesStarted.fetch_add(1, std::memory_order_relaxed) < tilesWorthFinishing && precomputeAbandoned()) {
+                    cutShort = true;
                     continue;
                 }
 
@@ -981,6 +991,10 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
 
     if (outOfMemory) {
         throw std::bad_alloc();
+    }
+    if (cutShort) {
+        demosaicCutShort = true;
+        return;
     }
 
     xtransborder_interpolate(passes > 1 ? 8 : 11, red, green, blue);

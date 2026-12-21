@@ -124,6 +124,7 @@ set(RTENGINESOURCEFILES
     rawimage.cc
     rawimagesource.cc
     rcd_demosaic.cc
+    profilerefresh.cc
     refreshmap.cc
     rt_algo.cc
     rtapp.cc

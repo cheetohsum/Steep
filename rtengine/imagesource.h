@@ -19,6 +19,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <vector>
 
 #include <glibmm/ustring.h>
@@ -127,7 +128,7 @@ public:
     // take...() hands it over only when the inputs match exactly what the
     // pass would have used, and consumes it either way. Never call
     // precompute...() on a source an ImProcCoordinator is already using.
-    virtual bool        precomputeFullQuality (const procparams::ProcParams& params) { return false; }
+    virtual bool        precomputeFullQuality (const procparams::ProcParams& params, const std::atomic<bool>* abandon = nullptr) { return false; } // stops early, returning false, once *abandon is set
     virtual bool        takePrecomputedFullQuality (const procparams::ProcParams& params, float& reddeha, float& greendeha, float& bluedeha, double& contrastThreshold) { return false; }
     virtual bool        hasPrecomputedFullQuality () const { return false; }
     // Takes over the precomputed full-quality raw state of `twin`, a second

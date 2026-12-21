@@ -3237,8 +3237,14 @@ std::size_t RawImageSource::estimatedBytes() const
     return total;
 }
 
-bool RawImageSource::precomputeFullQuality(const ProcParams& params)
+bool RawImageSource::precomputeFullQuality(const ProcParams& params, const std::atomic<bool>* abandon)
 {
+    const struct AbandonScope {
+        RawImageSource* self;
+        ~AbandonScope() { self->precomputeAbandon = nullptr; }
+    } abandonScope{this};
+    precomputeAbandon = abandon;
+
     // Ahead-of-time work on a background thread: out of memory (often for a
     // moment, another program holding it) just means the editor demosaics
     // the usual way when the photo opens.
@@ -3272,6 +3278,10 @@ bool RawImageSource::precomputeFullQualityUnchecked(const ProcParams& params)
     setCurrentFrame(params.raw.bayersensor.imageNum);
     preprocess(params.raw, params.lensProf, params.coarse, result->reddeha, result->greendeha, result->bluedeha, true);
 
+    if (precomputeAbandoned()) {
+        return false;
+    }
+
     const bool bayer = getSensorType() == ST_BAYER;
     if (bayer) {
         setBorder(params.raw.bayersensor.border);
@@ -3281,7 +3291,12 @@ bool RawImageSource::precomputeFullQualityUnchecked(const ProcParams& params)
 
     const bool autoContrast = bayer ? params.raw.bayersensor.dualDemosaicAutoContrast : params.raw.xtranssensor.dualDemosaicAutoContrast;
     result->contrastThreshold = bayer ? params.raw.bayersensor.dualDemosaicContrast : params.raw.xtranssensor.dualDemosaicContrast;
+    demosaicCutShort = false;
     demosaic(params.raw, autoContrast, result->contrastThreshold, result->cache);
+
+    if (demosaicCutShort) {
+        return false;
+    }
 
     fullQualityPrecompute = std::move(result);
     return true;

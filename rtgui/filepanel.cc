@@ -852,7 +852,7 @@ static size_t precomputedRawExtraBytes(rtengine::InitialImage* img)
 // Runs ImageSource::precomputeFullQuality on a preloaded RAW with the photo's
 // current profile. If the editor ends up opening it with different raw
 // settings, the pipeline simply ignores the result.
-static bool precomputePreloadedRaw(rtengine::InitialImage* img, const std::string& fname)
+static bool precomputePreloadedRaw(rtengine::InitialImage* img, const std::string& fname, const std::atomic<bool>& abandon)
 {
     Thumbnail* const thumb = cacheMgr->getEntry(Glib::ustring(fname));
     if (!thumb) {
@@ -864,7 +864,7 @@ static bool precomputePreloadedRaw(rtengine::InitialImage* img, const std::strin
     if (params.pdsharpening.enabled) {
         return false;
     }
-    return img->getImageSource()->precomputeFullQuality(params);
+    return img->getImageSource()->precomputeFullQuality(params, &abandon);
 }
 
 // Bounded, thread-safe cache for pre-loaded adjacent InitialImages.
@@ -1092,6 +1092,8 @@ struct PreloadManager {
     std::vector<std::string> hotWanted;   // ordered by decode priority
     std::unordered_set<std::string> hotWantedSet;
     std::unordered_set<std::string> foregroundHandoffSet;
+    // The photo being precomputed is wanted on screen now.
+    std::atomic<bool> precomputeAbandon{false};
     std::unordered_set<std::string> foregroundRecycleWantedSet;
     std::unordered_set<std::string> foregroundPendingSet;
     std::vector<FileBrowser::AdjacentEntry> wantedEntries;
@@ -1356,6 +1358,7 @@ struct PreloadManager {
 
             if (waitingForLoading) {
                 foregroundHandoffSet.insert(fname);
+                precomputeAbandon = true;
             }
 
             if (shouldCancel()) {
@@ -1501,6 +1504,7 @@ struct PreloadManager {
 
         if (loadingForeground) {
             foregroundHandoffSet.insert(fname);
+            precomputeAbandon = true;
             // Foreground can take over an already-started preload via
             // takeOrWaitForLoading(); keep only that image wanted so the
             // decoded result is handed off instead of discarded.
@@ -4827,6 +4831,7 @@ void FilePanel::preloadAdjacent(
                         // over now and let the editor show its fast frame.
                         precomputeWanted = state->foregroundHandoffSet.count(loadFname) == 0
                             && state->isHotWanted(loadFname);
+                        state->precomputeAbandon = false;
                     }
                     if (precomputeWanted) {
                         const auto precomputeStart = std::chrono::steady_clock::now();
@@ -4837,7 +4842,7 @@ void FilePanel::preloadAdjacent(
                                 g_rawLoadGate.hasEditorActivity()
                                     ? PreloadManager::kThroughEditorRawPreloadThreads
                                     : 4);
-                            precomputed = precomputePreloadedRaw(img, loadFname);
+                            precomputed = precomputePreloadedRaw(img, loadFname, state->precomputeAbandon);
                         }
                         if (precomputed) {
                             // Measured, not predicted: border handling and

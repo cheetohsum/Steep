@@ -155,8 +155,12 @@ public:
     void        retinexPrepareBuffers      (const procparams::ColorManagementParams& cmp, const procparams::RetinexParams &retinexParams, multi_array2D<float, 4> &conversionBuffer, LUTu &lhist16RETI) override;
     void        flush      () override;
     std::size_t estimatedBytes () const override;
-    bool        precomputeFullQuality (const procparams::ProcParams& params) override;
+    bool        precomputeFullQuality (const procparams::ProcParams& params, const std::atomic<bool>* abandon = nullptr) override;
     bool        precomputeFullQualityUnchecked (const procparams::ProcParams& params);
+    // Set for the length of a precompute the caller may give up on.
+    const std::atomic<bool>* precomputeAbandon = nullptr;
+    bool        demosaicCutShort = false;
+    bool        precomputeAbandoned () const { return precomputeAbandon && precomputeAbandon->load(std::memory_order_relaxed); }
     bool        takePrecomputedFullQuality (const procparams::ProcParams& params, float& reddeha, float& greendeha, float& bluedeha, double& contrastThreshold) override;
     bool        hasPrecomputedFullQuality () const override;
     bool        adoptFullQualityFrom (ImageSource& twin) override;

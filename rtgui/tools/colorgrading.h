@@ -58,6 +58,15 @@ private:
     Adjuster* blending;
     Adjuster* balance;
 
+    // The sliders hold whole numbers; a grade worked out for the photo does
+    // not. Keep what was read until its slider is moved, so an edit elsewhere
+    // does not round the grade.
+    struct Exact {
+        double value = 0;
+        double shown = 0;
+    };
+    Exact exact_[6];
+
     AdvancedSection* advancedSection;
 
     SectionHeader* sectionHeader_;

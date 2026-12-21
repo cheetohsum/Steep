@@ -23,6 +23,7 @@
 #include "rtengine/edittrace.h"
 #include "motion.h"
 #include "rtengine/previewquality.h"
+#include "rtengine/profilerefresh.h"
 #include "delayed.h"
 #include <algorithm>
 #include <chrono>
@@ -1974,6 +1975,7 @@ bool ToolPanelCoordinator::bridgeColourToSpot(ProcParams* params, int id,
     const bool wbEvent = id == EvWBTemp || id == EvWBGreen || id == EvWBMethod || id == EvPreviewStripColor;
     const bool gradeEvent = id == EvColorGradingShadows || id == EvColorGradingMidtones
                             || id == EvColorGradingHighlights || id == EvColorGradingGlobal
+                            || id == EvColorGradingStrength
                             || id == EvColorGradingEnabled;
     if (!wbEvent && !gradeEvent) {
         return false;
@@ -2533,6 +2535,7 @@ void ToolPanelCoordinator::modeChanged(EditorMode mode)
                 ipc->endUpdateParams(0);
             }
             maskModeActive_ = true;
+            if (gradeRow_) gradeRow_->set_sensitive(false);   // it reads the whole photo
             setGlobalOnlyToolsSensitive(false);
 
             // Fire mask visibility so the engine shows the overlay
@@ -2553,6 +2556,7 @@ void ToolPanelCoordinator::modeChanged(EditorMode mode)
         if (prevMode == EditorMode::MASK && mode != EditorMode::MASK) {
             // Restore original global params and re-read tools
             maskModeActive_ = false;
+            if (gradeRow_) gradeRow_->set_sensitive(true);
             updateActiveMaskLabel(nullptr);
             setGlobalOnlyToolsSensitive(true);
             if (ipc) {
@@ -2724,6 +2728,7 @@ void ToolPanelCoordinator::populateEditPanel()
     {
         auto m = ProcEventMapper::getInstance();
         EvPreviewStripColor = m->newEvent(WB, "HISTORY_MSG_PREVIEWSTRIP_COLOR");
+        EvColorGradingStrength = m->newEvent(LUMINANCECURVE, "HISTORY_MSG_COLORGRADING_STRENGTH");
         EvPreviewStripDetail = m->newEvent(ALLNORAW, "HISTORY_MSG_PREVIEWSTRIP_DETAIL");
         EvPreviewStripEffects = m->newEvent(HDR, "HISTORY_MSG_PREVIEWSTRIP_EFFECTS");
     }
@@ -2856,6 +2861,8 @@ void ToolPanelCoordinator::populateEditPanel()
             if (!ipc || maskModeActive_ || quickAutoEditCommitPending_) return;
             if (quickAutoEditGeneration_) ++*quickAutoEditGeneration_;
             if (commit) {
+                gradeAmount_->setValue(100);
+                gradeStrength_ = 100;
                 commitGradeWheels(grade, M("TP_GRADING_PRESETS") + ": " + name);
             } else {
                 ProcParams params;
@@ -2869,7 +2876,7 @@ void ToolPanelCoordinator::populateEditPanel()
         [this]() {
             if (gradingPreviewActive_) {
                 gradingPreviewActive_ = false;
-                endQuickPreview(true);
+                endQuickPreview();
             }
         }));
     gradingPresets_->set_no_show_all(true);
@@ -2929,26 +2936,22 @@ void ToolPanelCoordinator::populateEditPanel()
     // Keep Auto Grade on the grading page, directly above the manual wheels.
     auto* autoGradeBox = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2));
     auto* gradeRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
-    auto* gradeStyle = Gtk::manage(new Gtk::ComboBoxText());
+    auto* gradeStyle = Gtk::manage(new MyComboBoxText());
     auto* gradeAmount = Gtk::manage(new Adjuster(M("QUICKEDIT_GRADE_AMOUNT"), 0, 100, 1, 100));
     auto* applyGrade = Gtk::manage(new Gtk::Button(M("QUICKEDIT_AUTOGRADE")));
-    bindSteepGradeDefaults(*gradeStyle, *gradeAmount, *applyGrade);
+    gradeStyle_ = gradeStyle;
+    gradeAmount_ = gradeAmount;
+    gradeRow_ = gradeRow;
+    bindSteepGradeDefaults(*gradeStyle, *gradeAmount, [this]() { applyGradeStyle(); });
+    gradeStrength_ = gradeAmount->getValue();
     gradeStyle->set_tooltip_text(M("QUICKEDIT_WHEELS_STYLE"));
     gradeStyle->get_accessible()->set_name(M("QUICKEDIT_WHEELS_STYLE"));
     gradeAmount->set_tooltip_text(M("QUICKEDIT_WHEELS_AMOUNT"));
     gradeAmount->get_accessible()->set_name(M("QUICKEDIT_WHEELS_AMOUNT"));
     applyGrade->set_tooltip_text(M("QUICKEDIT_WHEELS_HINT"));
-    gradeAmountListener_.changed = [applyGrade](double value) { applyGrade->set_sensitive(value > 0); };
+    gradeAmountListener_.changed = [this](double value) { scaleGrade(value); };
     gradeAmount->setAdjusterListener(&gradeAmountListener_);
-    applyGrade->signal_clicked().connect([this, gradeStyle, gradeAmount]() {
-        if (!ipc || maskModeActive_ || quickAutoEditCommitPending_) return;
-        auto look = steepAutoLook();
-        look.style = static_cast<SteepAutoLook::Style>(gradeStyle->get_active_row_number());
-        look.grade = gradeAmount->getIntValue();
-        if (look.grade <= 0) return;
-        endQuickPreview(true);
-        requestQuickAutoParams(1, M("QUICKEDIT_AUTOGRADE") + " · " + gradeStyle->get_active_text(), true, &look);
-    });
+    applyGrade->signal_clicked().connect([this]() { applyGradeStyle(); });
     gradeRow->pack_start(*gradeStyle, Gtk::PACK_EXPAND_WIDGET);
     gradeRow->pack_start(*applyGrade, Gtk::PACK_SHRINK);
     autoGradeBox->pack_start(*gradeRow, Gtk::PACK_SHRINK);
@@ -3624,6 +3627,8 @@ ToolPanelCoordinator::~ToolPanelCoordinator ()
     quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
     quickAutoEditPool_.reset();
     quickPreviewFinalizeConn_.disconnect();
+    quickPreviewRestoreConn_.disconnect();
+    gradeApplyConn_.disconnect();
     for (auto& conn : hoverMenuPollConns_) {
         if (conn) {
             conn->disconnect();
@@ -4398,7 +4403,7 @@ void ToolPanelCoordinator::buildQuickEditBar()
                                              *outsideTicks);
                             menu->popdown();          // close the popup itself
                             drop->set_active(false);  // and desync the button
-                            endQuickPreview(true);
+                            endQuickPreview();
                             return false;
                         }
                         return true;
@@ -4414,12 +4419,12 @@ void ToolPanelCoordinator::buildQuickEditBar()
                 pollConn->disconnect();
                 // Closed by any route — leave, click, Escape, focus loss —
                 // the preview must not outlive the menu that started it.
-                endQuickPreview(true);
+                endQuickPreview();
             }
         });
         menu->signal_unmap().connect([this, pollConn]() {
             pollConn->disconnect();
-            endQuickPreview(true);
+            endQuickPreview();
         });
     };
 
@@ -4446,7 +4451,7 @@ void ToolPanelCoordinator::buildQuickEditBar()
     });
     autoButton->signal_leave_notify_event().connect([this, isRealCrossing](GdkEventCrossing* event) -> bool {
         if (isRealCrossing(event)) {
-            endQuickPreview(true);
+            endQuickPreview();
         }
         return false;
     });
@@ -4548,7 +4553,7 @@ void ToolPanelCoordinator::buildQuickEditBar()
     });
     bwButton->signal_leave_notify_event().connect([this, isRealCrossing](GdkEventCrossing* event) -> bool {
         if (isRealCrossing(event)) {
-            endQuickPreview(true);
+            endQuickPreview();
         }
         return false;
     });
@@ -4661,7 +4666,7 @@ void ToolPanelCoordinator::buildQuickEditBar()
     settings->set_tooltip_text(M("QUICKEDIT_SETTINGS"));
     settings->get_accessible()->set_name(M("QUICKEDIT_SETTINGS"));
     settings->signal_clicked().connect([this]() {
-        endQuickPreview(true);
+        endQuickPreview();
         configureSteepAutoLook(*quickEditBar_);
     });
     autoSplit->pack_start(*settings, Gtk::PACK_SHRINK);
@@ -4681,6 +4686,7 @@ void ToolPanelCoordinator::applyQuickEditParams(ProcParams params, const Glib::u
     }
 
     quickPreviewFinalizeConn_.disconnect();
+    quickPreviewRestoreConn_.disconnect();
 
     if (!commit) {
         // Hover previews must not masquerade as profile changes. Updating the
@@ -4688,13 +4694,12 @@ void ToolPanelCoordinator::applyQuickEditParams(ProcParams params, const Glib::u
         // the committed state, so closing a menu cannot race a later click
         // and restore over it.
         ProcParams* target = ipc->beginUpdateParams();
+        const int flags = rtengine::refreshBetween(*target, params);
         *target = std::move(params);
-        ipc->endUpdateParams(rtengine::EvProfileChangeNotification);
+        ipc->endUpdateParams(flags);
         return;
     }
 
-    quickPreviewActive_ = false;
-    quickPreviewVariant_ = -1;
     toolPanelEditLog("[quickEdit] commit descr=%s film=%d expcomp=%.4f\n",
         descr.c_str(), params.filmPresets.enabled, params.toneCurve.expcomp);
 
@@ -4702,17 +4707,13 @@ void ToolPanelCoordinator::applyQuickEditParams(ProcParams params, const Glib::u
     profile.set(true);
     *(profile.pparams) = params;
     profile.pedited->locallab.spots.resize(params.locallab.spots.size(), LocallabParamsEdited::LocallabSpotEdited(true));
-    profileChange(
-        &profile,
-        commit ? rtengine::EvProfileChanged : rtengine::EvProfileChangeNotification,
-        descr);
+    profileChange(&profile, rtengine::EvProfileChanged, descr);
     profile.deleteInstance();
 
 }
 
 void ToolPanelCoordinator::commitGradeWheels(const ColorGradingParams& grade, const Glib::ustring& descr)
 {
-    endQuickPreview(true);
     gradingPreviewActive_ = false;
     PartialProfile profile(true);
     profile.set(false);
@@ -4722,6 +4723,77 @@ void ToolPanelCoordinator::commitGradeWheels(const ColorGradingParams& grade, co
     // Preserve tone-curve provenance as well as its numeric values.
     profileChange(&profile, rtengine::EvProfileChanged, descr, nullptr, true);
     profile.deleteInstance();
+}
+
+struct ToolPanelCoordinator::QuickAutoResult {
+    int mode;
+    SteepAutoLook look;
+    ProcParams source;
+    ProcParams params;
+};
+
+void ToolPanelCoordinator::applyGradeStyle()
+{
+    // A pick made while the last one is still being worked out waits for it.
+    gradeApplyConn_.disconnect();
+    gradeApplyConn_ = Glib::signal_timeout().connect([this]() {
+        if (!ipc || maskModeActive_) {
+            return false;
+        }
+        if (quickAutoEditCommitPending_) {
+            return true;
+        }
+        if (gradeAmount_->getIntValue() <= 0) {
+            gradeAmount_->setValue(100);
+        }
+        gradeStrength_ = gradeAmount_->getValue();
+        auto look = steepAutoLook();
+        look.style = static_cast<SteepAutoLook::Style>(gradeStyle_->get_active_row_number());
+        look.grade = gradeAmount_->getIntValue();
+        requestQuickAutoParams(1, M("QUICKEDIT_AUTOGRADE") + " · " + gradeStyle_->get_active_text(), true, &look);
+        return false;
+    }, 15);
+}
+
+void ToolPanelCoordinator::scaleGrade(double value)
+{
+    const double previous = gradeStrength_;
+    gradeStrength_ = value;
+
+    if (!ipc) {
+        return;
+    }
+
+    // The widgets, not the engine: an earlier step may still be on its way.
+    ProcParams params;
+    ipc->getParams(&params);
+    colorgrading->write(&params);
+    auto& grade = params.colorGrading;
+
+    if (!grade.enabled) {
+        if (value > 0) {
+            applyGradeStyle();
+        }
+        return;
+    }
+
+    if (!(grade == gradeScaled_)) {
+        gradeBase_ = grade;
+        gradeBaseStrength_ = previous > 0 ? previous : 100.0;
+    }
+
+    const double factor = value / gradeBaseStrength_;
+    grade = gradeBase_;
+    for (double* saturation : {&grade.shadowsSat, &grade.midtonesSat, &grade.highlightsSat, &grade.globalSat}) {
+        *saturation = std::min(1.0, *saturation * factor);
+    }
+    for (double* level : {&grade.shadowsLum, &grade.midtonesLum, &grade.highlightsLum, &grade.globalLum}) {
+        *level = std::max(-100.0, std::min(100.0, *level * factor));
+    }
+    colorgrading->read(&params);
+    colorgrading->write(&params);
+    gradeScaled_ = grade;
+    panelChanged(EvColorGradingStrength, Glib::ustring::format(int(value + 0.5)));
 }
 
 void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring& descr, bool commit,
@@ -4743,6 +4815,7 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
     }
 
     quickPreviewFinalizeConn_.disconnect();
+    quickPreviewRestoreConn_.disconnect();
 
     ProcParams source;
     if (quickPreviewActive_) {
@@ -4753,6 +4826,15 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
     if (!commit && !quickPreviewActive_) {
         quickPreviewRestore_ = source;
         quickPreviewActive_ = true;
+    }
+
+    const SteepAutoLook look = wheels ? *wheels : steepAutoLook();
+    if (!wheels && quickAutoResult_ && quickAutoResult_->mode == mode
+            && quickAutoResult_->look == look && quickAutoResult_->source == source) {
+        quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
+        quickAutoEditCommitPending_ = false;
+        applyQuickEditParams(quickAutoResult_->params, descr, commit);
+        return;
     }
 
     if (!quickAutoPreview_) {
@@ -4772,7 +4854,7 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
         thumbnail,
         targetIpc,
         preview = quickAutoPreview_,
-        look = wheels ? *wheels : steepAutoLook(),
+        look,
         wheelsOnly = wheels != nullptr,
         source = std::move(source),
         mode,
@@ -4786,6 +4868,7 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
 
         ProcParams params;
         const auto previousGrade = source.colorGrading;
+        std::shared_ptr<QuickAutoResult> result;
         bool valid = true;
         if (wheelsOnly) {
             valid = buildSteepAutoWheels(*thumbnail, source, look);
@@ -4798,6 +4881,7 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
                           : mode == 1 ? SteepAutoEditMode::Grade : SteepAutoEditMode::Neutral,
                 source,
                 params, look, preview.get());
+            result.reset(new QuickAutoResult{mode, look, source, params});
         }
         toolPanelEditLog(
             "[quickEdit] analyzed descr=%s commit=%d exposure=%.4f brightness=%d contrast=%d film=%s file=%s\n",
@@ -4821,6 +4905,7 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
             thumbnail,
             targetIpc,
             params = std::move(params),
+            result,
             wheelsOnly,
             previousGrade,
             valid,
@@ -4838,6 +4923,9 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
                 }
                 return false;
             }
+            if (result) {
+                quickAutoResult_.reset(new QuickAutoResult(std::move(*result)));
+            }
             if (commit) {
                 quickAutoEditCommitPending_ = false;
             } else if (!quickPreviewActive_) {
@@ -4847,11 +4935,11 @@ void ToolPanelCoordinator::requestQuickAutoParams(int mode, const Glib::ustring&
                 if (valid && !maskModeActive_) {
                     // A manual wheel edit made during analysis takes priority.
                     ProcParams current;
-                    ipc->getParams(&current);
-                    if (current.colorGrading == previousGrade) {
+                    if (quickPreviewSource(current) && current.colorGrading == previousGrade) {
                         commitGradeWheels(params.colorGrading, descr);
                     }
                 }
+                endQuickPreview();   // nothing was committed: back to the edit
             } else {
                 applyQuickEditParams(std::move(params), descr, commit);
             }
@@ -4930,26 +5018,47 @@ void ToolPanelCoordinator::beginQuickPreview(const ProcParams& params, const Gli
     applyQuickEditParams(params, descr, false);
 }
 
-void ToolPanelCoordinator::endQuickPreview(bool restore)
+bool ToolPanelCoordinator::quickPreviewSource(ProcParams& params) const
 {
-    const bool commitPending = quickAutoEditCommitPending_;
-    if (!commitPending && quickAutoEditGeneration_) {
+    if (!ipc) {
+        return false;
+    }
+    if (quickPreviewActive_) {
+        params = quickPreviewRestore_;
+    } else {
+        ipc->getParams(&params);
+    }
+    return true;
+}
+
+void ToolPanelCoordinator::cancelQuickPreview()
+{
+    endQuickPreview();
+}
+
+void ToolPanelCoordinator::endQuickPreview()
+{
+    quickPreviewVariant_ = -1;
+    if (quickAutoEditCommitPending_) {
+        return;   // the preview stays up until the committed edit replaces it
+    }
+    if (quickAutoEditGeneration_) {
         quickAutoEditGeneration_->fetch_add(1, std::memory_order_acq_rel);
     }
     if (!quickPreviewActive_) {
-        quickPreviewVariant_ = -1;
         return;
     }
 
-    const ProcParams restoreParams = quickPreviewRestore_;
-    quickPreviewActive_ = false;
-    quickPreviewVariant_ = -1;
-    if (restore && !commitPending) {
-        // With a commit in flight the committed params land momentarily;
-        // restoring here would just flash the old image and waste a render.
-        applyQuickEditParams(restoreParams, "Preview", false);
-    }
-    if (restore && !commitPending) {
+    // A menu closes just before the clicked row reports its click. Wait for
+    // that, or every click would flash the unedited photo first.
+    quickPreviewRestoreConn_.disconnect();
+    quickPreviewRestoreConn_ = Glib::signal_timeout().connect([this]() {
+        if (!ipc || !quickPreviewActive_ || quickAutoEditCommitPending_) {
+            return false;
+        }
+        quickPreviewActive_ = false;
+        applyQuickEditParams(quickPreviewRestore_, "Preview", false);
+
         rtengine::StagedImageProcessor* const targetIpc = ipc;
         quickPreviewFinalizeConn_ = Glib::signal_timeout().connect(
             [this, targetIpc]() -> bool {
@@ -4961,7 +5070,20 @@ void ToolPanelCoordinator::endQuickPreview(bool restore)
             },
             kQuickPreviewHighDetailDelayMs,
             G_PRIORITY_LOW);
+        return false;
+    }, 50);
+}
+
+void ToolPanelCoordinator::dropQuickPreview(ProcParams* params)
+{
+    if (!quickPreviewActive_) {
+        return;
     }
+    quickPreviewActive_ = false;
+    quickPreviewVariant_ = -1;
+    quickPreviewRestoreConn_.disconnect();
+    quickPreviewFinalizeConn_.disconnect();
+    *params = quickPreviewRestore_;
 }
 
 void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const Glib::ustring& descr)
@@ -5002,6 +5124,11 @@ void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const 
         toolPanelEditLog("panelChanged busy event=%d flags=%d\n", int(event), changeFlags);
         deferPanelChanged(event, descr);
         return;
+    }
+
+    if (quickPreviewActive_) {
+        changeFlags |= rtengine::refreshBetween(*params, quickPreviewRestore_);
+        dropQuickPreview(params);
     }
 
     if (event == rtengine::EvLocallabSpotSelected || event == rtengine::EvLocallabSpotDeleted
@@ -5092,6 +5219,7 @@ void ToolPanelCoordinator::panelChanged(const rtengine::ProcEvent& event, const 
             || eventId == EvPreviewStripColor || eventId == rtengine::EvColorGradingShadows
             || eventId == rtengine::EvColorGradingMidtones || eventId == rtengine::EvColorGradingHighlights
             || eventId == rtengine::EvColorGradingGlobal || eventId == rtengine::EvColorGradingEnabled
+            || eventId == EvColorGradingStrength
             // Sharpening refreshes with M_LUMINANCE|M_COLOR, which the flag
             // gate below never let through, so its bridge could not run.
             || eventId == rtengine::EvShrAmount || eventId == rtengine::EvShrRadius
@@ -5322,6 +5450,12 @@ void ToolPanelCoordinator::profileChange(
     }
 
     ProcParams *params = ipc->beginUpdateParams();
+    const bool compareParams = event == rtengine::EvProfileChanged || event == rtengine::EvHistoryBrowsed;
+    std::unique_ptr<ProcParams> engineParams;   // what the engine was last given
+    if (compareParams) {
+        engineParams.reset(new ProcParams(*params));
+    }
+    dropQuickPreview(params);
     logStep("begin-update");
 
     ProcParams *mergedParams = new ProcParams();
@@ -5498,6 +5632,7 @@ void ToolPanelCoordinator::profileChange(
     }
     logStep("gradient-geometry");
 
+    const bool maskShown = rtengine::isPreviewShowingMask(ipc);
     stopCanvasMask();
     // Reset Locallab mask visibility — overlay off by default (hover-driven)
     if (locallab) {
@@ -5553,6 +5688,8 @@ void ToolPanelCoordinator::profileChange(
         // already running
     } else if (spotOnlyChange) {
         ipc->endUpdateParams(SPOTADJUST);
+    } else if (compareParams) {
+        ipc->endUpdateParams(rtengine::refreshBetween(*engineParams, *params) | (maskShown ? TONE : 0));
     } else if (filterRawRefresh) {
         ipc->endUpdateParams(rtengine::RefreshMapper::getInstance()->getAction(event) & ALLNORAW);
     } else {
@@ -5718,9 +5855,12 @@ void ToolPanelCoordinator::closeImage()
     }
     quickAutoEditThumbnail_ = nullptr;
     quickAutoPreview_.reset();
+    quickAutoResult_.reset();
     quickAutoEditCommitPending_ = false;
     quickPreviewActive_ = false;
     quickPreviewFinalizeConn_.disconnect();
+    quickPreviewRestoreConn_.disconnect();
+    gradeApplyConn_.disconnect();
     deferredPanelChangePending_ = false;
     deferredPanelChangeTimerActive_ = false;
     deferredPanelChangeConn_.disconnect();
@@ -6810,6 +6950,7 @@ void ToolPanelCoordinator::setThumbnail(Thumbnail* thm)
     }
     quickAutoEditThumbnail_ = thm;
     quickAutoPreview_.reset();
+    quickAutoResult_.reset();
     quickAutoEditCommitPending_ = false;
     toolPanelEditLog(
         "[quickEdit] thumbnail=%s\n",

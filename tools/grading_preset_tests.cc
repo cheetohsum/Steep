@@ -3,6 +3,8 @@
 #include "rtengine/imagefloat.h"
 #include "rtengine/improcfun.h"
 #include "rtengine/labimage.h"
+#include "rtengine/profilerefresh.h"
+#include "rtengine/refreshmap.h"
 #include <giomm.h>
 #include <glibmm/fileutils.h>
 #include <iostream>
@@ -250,6 +252,26 @@ int main(int argc, char** argv)
                 const double expected=(sh*global.shadowsLum+mid*global.midtonesLum+hi*global.highlightsLum+global.globalLum)*global.blending*.01;
                 require(std::abs(tonalShift(global,l)[0]-expected) < 1e-10, "tonal model respects native balance/blending");
             }
+        }
+        {
+            using rtengine::procparams::ProcParams;
+            const ProcParams from;
+            const auto refresh = [&from](void (*edit)(ProcParams&)) {
+                ProcParams to(from);
+                edit(to);
+                require(!(from == to), "every section counts as an edit");
+                return rtengine::refreshBetween(from, to);
+            };
+            require(rtengine::refreshBetween(from, from) == 0, "nothing to refresh");
+            require(refresh([](ProcParams& p) { p.colorGrading.enabled = true; }) == TONE, "a grade is a tone edit");
+            require(refresh([](ProcParams& p) { p.toneCurve.expcomp = 1; }) == TONE, "exposure is a tone edit");
+            require(refresh([](ProcParams& p) { p.toneCurve.hrenabled = !p.toneCurve.hrenabled; }) == ALLNORAW, "highlight recovery reads the source");
+            require(refresh([](ProcParams& p) { p.pcvignette.enabled = true; }) == GEOMETRY, "a vignette runs in the transform");
+            require(refresh([](ProcParams& p) { p.pointcolor.enabled = true; }) == ALLNORAW, "unlisted tools refresh everything after the raw stage");
+            require(refresh([](ProcParams& p) { p.cg.enabled = true; }) == ALLNORAW, "gamut compression");
+            require(refresh([](ProcParams& p) { p.wb.temperature += 100; }) == WB, "white balance");
+            require(refresh([](ProcParams& p) { p.pdsharpening.enabled = !p.pdsharpening.enabled; }) == ALL, "capture sharpening is a raw stage");
+            require(refresh([](ProcParams& p) { p.raw.ca_autocorrect = !p.raw.ca_autocorrect; }) == ALL, "raw");
         }
         std::cout << "PASS color-sensitive ranking, determinism, dark/neutral fallback and hue wrap\n";
         return 0;

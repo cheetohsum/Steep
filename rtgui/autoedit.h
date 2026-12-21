@@ -12,6 +12,8 @@
 
 #include "rtengine/procparams.h"
 
+#include <functional>
+
 class Thumbnail;
 namespace Gtk { class Widget; class ComboBoxText; }
 class Adjuster;
@@ -19,7 +21,7 @@ class Adjuster;
 const char* steepAutoStyleKey(SteepAutoLook::Style style);
 SteepAutoLook steepAutoLook();
 void configureSteepAutoLook(Gtk::Widget& owner);
-void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Adjuster& amount, Gtk::Widget& apply);
+void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Adjuster& amount, std::function<void()> styleChosen);
 
 // Kept as the dominant trait, for logging, auto-cull and anything that wants
 // one word for what a picture is. The grading now reads the scores.

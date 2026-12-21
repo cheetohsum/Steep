@@ -141,24 +141,35 @@ void ColorGrading::read(const ProcParams* pp, const ParamsEdited* pedited)
         balance->setEditedState(pedited->colorGrading.balance ? Edited : UnEdited);
     }
 
+    const auto show = [this](int i, Adjuster* slider, double value) {
+        slider->setValue(value);
+        exact_[i].value = value;
+        exact_[i].shown = slider->getValue();
+    };
+
     setEnabled(pp->colorGrading.enabled);
     shadowsWheel->setHueSat(pp->colorGrading.shadowsHue, pp->colorGrading.shadowsSat, false);
     midtonesWheel->setHueSat(pp->colorGrading.midtonesHue, pp->colorGrading.midtonesSat, false);
     highlightsWheel->setHueSat(pp->colorGrading.highlightsHue, pp->colorGrading.highlightsSat, false);
     globalWheel->setHueSat(pp->colorGrading.globalHue, pp->colorGrading.globalSat, false);
 
-    shadowsLum->setValue(pp->colorGrading.shadowsLum);
-    midtonesLum->setValue(pp->colorGrading.midtonesLum);
-    highlightsLum->setValue(pp->colorGrading.highlightsLum);
-    globalLum->setValue(pp->colorGrading.globalLum);
-    blending->setValue(pp->colorGrading.blending);
-    balance->setValue(pp->colorGrading.balance);
+    show(0, shadowsLum, pp->colorGrading.shadowsLum);
+    show(1, midtonesLum, pp->colorGrading.midtonesLum);
+    show(2, highlightsLum, pp->colorGrading.highlightsLum);
+    show(3, globalLum, pp->colorGrading.globalLum);
+    show(4, blending, pp->colorGrading.blending);
+    show(5, balance, pp->colorGrading.balance);
 
     enableListener();
 }
 
 void ColorGrading::write(ProcParams* pp, ParamsEdited* pedited)
 {
+    const auto exact = [this](int i, const Adjuster* slider) {
+        const double value = slider->getValue();
+        return value == exact_[i].shown ? exact_[i].value : value;
+    };
+
     pp->colorGrading.enabled = getEnabled();
     pp->colorGrading.shadowsHue = shadowsWheel->getHue();
     pp->colorGrading.shadowsSat = shadowsWheel->getSaturation();
@@ -168,12 +179,12 @@ void ColorGrading::write(ProcParams* pp, ParamsEdited* pedited)
     pp->colorGrading.highlightsSat = highlightsWheel->getSaturation();
     pp->colorGrading.globalHue = globalWheel->getHue();
     pp->colorGrading.globalSat = globalWheel->getSaturation();
-    pp->colorGrading.shadowsLum = shadowsLum->getValue();
-    pp->colorGrading.midtonesLum = midtonesLum->getValue();
-    pp->colorGrading.highlightsLum = highlightsLum->getValue();
-    pp->colorGrading.globalLum = globalLum->getValue();
-    pp->colorGrading.blending = blending->getValue();
-    pp->colorGrading.balance = balance->getValue();
+    pp->colorGrading.shadowsLum = exact(0, shadowsLum);
+    pp->colorGrading.midtonesLum = exact(1, midtonesLum);
+    pp->colorGrading.highlightsLum = exact(2, highlightsLum);
+    pp->colorGrading.globalLum = exact(3, globalLum);
+    pp->colorGrading.blending = exact(4, blending);
+    pp->colorGrading.balance = exact(5, balance);
 
     if (pedited) {
         pedited->colorGrading.enabled = !get_inconsistent();

@@ -86,6 +86,9 @@ void RawImageSource::dual_demosaic_RT(bool isBayer, const procparams::RAWParams 
         } else {
             xtrans_interpolate (1, false, options.chunkSizeXT, options.measure);
         }
+        if (demosaicCutShort) {
+            return;
+        }
     }
 
     const float xyz_rgb[3][3] = {          // XYZ from RGB
