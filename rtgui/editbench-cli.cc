@@ -1114,6 +1114,10 @@ int runAIMaskEval(const char* listFile)
                 def->applyTo(&params);
             }
         }
+        // As the editor would see it: straightened, balanced and so on.
+        if (std::getenv("STEEP_AIMASK_EVAL_SIDECAR")) {
+            params.load(path + ".pp3");
+        }
         if (isRaw) {
             src->precomputeFullQuality(params);
         }

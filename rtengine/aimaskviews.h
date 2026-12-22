@@ -215,7 +215,8 @@ struct Outline {
     float share = 0.f;      // of the photo
 };
 
-// Worth a vote: confident, with a firm edge, and neither a speck nor a scene.
+// Worth a vote: confident, or less so with a very firm edge, and neither a
+// speck nor a scene.
 inline bool usable(Outline& o, bool singlePoint)
 {
     int in = 0, sure = 0, wide = 0;
@@ -226,7 +227,8 @@ inline bool usable(Outline& o, bool singlePoint)
         wide += v > -1.f;
     }
     o.share = in / float(kLogits * kLogits);
-    return o.score > .8f && o.share > .0004f && o.share < .06f && (!singlePoint || sure > .85f * wide);
+    const bool good = o.score > .8f ? !singlePoint || sure > .85f * wide : o.score > .5f && sure > .92f * wide;
+    return good && o.share > .0004f && o.share < .06f;
 }
 
 // Class c becomes `value` at one pixel; the others share what is left.
@@ -275,6 +277,12 @@ inline void settle(std::vector<array2D<float>>& maps, const Grid& whole, const G
         int to = share[kPerson] >= share[kVehicle] ? kPerson : kVehicle;
         to = share[kAnimal] > share[to] ? kAnimal : to;
         to = share[to] >= .35f && std::min(mean(a.p[to], inside), mean(b.p[to], inside)) >= .2f ? to : kObject;
+        if (to == kObject) {
+            // Someone already recognised is not a thing for being in shade.
+            int known = 0;
+            for (const int at : inside) known += std::max({whole.p[kPerson][at], whole.p[kVehicle][at], whole.p[kAnimal][at]}) > .5f;
+            if (4 * known > int(inside.size())) continue;
+        }
         for (const int at : inside) taken[at] = to == kObject;
         const int fx0 = std::max(0, int((x0 - 4) / kx)), fx1 = std::min(W - 1, int((x1 + 5) / kx));
         const int fy0 = std::max(0, int((y0 - 4) / ky)), fy1 = std::min(H - 1, int((y1 + 5) / ky));

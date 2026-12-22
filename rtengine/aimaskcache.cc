@@ -1171,6 +1171,25 @@ void AIMaskCache::computeMasks(const std::string& imageId,
                     snapToColour(maps[static_cast<int>(cls)], colour, cls == AISegClass::SKY ? 3 : 1, multiThread);
                 }
             }
+            // Moved to the nearest colour edge, a building may have crept
+            // over the pole in front of it.
+#ifdef _OPENMP
+            #pragma omp parallel for if(multiThread)
+#endif
+            for (int y = 0; y < maskHeight; ++y) {
+                for (int x = 0; x < maskWidth; ++x) {
+                    float front = 0.f;
+                    for (const auto cls : {AISegClass::PERSON, AISegClass::VEHICLE, AISegClass::ANIMAL, AISegClass::FOREGROUND_OBJECT}) {
+                        front = std::max(front, maps[static_cast<int>(cls)][y][x]);
+                    }
+                    if (front > 0.5f) {
+                        for (const auto cls : {AISegClass::SKY, AISegClass::VEGETATION, AISegClass::BUILDING}) {
+                            float& behind = maps[static_cast<int>(cls)][y][x];
+                            behind = std::min(behind, 1.f - front);
+                        }
+                    }
+                }
+            }
         }
         appendSubjectMasks(maps, maskWidth, maskHeight, multiThread);
         usedSubjectModel = applySubjectModel(maps, segmentR, segmentG, segmentB,
