@@ -1,4 +1,4 @@
-# Sunlit footage printed down and blue for night: lowered highlights, cool cast, thin colour.
+# Sunlit footage printed two stops down and blue: the sky goes dark, whites turn to moonlight.
 # Look: owns Film Lab, colour grading and toning, the Lab curves, the Black-and-White
 # switch and the finish tools below. It never sets exposure, white balance, crop or lens
 # corrections, and the rest of the edit is always kept.
@@ -21,7 +21,7 @@ BWFilter=none
 LensDesign=slr
 Strength=100
 Contrast=0
-Saturation=-49
+Saturation=-70
 Warmth=-78
 Tint=0
 Fade=0
@@ -58,12 +58,12 @@ ShadowsSat=0
 ShadowsLum=0
 MidtonesHue=0
 MidtonesSat=0
-MidtonesLum=-4
+MidtonesLum=-6
 HighlightsHue=0
 HighlightsSat=0
-HighlightsLum=-8
+HighlightsLum=-14
 GlobalHue=268
-GlobalSat=0.315
+GlobalSat=0.405
 GlobalLum=0
 Blending=100
 Balance=60
@@ -81,7 +81,7 @@ Enabled=true
 Brightness=0
 Contrast=0
 Chromaticity=0
-LCurve=1;0;0.0000;0.06;0.0471;0.125;0.0994;0.25;0.2079;0.375;0.3294;0.5;0.4600;0.625;0.5906;0.75;0.7121;0.875;0.8206;0.94;0.8729;1;0.9200;
+LCurve=1;0;0.0000;0.06;0.0227;0.125;0.0483;0.25;0.1039;0.375;0.1712;0.5;0.2501;0.625;0.3365;0.75;0.4255;0.875;0.5135;0.94;0.5586;1;0.6000;
 aCurve=0;
 bCurve=0;
 
@@ -109,9 +109,9 @@ FlareLength=40
 FlareAngle=0
 
 [PCVignette]
-Enabled=false
-Strength=0
-Feather=50
+Enabled=true
+Strength=1.25
+Feather=80
 Roundness=50
 
 [Gradient]

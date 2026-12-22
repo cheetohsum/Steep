@@ -116,10 +116,12 @@ look(G, "Silver Retention Warm", "bleach", "Bleach bypass printed warm: bronze s
 look(G, "Skip Bleach Steel", "bleach", "Bleach bypass printed cold: gunmetal shadows, colour almost gone.",
      Saturation=-60, Contrast=35, cg=dict(sh=(BLUE, 5), gl=(BLUE, 3)), lab=dict(c=0.55, chroma=-15))
 # night
-look(G, "Day for Night", "night", "Sunlit footage printed down and blue for night: lowered highlights, cool cast, thin colour.",
-     "cinematic_500t", Warmth=-60, Saturation=-35, cg=dict(gl=(BLUE, 7), lum=(0, -4, -8, 0)), lab=dict(white=0.92, c=0.2))
-look(G, "Moonlight Silver", "night", "Day for night taken further: silver-cyan, nearly colourless, highlights held well down.",
-     "cinematic_500t", Warmth=-40, Saturation=-65, cg=dict(gl=(CYAN, 6), lum=(0, -5, -10, 0)), lab=dict(white=0.88, c=0.3))
+look(G, "Day for Night", "night", "Sunlit footage printed two stops down and blue: the sky goes dark, whites turn to moonlight.",
+     "cinematic_500t", Warmth=-60, Saturation=-50, cg=dict(gl=(BLUE, 9), lum=(0, -6, -14, 0)),
+     lab=dict(white=0.60, mid=-0.8, c=0.15), vig=(1.0, 80), gain=1)
+look(G, "Moonlight Silver", "night", "Day for night taken further: silver-cyan, nearly colourless, lit as if by a full moon.",
+     "cinematic_500t", Warmth=-40, Saturation=-75, cg=dict(gl=(CYAN, 7), lum=(0, -6, -14, 0)),
+     lab=dict(white=0.66, mid=-0.8, c=0.25), vig=(1.0, 80), gain=1)
 look(G, "Tungsten Night", "night", "Tungsten-balanced motion stock at night: cool blue shadows, amber practicals, a red rim on lamps.",
      "cinematic_500t", Halation=20, cg=dict(sh=(BLUE, 4), hi=(AMBER, 4)))
 look(G, "Neon Halation", "night", "Backing removed: every sign and lamp wears a red halo, violet in the shadows.",

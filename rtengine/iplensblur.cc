@@ -1057,7 +1057,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                     const float remaining = measured + std::max(0.f, tw - am);
                     const float opacity = measured / std::max(1e-12f, remaining);
                     // Fade extrapolation alone as the last rays disappear.
-                    const float support = std::min(1.f, 32.f * measured / tw);
+                    const float support = std::min(1.f, 512.f * measured / tw);
                     const float cover = measured / tw + (opacity - measured / tw)
                         * support * support * (3.f - 2.f * support);
                     float *o = &blurred[(static_cast<size_t>(gy - b0) * sw + gx) * 4];
@@ -1704,7 +1704,9 @@ std::vector<int> nearestSource(int W, int H, int reach, Source source)
 // outline again: detail stops dead where the subject used to be, and a
 // plain grey rim runs around the blur. So up to a disc's radius inside the
 // outline the background carries on as its own mirror image, which meets it
-// without a seam and has the same texture, and fades into the smooth fill.
+// without a seam, and fades into the smooth fill. The mirror image softens
+// with depth: kept sharp, signs and windows came back as curls that hugged
+// the outline at an even width all the way round.
 void extendBackground(const LayerFrame& f, float radius)
 {
     struct Sample {
@@ -1882,9 +1884,39 @@ void extendBackground(const LayerFrame& f, float radius)
                         seen += part[k];
                     }
                     if (seen > 0.f) {
+                        for (int c = 0; c < 3; ++c) m[c] /= seen;
+                        // As wide as the way in: 1 pixel is the picture
+                        // itself, 4 the pyramid's first level, then doubling.
+                        const float width = std::log2(std::max(1.f, inside));
+                        const float level = std::min(width - 2.f, pyramid.size() - 1.f);
+                        const auto soft = [&](int n) {
+                            const float unit = 1.f / float(4 << n);
+                            return pyramid[n].sample((mx+.5f)*unit - .5f, (my+.5f)*unit - .5f);
+                        };
+                        if (width > 0.f) {
+                            const int n = std::max(0, int(level));
+                            Sample b = soft(n);
+                            if (level > n) {
+                                const auto wider = soft(n + 1);
+                                const float t = level - n;
+                                // Colours first: the levels carry different weights.
+                                if (b.w > 0.f && wider.w > 0.f) {
+                                    Sample both;
+                                    both.add(b, (1.f-t)/b.w);
+                                    both.add(wider, t/wider.w);
+                                    b = both;
+                                }
+                            }
+                            if (b.w > 0.f) {
+                                const float mix = std::min(1.f, .5f * width);
+                                m[0] += mix*(b.r/b.w - m[0]);
+                                m[1] += mix*(b.g/b.w - m[1]);
+                                m[2] += mix*(b.b/b.w - m[2]);
+                            }
+                        }
                         const float fade = rtengine::LIM01((reach - inside) / (.4f * reach));
                         const float keep = agree * std::min(1.f, 2.f*seen) * fade*fade*(3.f-2.f*fade);
-                        for (int c = 0; c < 3; ++c) fill[c] += keep * (m[c]/seen - fill[c]);
+                        for (int c = 0; c < 3; ++c) fill[c] += keep * (m[c] - fill[c]);
                     }
                 }
             }
@@ -2445,7 +2477,7 @@ bool compositeDepth(const Imagefloat* src, Imagefloat* dst, const LensBlurParams
 
     // Signed centres, nearest first.
     std::vector<float> centres;
-    const std::vector<float> front = layerRadii(-nearest, 1.42f);
+    const std::vector<float> front = layerRadii(-nearest, params.focusMode == 1 ? 1.42f : 1.26f);
     const std::vector<float> behind = layerRadii(farthest, params.focusMode == 1 ? 1.42f : 1.26f);
 
     for (auto it = front.rbegin(); it != front.rend(); ++it) {
