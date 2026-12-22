@@ -1,9 +1,11 @@
 #pragma once
 #include <array>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 #include <glibmm/ustring.h>
+#include "aimaskviews.h"
 #include "array2D.h"
 
 namespace rtengine
@@ -52,6 +54,12 @@ public:
     array2D<float> select(const Imagefloat& source, const std::string& sourceId,
                           const std::vector<std::array<float, 3>>& prompts, int candidate = -1,
                           const array2D<float>* reference = nullptr, Candidates* candidates = nullptr);
+
+    // Every candidate for each set of prompts, as aimaskviews wants them.
+    // Stops early, with what it has, when `stop` says so.
+    std::vector<aimaskviews::Outline> outlines(const Imagefloat& source, const std::string& sourceId,
+                                               const std::vector<aimaskviews::Points>& questions,
+                                               const std::function<bool()>& stop);
 
 private:
     SamSelector();

@@ -723,7 +723,8 @@ namespace
  * Store a single 16-bit probability or depth plane per compressed block.
  */
 constexpr char DISK_MAGIC[4] = {'S', 'A', 'I', 'M'};
-// Version 4 has independent blocks, with one shared depth plane. The
+// Version 4 has independent blocks, with one shared depth plane; version 5
+// holds maps settled against close-ups (aimaskviews.h). The
 // version is part of the filename, so stale entries are cache misses.
 constexpr std::uint32_t DISK_VERSION = steep::maskstorage::version;
 // What a file holds. A distance map stored before its tiles were joined
@@ -1089,6 +1090,7 @@ void AIMaskCache::computeMasks(const std::string& imageId,
     }
 
     const long long traceSegmentUs = edittrace::enabled() ? edittrace::nowUs() : 0;
+    std::array<aimaskviews::Grid, 2> closer;
     if (!fromDisk) {
         // Only overlap session setup with a real segmentation. A disk hit
         // may already include all depth classes and needs no GPU session.
@@ -1096,7 +1098,8 @@ void AIMaskCache::computeMasks(const std::string& imageId,
             warmSceneDepthModel();
         }
         bool segmented = true;
-        maps = engine.segment(segmentR, segmentG, segmentB, maskWidth, maskHeight, multiThread, &segmented);
+        maps = engine.segment(segmentR, segmentG, segmentB, maskWidth, maskHeight, multiThread, &segmented, &closer,
+                              [&]() { return requestStale_(request); });
         if (!segmented) {
             // Empty maps would read as "nothing here" -- and on disk, for
             // good. Leave the photo pending: the mask worker tries again.
@@ -1122,9 +1125,26 @@ void AIMaskCache::computeMasks(const std::string& imageId,
             return;
         }
         const long long traceSamUs = edittrace::enabled() ? edittrace::nowUs() : 0;
+        // What the model says on its own, before anything is redrawn.
+        const aimaskviews::Grid wholeView = aimaskviews::shrink(maps);
+        const aimaskviews::Grid votes = aimaskviews::votes(wholeView, closer[0], closer[1]);
         if (samSource && refineObjectsWithSam(maps, *samSource, imageId + "|aimask")
                 && edittrace::enabled()) {
             edittrace::logf("[aiMask] sam refine %.0fms", (edittrace::nowUs() - traceSamUs) / 1000.0);
+        }
+        {
+            std::vector<aimaskviews::Outline> outlines;
+            const long long traceOutlinesUs = edittrace::enabled() ? edittrace::nowUs() : 0;
+            if (samSource && !std::getenv("STEEP_AIMASK_NO_SAM")) {
+                const auto questions = aimaskviews::questions(wholeView, votes);
+                outlines = SamSelector::getInstance().outlines(*samSource, imageId + "|aimask", questions,
+                                                              [&]() { return requestStale_(request); });
+                if (edittrace::enabled()) {
+                    edittrace::logf("[aiMask] asked for %zu outlines, %zu usable, %.0fms", questions.size(), outlines.size(),
+                                    (edittrace::nowUs() - traceOutlinesUs) / 1000.0);
+                }
+            }
+            aimaskviews::settle(maps, wholeView, closer[0], closer[1], votes, std::move(outlines), multiThread);
         }
         if (requestStale_(request)) {
             if (edittrace::enabled()) {

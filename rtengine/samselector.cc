@@ -409,6 +409,48 @@ void SamSelector::Impl::decode(const std::vector<std::array<float, 3>>& prompts,
 }
 #endif
 
+std::vector<aimaskviews::Outline> SamSelector::outlines(const Imagefloat& src, const std::string& id,
+                                                        const std::vector<aimaskviews::Points>& questions,
+                                                        const std::function<bool()>& stop)
+{
+    std::vector<aimaskviews::Outline> found;
+#ifdef RT_AI_MASKING
+    if (questions.empty() || src.getWidth() < 2 || src.getHeight() < 2) return found;
+    std::lock_guard<std::mutex> lock(impl->mutex);
+    if (!impl->haveModels) return found;
+    for (int attempt = 0;; ++attempt) try {
+        found.clear();
+        impl->prepare();
+        impl->ensure(src, id);
+        std::vector<float> masks;
+        std::array<float, 3> scores {{0.f, 0.f, 0.f}};
+        for (const auto& points : questions) {
+            if (stop && stop()) break;
+            impl->decode(points, masks, scores);
+            for (int c = 0; c < 3; ++c) {
+                aimaskviews::Outline o;
+                o.logits.assign(masks.begin() + c * 256 * 256, masks.begin() + (c + 1) * 256 * 256);
+                o.score = scores[c];
+                if (aimaskviews::usable(o, points.size() == 1)) found.push_back(std::move(o));
+            }
+        }
+        break;
+    } catch (const std::exception& e) {
+        if (attempt == 0 && AIIdleReaper::outOfMemory(e.what())) {
+            std::fprintf(stderr, "Object outlines: out of memory; freeing models and retrying\n");
+            impl->freeForMemory();
+            continue;
+        }
+        std::fprintf(stderr, "Object outlines: %s\n", e.what());
+        found.clear();
+        break;
+    }
+#else
+    (void)src; (void)id; (void)questions; (void)stop;
+#endif
+    return found;
+}
+
 array2D<float> SamSelector::select(const Imagefloat& src, const std::string& id,
                                    const std::vector<std::array<float, 3>>& prompts, int candidate,
                                    const array2D<float>* reference, Candidates* candidates)

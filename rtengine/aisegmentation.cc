@@ -19,6 +19,7 @@
 
 #include "aisegmentation.h"
 #include "aiidlereaper.h"
+#include "edittrace.h"
 #include "opthelper.h"
 #include "rt_math.h"
 
@@ -459,7 +460,8 @@ const char* AISegmentationEngine::getClassName(AISegClass cls)
 
 std::vector<array2D<float>> AISegmentationEngine::segment(
     float* const* rRows, float* const* gRows, float* const* bRows,
-    int width, int height, bool multiThread, bool* ok) const
+    int width, int height, bool multiThread, bool* ok, std::array<aimaskviews::Grid, 2>* closer,
+    const std::function<bool()>& stop) const
 {
     if (ok) {
         *ok = true;
@@ -511,6 +513,10 @@ std::vector<array2D<float>> AISegmentationEngine::segment(
     // dropped, which is what keeps a small preview from being segmented three
     // times at the same size.
     std::vector<std::pair<int, int>> passes;
+    // A side the network can take: see below.
+    const auto whole = [](float side) {
+        return 32 * std::max(1, static_cast<int>(std::lround(side / 32.f)));
+    };
 
     for (int shortSide : MODEL_SHORT_SIDES) {
         float k = static_cast<float>(shortSide) / std::min(width, height);
@@ -524,9 +530,6 @@ std::vector<array2D<float>> AISegmentationEngine::segment(
         // each halving rounds up, so the coarse maps cover a little more
         // than the picture and are squeezed into it: classes land up to a
         // percent of the frame too far left and up, worse away from the corner.
-        const auto whole = [](float side) {
-            return 32 * std::max(1, static_cast<int>(std::lround(side / 32.f)));
-        };
         const int pw = whole(width * k);
         const int ph = whole(height * k);
 
@@ -547,52 +550,147 @@ std::vector<array2D<float>> AISegmentationEngine::segment(
     }
 
     // sRGB gamma: linear -> sRGB (model was trained on sRGB images)
-    auto linearToSRGB = [](float v) -> float {
-        v = std::max(0.f, std::min(1.f, v));
-        return (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.f / 2.4f) - 0.055f);
+    static const std::vector<float> srgb = []() {
+        std::vector<float> table(65536);
+        for (int i = 0; i < 65536; ++i) {
+            const float v = i / 65535.f;
+            table[i] = v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.f / 2.4f) - 0.055f;
+        }
+        return table;
+    }();
+    const auto linearToSRGB = [](float v) {
+        return srgb[v > 0.f ? static_cast<int>(std::min(v, 65535.f) + 0.5f) : 0];
+    };
+    // Which source pixels, and how much of each, a run of model pixels
+    // covers. Point samples would skip pixels when shrinking, and with them
+    // the small things the photo is searched for.
+    struct Cover {
+        std::vector<int> first;
+        std::vector<int> count;
+        std::vector<float> share;
+        int most;
+        Cover(int from, int to) : first(to), count(to)
+        {
+            const double scale = static_cast<double>(from) / to;
+            most = static_cast<int>(std::ceil(std::max(1., scale))) + 2;
+            share.assign(static_cast<size_t>(to) * most, 0.f);
+            for (int i = 0; i < to; ++i) {
+                const double middle = (i + .5) * scale;
+                const double reach = .5 * std::max(1., scale);
+                const double low = std::max(0., middle - reach);
+                const double high = std::min<double>(from, middle + reach);
+                first[i] = std::min(from - 1, static_cast<int>(low));
+                double sum = 0.;
+                for (int k = 0; k < most && first[i] + k < from; ++k) {
+                    const double part = std::min<double>(high, first[i] + k + 1) - std::max<double>(low, first[i] + k);
+                    if (part <= 0.) {
+                        break;
+                    }
+                    share[static_cast<size_t>(i) * most + k] = part;
+                    sum += part;
+                    count[i] = k + 1;
+                }
+                for (int k = 0; k < count[i]; ++k) {
+                    share[static_cast<size_t>(i) * most + k] /= sum;
+                }
+            }
+        }
     };
 
+    // What each run of the model looks at: the whole photo at every scale,
+    // then the close-ups. Those overlap by a quarter and fade into each other.
+    struct View {
+        int x0, y0, w, h;       // of the photo
+        int modelW, modelH;
+        int layout;             // -1: the whole photo
+        bool left, top, right, bottom;  // has a neighbour there
+    };
+    std::vector<View> views;
+
     for (const auto& pass : passes) {
-    const int modelW = pass.first;
-    const int modelH = pass.second;
+        views.push_back({0, 0, width, height, pass.first, pass.second, -1, false, false, false, false});
+    }
+
+    std::array<std::vector<float>, 2> weight;
+
+    if (closer) {
+        const auto grid = aimaskviews::gridSize(width, height);
+
+        for (int layout = 0; layout < 2; ++layout) {
+            (*closer)[layout].reset(grid.first, grid.second);
+            weight[layout].assign(static_cast<size_t>(grid.first) * grid.second, 0.f);
+            const int nx = layout && width >= height ? 3 : 2;
+            const int ny = layout && width < height ? 3 : 2;
+            const float tw = width / (nx - (nx - 1) * .25f);
+            const float th = height / (ny - (ny - 1) * .25f);
+            const float shortSide = layout ? 512.f : 600.f;
+
+            for (int j = 0; j < ny; ++j) {
+                for (int i = 0; i < nx; ++i) {
+                    const int x0 = std::lround(i * tw * .75f);
+                    const int y0 = std::lround(j * th * .75f);
+                    const int w = std::min(width - x0, static_cast<int>(std::lround(tw)));
+                    const int h = std::min(height - y0, static_cast<int>(std::lround(th)));
+
+                    if (w < 1 || h < 1) {
+                        continue;
+                    }
+
+                    const float k = std::min(shortSide / std::min(w, h), static_cast<float>(MODEL_MAX_SIDE) / std::max(w, h));
+                    views.push_back({x0, y0, w, h, whole(w * k), whole(h * k), layout, i > 0, j > 0, i < nx - 1, j < ny - 1});
+                }
+            }
+        }
+    }
+
+    for (const View& view : views) {
+    const int modelW = view.modelW;
+    const int modelH = view.modelH;
 
     std::vector<float> inputTensor(1 * 3 * modelH * modelW);
 
-    const float scaleX = static_cast<float>(width) / modelW;
-    const float scaleY = static_cast<float>(height) / modelH;
+    if (view.layout >= 0 && stop && stop()) {
+        break;
+    }
 
-    fprintf(stderr, "AI Masking: Input %dx%d -> model %dx%d\n", width, height, modelW, modelH);
+    const long long traceStart = edittrace::enabled() ? edittrace::nowUs() : 0;
+    const Cover across(view.w, modelW);
+    const Cover down(view.h, modelH);
+
+    fprintf(stderr, "AI Masking: Input %dx%d -> model %dx%d\n", view.w, view.h, modelW, modelH);
 
 #ifdef _OPENMP
-    #pragma omp parallel for if(multiThread)
+    #pragma omp parallel if(multiThread)
 #endif
-    for (int y = 0; y < modelH; ++y) {
-        const float srcY = std::max(0.f, (y + 0.5f) * scaleY - 0.5f);
-        const int sy0 = std::min(static_cast<int>(srcY), height - 1);
-        const int sy1 = std::min(sy0 + 1, height - 1);
-        const float fy = srcY - sy0;
-
-        for (int x = 0; x < modelW; ++x) {
-            const float srcX = std::max(0.f, (x + 0.5f) * scaleX - 0.5f);
-            const int sx0 = std::min(static_cast<int>(srcX), width - 1);
-            const int sx1 = std::min(sx0 + 1, width - 1);
-            const float fx = srcX - sx0;
-
-            const auto sample = [=](float* const* rows) {
-                const float top = rows[sy0][sx0] + fx * (rows[sy0][sx1] - rows[sy0][sx0]);
-                const float bottom = rows[sy1][sx0] + fx * (rows[sy1][sx1] - rows[sy1][sx0]);
-                return top + fy * (bottom - top);
-            };
-
-            // Convert linear RGB [0,65535] to sRGB [0,1]
-            const float r = linearToSRGB(sample(rRows) / 65535.f);
-            const float g = linearToSRGB(sample(gRows) / 65535.f);
-            const float b = linearToSRGB(sample(bRows) / 65535.f);
-
-            // CHW layout with ImageNet normalization
-            inputTensor[0 * modelH * modelW + y * modelW + x] = (r - MEAN_R) / STD_R;
-            inputTensor[1 * modelH * modelW + y * modelW + x] = (g - MEAN_G) / STD_G;
-            inputTensor[2 * modelH * modelW + y * modelW + x] = (b - MEAN_B) / STD_B;
+    {
+        std::vector<float> row(view.w);
+#ifdef _OPENMP
+        #pragma omp for
+#endif
+        for (int y = 0; y < modelH; ++y) {
+            float* const* const rows[3] = {rRows, gRows, bRows};
+            const float middle[3] = {MEAN_R, MEAN_G, MEAN_B};
+            const float spread[3] = {STD_R, STD_G, STD_B};
+            for (int c = 0; c < 3; ++c) {
+                std::fill(row.begin(), row.end(), 0.f);
+                for (int k = 0; k < down.count[y]; ++k) {
+                    const float share = down.share[static_cast<size_t>(y) * down.most + k];
+                    const float* const source = rows[c][view.y0 + down.first[y] + k] + view.x0;
+                    for (int x = 0; x < view.w; ++x) {
+                        row[x] += share * source[x];
+                    }
+                }
+                // CHW layout with ImageNet normalization
+                float* const out = inputTensor.data() + (static_cast<size_t>(c) * modelH + y) * modelW;
+                for (int x = 0; x < modelW; ++x) {
+                    const float* const share = across.share.data() + static_cast<size_t>(x) * across.most;
+                    float v = 0.f;
+                    for (int k = 0; k < across.count[x]; ++k) {
+                        v += share[k] * row[across.first[x] + k];
+                    }
+                    out[x] = (linearToSRGB(v) - middle[c]) / spread[c];
+                }
+            }
         }
     }
 
@@ -615,6 +713,7 @@ std::vector<array2D<float>> AISegmentationEngine::segment(
     const char* inputNames[] = {"input"};
     const char* outputNames[] = {"output"};
     OrtValue* outputOrt = nullptr;
+    const long long traceRun = traceStart ? edittrace::nowUs() : 0;
 
     status = pImpl->api->Run(pImpl->session, nullptr,
                              inputNames, &inputOrt, 1,
@@ -651,6 +750,8 @@ std::vector<array2D<float>> AISegmentationEngine::segment(
         }
         return result;
     }
+
+    const long long traceDone = traceStart ? edittrace::nowUs() : 0;
 
     // 3. Postprocess: ADE logits -> softmax -> map to AISegClass -> upscale
     float* outputData = nullptr;
@@ -708,35 +809,98 @@ std::vector<array2D<float>> AISegmentationEngine::segment(
         classMap[c] = static_cast<int>(adeToAIClass(c));
     }
 
-    // Process each pixel: one softmax pass directly into the broader Steep classes.
+    // One softmax pass directly into the broader Steep classes, a row of one
+    // class at a time.
 #ifdef _OPENMP
-    #pragma omp parallel for if(multiThread)
+    #pragma omp parallel if(multiThread)
 #endif
-    for (int y = 0; y < outH; ++y) {
-        for (int x = 0; x < outW; ++x) {
-            // Find max for numerical stability
-            float maxVal = -1e30f;
-            for (int c = 0; c < outClasses; ++c) {
-                float val = outputData[c * outH * outW + y * outW + x];
-                if (val > maxVal) maxVal = val;
+    {
+        std::vector<float> top(outW), sum(outW);
+#ifdef _OPENMP
+        #pragma omp for
+#endif
+        for (int y = 0; y < outH; ++y) {
+            const auto logits = [&](int c) {
+                return outputData + (static_cast<size_t>(c) * outH + y) * outW;
+            };
+            std::copy(logits(0), logits(0) + outW, top.begin());
+            for (int c = 1; c < outClasses; ++c) {
+                const float* const in = logits(c);
+                for (int x = 0; x < outW; ++x) {
+                    top[x] = std::max(top[x], in[x]);
+                }
             }
-
-            float sumExp = 0.f;
-            float groupedExp[static_cast<int>(AISegClass::NUM_CLASSES)] = {};
+            std::fill(sum.begin(), sum.end(), 0.f);
             for (int c = 0; c < outClasses; ++c) {
-                const float probability =
-                    std::exp(outputData[c * outH * outW + y * outW + x] - maxVal);
-                groupedExp[classMap[c]] += probability;
-                sumExp += probability;
+                const float* const in = logits(c);
+                float* const out = modelMaps[classMap[c]][y];
+                int x = 0;
+#ifdef __SSE2__
+                for (; x < outW - 3; x += 4) {
+                    const vfloat p = xexpf(LVFU(in[x]) - LVFU(top[x]));
+                    STVFU(out[x], LVFU(out[x]) + p);
+                    STVFU(sum[x], LVFU(sum[x]) + p);
+                }
+#endif
+                for (; x < outW; ++x) {
+                    const float p = std::exp(in[x] - top[x]);
+                    out[x] += p;
+                    sum[x] += p;
+                }
             }
-            const float inverseSum = sumExp > 0.f ? 1.f / sumExp : 0.f;
             for (int c = 0; c < numClasses; ++c) {
-                modelMaps[c][y][x] = groupedExp[c] * inverseSum;
+                float* const out = modelMaps[c][y];
+                for (int x = 0; x < outW; ++x) {
+                    out[x] /= sum[x];
+                }
             }
         }
     }
 
+    if (traceStart) {
+        edittrace::logf("[aiMask] view %dx%d prepare=%.0fms run=%.0fms group=%.0fms", modelW, modelH,
+                        (traceRun - traceStart) / 1000., (traceDone - traceRun) / 1000., (edittrace::nowUs() - traceDone) / 1000.);
+    }
+
     pImpl->api->ReleaseValue(outputOrt);
+
+    if (view.layout >= 0) {
+        aimaskviews::Grid& grid = (*closer)[view.layout];
+        std::vector<float>& total = weight[view.layout];
+        const float kx = static_cast<float>(width) / grid.w;
+        const float ky = static_cast<float>(height) / grid.h;
+
+#ifdef _OPENMP
+        #pragma omp parallel for if(multiThread)
+#endif
+        for (int y = 0; y < grid.h; ++y) {
+            const float v = ((y + 0.5f) * ky - view.y0) / view.h;
+
+            if (v <= 0.f || v >= 1.f) {
+                continue;
+            }
+
+            const float fadeY = std::min({1.f, view.top ? 4.f * v : 1.f, view.bottom ? 4.f * (1.f - v) : 1.f});
+
+            for (int x = 0; x < grid.w; ++x) {
+                const float u = ((x + 0.5f) * kx - view.x0) / view.w;
+
+                if (u <= 0.f || u >= 1.f) {
+                    continue;
+                }
+
+                const float fade = std::max(.0001f, fadeY * std::min({1.f, view.left ? 4.f * u : 1.f, view.right ? 4.f * (1.f - u) : 1.f}));
+                const size_t at = static_cast<size_t>(y) * grid.w + x;
+                total[at] += fade;
+
+                for (int c = 0; c < numClasses; ++c) {
+                    grid.p[c][at] += fade * aimaskviews::sample(static_cast<float**>(modelMaps[c])[0], outW, outH, u * outW - 0.5f, v * outH - 0.5f);
+                }
+            }
+        }
+
+        continue;
+    }
 
     // 4. Upscale probabilities to the preview resolution and add them to what
     // the other scales found. Edge-aware refinement is cached later with the
@@ -773,7 +937,17 @@ std::vector<array2D<float>> AISegmentationEngine::segment(
 
     }
 
-    }   // next scale
+    }   // next view
+
+    if (closer) {
+        for (int layout = 0; layout < 2; ++layout) {
+            for (auto& plane : (*closer)[layout].p) {
+                for (size_t i = 0; i < plane.size(); ++i) {
+                    plane[i] /= std::max(weight[layout][i], .0001f);
+                }
+            }
+        }
+    }
 
     if (passes.size() > 1) {
         const float inverse = 1.f / static_cast<float>(passes.size());

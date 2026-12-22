@@ -13,7 +13,7 @@
 namespace steep {
 namespace maskstorage {
 
-constexpr std::uint32_t version = 4;
+constexpr std::uint32_t version = 5;
 constexpr unsigned defaultMiB = 4096;
 constexpr std::uint64_t MiB = 1024 * 1024;
 

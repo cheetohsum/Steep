@@ -1,5 +1,6 @@
 #include "rtengine/masksampling.h"
 #include "rtengine/aimaskcodec.h"
+#include "rtengine/aimaskviews.h"
 #include "rtengine/maskpaint.h"
 #include "rtgui/maskoverlay.h"
 
@@ -170,6 +171,71 @@ int main()
             check(worst < 1.e-6f, "incremental brush matches full replay");
         }
         std::cout << "Mask sampling tests passed\n";
+        {
+            // A photo of buildings with a far-off bus, a rock only a close-up
+            // calls a vehicle, a wall only the whole photo does, and a bag
+            // nobody can name.
+            namespace views = rtengine::aimaskviews;
+            constexpr int W = 600, H = 400;
+            std::vector<array2D<float>> maps(views::kClasses);
+            for (auto& map : maps) map(W, H, ARRAY2D_CLEAR_DATA);
+            views::Grid close[2];
+            for (auto& g : close) g.reset(W, H);
+            const auto fill = [&](int x0, int y0, int x1, int y1, int cls, float whole, float a, float b) {
+                for (int y = y0; y < y1; ++y) {
+                    for (int x = x0; x < x1; ++x) {
+                        for (int c = 0; c < views::kClasses; ++c) maps[c][y][x] = close[0].p[c][y * W + x] = close[1].p[c][y * W + x] = 0.f;
+                        maps[cls][y][x] = whole;
+                        maps[4][y][x] += 1.f - whole;
+                        close[0].p[cls][y * W + x] = a;
+                        close[0].p[4][y * W + x] += 1.f - a;
+                        close[1].p[cls][y * W + x] = b;
+                        close[1].p[4][y * W + x] += 1.f - b;
+                    }
+                }
+            };
+            fill(0, 0, W, H, 4, 1.f, 1.f, 1.f);
+            fill(100, 100, 130, 115, views::kVehicle, .25f, .9f, .8f);
+            fill(300, 100, 380, 160, views::kVehicle, .01f, .95f, .95f);
+            fill(450, 100, 520, 160, views::kVehicle, .7f, .01f, .01f);
+            for (int y = 250; y < 330; ++y) {
+                for (int x = 200; x < 260; ++x) {
+                    const float is[views::kClasses] = {.15f, .3f, 0.f, .35f, .1f, 0.f, 0.f, .1f};
+                    for (int c = 0; c < views::kClasses; ++c) maps[c][y][x] = close[0].p[c][y * W + x] = close[1].p[c][y * W + x] = is[c];
+                }
+            }
+            const views::Grid whole = views::shrink(maps);
+            const views::Grid votes = views::votes(whole, close[0], close[1]);
+            bool askedBag = false;
+            for (const auto& points : views::questions(whole, votes)) {
+                askedBag = askedBag || (points[0][0] * W > 200 && points[0][0] * W < 260 && points[0][1] * H > 250 && points[0][1] * H < 330);
+            }
+            check(askedBag, "a thing without a name is outlined");
+            views::Outline bag;
+            bag.score = .95f;
+            for (int y = 0; y < views::kLogits; ++y) {
+                for (int x = 0; x < views::kLogits; ++x) {
+                    const float px = (x + .5f) * W / views::kLogits, py = (y + .5f) * H / views::kLogits;
+                    bag.logits.push_back(px > 200 && px < 260 && py > 250 && py < 330 ? 12.f : -12.f);
+                }
+            }
+            check(views::usable(bag, true), "a firm outline is usable");
+            views::settle(maps, whole, close[0], close[1], votes, {bag}, false);
+            check(maps[views::kVehicle][107][115] > .8f, "a far-off vehicle both close-ups see is found");
+            check(maps[views::kVehicle][130][340] < .1f, "a close-up alone does not make a vehicle");
+            check(maps[views::kVehicle][130][485] < .1f, "a vehicle no close-up sees is dropped");
+            check(maps[views::kObject][290][230] > .9f && maps[views::kPerson][290][230] < .05f && maps[3][290][230] < .05f,
+                  "a thing without a name is an object, not a person or a plant");
+            bool whole1 = true;
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    float sum = 0.f;
+                    for (const auto& map : maps) sum += map[y][x];
+                    whole1 = whole1 && std::fabs(sum - 1.f) < .01f;
+                }
+            }
+            check(whole1, "class shares still add up to one");
+        }
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         return 1;

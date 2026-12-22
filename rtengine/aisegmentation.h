@@ -18,8 +18,11 @@
 
 #ifdef RT_AI_MASKING
 
+#include <array>
+#include <functional>
 #include <string>
 #include <vector>
+#include "aimaskviews.h"
 #include "array2D.h"
 #include "noncopyable.h"
 
@@ -63,8 +66,13 @@ public:
     // Takes planar RGB float [0,65535] as row pointers, returns per-class probability maps
     // Output maps are sized to match input dimensions. `ok`, when given, is
     // cleared when inference failed and the maps are not to be trusted.
+    // `closer`, when given, receives two more readings of the photo, made
+    // from close-ups in two different layouts, on aimaskviews' grid. They
+    // are left unfinished once `stop` says so.
     std::vector<array2D<float>> segment(float* const* rRows, float* const* gRows, float* const* bRows,
-                                         int width, int height, bool multiThread, bool* ok = nullptr) const;
+                                         int width, int height, bool multiThread, bool* ok = nullptr,
+                                         std::array<aimaskviews::Grid, 2>* closer = nullptr,
+                                         const std::function<bool()>& stop = {}) const;
 
     static int getClassCount();
     static const char* getClassName(AISegClass cls);
