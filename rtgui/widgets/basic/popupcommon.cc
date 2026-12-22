@@ -457,6 +457,7 @@ void PopUpCommon::setShowSelectionLabel(bool show)
         selectionLabel_ = Gtk::manage(new Gtk::Label());
         selectionLabel_->set_halign(Gtk::ALIGN_START);
         selectionLabel_->set_margin_start(4);
+        selectionLabel_->set_ellipsize(Pango::ELLIPSIZE_END);
         imageContainer->attach_next_to(*selectionLabel_, *buttonImage, Gtk::POS_RIGHT, 1, 1);
         selectionLabel_->show();
         updateSelectionLabel();

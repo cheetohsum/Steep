@@ -26,6 +26,7 @@
 #include "aisubjectmodel.h"
 #include "settings.h"
 #include "rt_math.h"
+#include "rescale.h"
 #include "aimaskstorage.h"
 
 #include <algorithm>
@@ -285,6 +286,174 @@ bool AIMaskCache::DistanceKey::operator==(const DistanceKey& other) const
 
 namespace
 {
+
+/*
+ * Crisp edges for sky, foliage and buildings. The scene parser draws its
+ * classes at a quarter of its input, so an outline wanders a dozen pixels to
+ * either side of the real one and cuts across notches. Close to it, the
+ * colours decide instead: what is safely inside and safely outside nearby
+ * give two mean colours, and a pixel in between belongs to the one it looks
+ * like. Where the two do not differ clearly the parser keeps its say.
+ * More rounds follow the outline further into gaps the first one missed.
+ */
+void snapToColour(array2D<float>& map, const std::array<array2D<float>, 3>& colour, int rounds, bool multiThread)
+{
+    const int width = map.getWidth();
+    const int height = map.getHeight();
+    const int band = std::max(3, static_cast<int>(std::lround(0.012f * std::min(width, height))));
+    const int w = (width + 1) / 2;
+    const int h = (height + 1) / 2;
+    const int reach = std::max(2, static_cast<int>(std::lround(1.1f * band)));
+
+    if (std::min(w, h) <= 2 * reach + 2 || std::min(width, height) <= 2 * band + 2) {
+        return;
+    }
+
+    enum { Weight, Red, Green, Blue, Squares, Planes };
+    array2D<float> inside(width, height);
+    array2D<float> before(width, height);
+    for (int y = 0; y < height; ++y) {
+        std::copy(map[y], map[y] + width, before[y]);
+    }
+    std::array<std::array<array2D<float>, Planes>, 2> side; // outside, inside
+
+    for (auto& planes : side) {
+        for (auto& plane : planes) {
+            plane(w, h);
+        }
+    }
+
+    const auto blur = [multiThread](array2D<float>& plane, int radius) {
+        boxblur(static_cast<float**>(plane), static_cast<float**>(plane), radius,
+                plane.getWidth(), plane.getHeight(), multiThread);
+    };
+
+    for (int round = 0; round < rounds; ++round) {
+#ifdef _OPENMP
+        #pragma omp parallel for if(multiThread)
+#endif
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                inside[y][x] = map[y][x] > 0.5f ? 1.f : 0.f;
+            }
+        }
+
+        blur(inside, band);
+
+        // What lies further than the band from the outline, on either side.
+        // The means vary slowly: half the resolution is plenty for them.
+#ifdef _OPENMP
+        #pragma omp parallel for if(multiThread)
+#endif
+        for (int y = 0; y < h; ++y) {
+            const int sy = 2 * y;
+            for (int x = 0; x < w; ++x) {
+                const int sx = 2 * x;
+                const float share = inside[sy][sx];
+                const float c[3] = {colour[0][sy][sx], colour[1][sy][sx], colour[2][sy][sx]};
+                const float safe[2] = {share < 0.001f ? 1.f : 0.f, share > 0.999f ? 1.f : 0.f};
+                for (int i = 0; i < 2; ++i) {
+                    side[i][Weight][y][x] = safe[i];
+                    side[i][Red][y][x] = safe[i] * c[0];
+                    side[i][Green][y][x] = safe[i] * c[1];
+                    side[i][Blue][y][x] = safe[i] * c[2];
+                    side[i][Squares][y][x] = safe[i] * (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]);
+                }
+            }
+        }
+
+        for (auto& planes : side) {
+            for (auto& plane : planes) {
+                blur(plane, reach);
+            }
+        }
+
+#ifdef _OPENMP
+        #pragma omp parallel for if(multiThread)
+#endif
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const float share = inside[y][x];
+                if (share <= 0.001f || share >= 0.999f) {
+                    continue;
+                }
+
+                float mean[2][3];
+                float spread = 4e-4f;
+                float seen = 1.f;
+                for (int i = 0; i < 2; ++i) {
+                    float v[Planes];
+                    for (int p = 0; p < Planes; ++p) {
+                        v[p] = getBilinearValue(side[i][p], 0.5f * x, 0.5f * y);
+                    }
+                    seen = std::min(seen, v[Weight]);
+                    const float norm = 1.f / std::max(v[Weight], 1e-6f);
+                    float squared = 0.f;
+                    for (int c = 0; c < 3; ++c) {
+                        mean[i][c] = v[Red + c] * norm;
+                        squared += mean[i][c] * mean[i][c];
+                    }
+                    spread += std::max(0.f, v[Squares] * norm - squared);
+                }
+
+                float gap = 0.f;
+                float along = 0.f;
+                for (int c = 0; c < 3; ++c) {
+                    const float d = mean[1][c] - mean[0][c];
+                    gap += d * d;
+                    along += d * (colour[c][y][x] - mean[0][c]);
+                }
+
+                const float distinct = LIM01((std::sqrt(gap / spread) - 1.5f) / 2.5f);
+                const float weight = distinct * LIM01(20.f * seen) * LIM01(12.f * std::min(share, 1.f - share));
+                const float belongs = LIM01((along / std::max(gap, 1e-6f) - 0.2f) / 0.6f);
+                map[y][x] += weight * (belongs - map[y][x]);
+            }
+        }
+    }
+
+    // A pale patch of rock can come out as a fleck of sky. A piece that has
+    // come loose from its own side stays only where its colour leaves no doubt,
+    // as it does for the gaps between leaves.
+    std::vector<unsigned char> visited(static_cast<std::size_t>(width) * height, 0);
+    std::vector<int> piece;
+    for (int start = 0; start < width * height; ++start) {
+        const bool in = map[start / width][start % width] > 0.5f;
+        if (visited[start] || in == (before[start / width][start % width] > 0.5f)) {
+            continue;
+        }
+        piece.assign(1, start);
+        visited[start] = 1;
+        bool attached = false;
+        bool certain = false;
+        for (std::size_t i = 0; i < piece.size(); ++i) {
+            const int x = piece[i] % width;
+            const int y = piece[i] / width;
+            certain = certain || (in ? map[y][x] > 0.92f : map[y][x] < 0.08f);
+            const int nx[4] = {x - 1, x + 1, x, x};
+            const int ny[4] = {y, y, y - 1, y + 1};
+            for (int k = 0; k < 4; ++k) {
+                if (nx[k] < 0 || ny[k] < 0 || nx[k] >= width || ny[k] >= height || (map[ny[k]][nx[k]] > 0.5f) != in) {
+                    continue;
+                }
+                if ((before[ny[k]][nx[k]] > 0.5f) == in) {
+                    attached = true;
+                    continue;
+                }
+                const int next = ny[k] * width + nx[k];
+                if (!visited[next]) {
+                    visited[next] = 1;
+                    piece.push_back(next);
+                }
+            }
+        }
+        if (!attached && !certain) {
+            for (const int at : piece) {
+                map[at / width][at % width] = before[at / width][at % width];
+            }
+        }
+    }
+}
 
 /*
  * Crisp edges for object classes. The scene parser decides WHAT is where but
@@ -963,6 +1132,26 @@ void AIMaskCache::computeMasks(const std::string& imageId,
             }
             return;
         }
+        {
+            std::array<array2D<float>, 3> colour;
+            float* const* const planes[3] = {segmentR, segmentG, segmentB};
+            for (int c = 0; c < 3; ++c) {
+                colour[c](maskWidth, maskHeight);
+#ifdef _OPENMP
+                #pragma omp parallel for if(multiThread)
+#endif
+                for (int y = 0; y < maskHeight; ++y) {
+                    for (int x = 0; x < maskWidth; ++x) {
+                        colour[c][y][x] = std::sqrt(LIM01(planes[c][y][x] / MAXVALF));
+                    }
+                }
+            }
+            for (const auto cls : {AISegClass::SKY, AISegClass::VEGETATION, AISegClass::BUILDING}) {
+                if (static_cast<std::size_t>(cls) < maps.size()) {
+                    snapToColour(maps[static_cast<int>(cls)], colour, cls == AISegClass::SKY ? 3 : 1, multiThread);
+                }
+            }
+        }
         appendSubjectMasks(maps, maskWidth, maskHeight, multiThread);
         usedSubjectModel = applySubjectModel(maps, segmentR, segmentG, segmentB,
                                              maskWidth, maskHeight, multiThread);
@@ -1405,6 +1594,31 @@ AIMaskSnapshot AIMaskCache::getPreparedMask(
                                  0.1f * epsilon, multiThread, radius >= 6 ? 2 : 1);
                 } else {
                     guidedFilter(*guide, *refinedWorking, *refined, radius, epsilon, multiThread);
+                }
+                // An outline that is crisp already is better than anything the
+                // filter makes of it: it frays along whatever texture runs into
+                // the edge. It is for the parts the models left vague.
+                auto vague = std::make_shared<array2D<float>>(width, height);
+#ifdef _OPENMP
+                #pragma omp parallel for if(multiThread)
+#endif
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const float p = (*refinedWorking)[y][x];
+                        (*vague)[y][x] = 4.f * p * (1.f - p);
+                    }
+                }
+                boxblur(static_cast<float**>(*vague), static_cast<float**>(*vague), std::max(1, radius / 2),
+                        width, height, multiThread);
+#ifdef _OPENMP
+                #pragma omp parallel for if(multiThread)
+#endif
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const float t = LIM01(((*vague)[y][x] - 0.35f) / 0.3f);
+                        const float p = (*refinedWorking)[y][x];
+                        (*refined)[y][x] = p + t * t * (3.f - 2.f * t) * ((*refined)[y][x] - p);
+                    }
                 }
                 refinedWorking = std::move(refined);
             }

@@ -42,17 +42,8 @@ SmartMaskBar::SmartMaskBar() :
     set_margin_top(2);
     set_margin_bottom(4);
 
-    // Two equal-width columns of square-cornered tiles, matching the Smart
-    // Tools grid above rather than the old pill-shaped chip row.
-    Gtk::FlowBox* flow = Gtk::manage(new Gtk::FlowBox());
-    flow->set_selection_mode(Gtk::SELECTION_NONE);
-    flow->set_homogeneous(true);
-    flow->set_row_spacing(4);
-    flow->set_column_spacing(4);
-    flow->set_min_children_per_line(2);
-    flow->set_max_children_per_line(2);
-    flow->set_hexpand(true);
-    flow->set_halign(Gtk::ALIGN_FILL);
+    auto* const row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+    row->set_homogeneous(true);
 
     // All AI classes live under one dropdown chip.
     // Subject is the composed pseudo-class (dominant person/vehicle/animal/
@@ -80,32 +71,26 @@ SmartMaskBar::SmartMaskBar() :
         // out of a container destroys it, and putting it back is not worth
         // the care when a fresh label costs nothing.
         Gtk::Image* thumb = Gtk::manage(new Gtk::Image());
-        Gtk::Box* row = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
+        Gtk::Box* line = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 8));
         Gtk::Label* text = Gtk::manage(new Gtk::Label(label));
         text->set_halign(Gtk::ALIGN_START);
-        row->pack_start(*Gtk::manage(new RTImage(entry.icon)), Gtk::PACK_SHRINK);
-        row->pack_start(*text, Gtk::PACK_EXPAND_WIDGET);
-        row->pack_end(*thumb, Gtk::PACK_SHRINK);
+        line->pack_start(*Gtk::manage(new RTImage(entry.icon)), Gtk::PACK_SHRINK);
+        line->pack_start(*text, Gtk::PACK_EXPAND_WIDGET);
+        line->pack_end(*thumb, Gtk::PACK_SHRINK);
 
         if (item->get_child()) {
             item->remove();
         }
 
-        item->add(*row);
-        row->show_all();
+        item->add(*line);
+        line->show_all();
         aiMenuEntries_.push_back({item, thumb, label, classIndex});
     }
 
-    Gtk::Button* aiBtn = makeChip(flow, "mask-ai",
+    Gtk::Button* aiBtn = makeChip(row, "mask-ai",
                                   M("TP_LOCALLAB_MASKTYPE_AI"),
                                   M("TP_LOCALLAB_SMARTMASK_AI_TOOLTIP"));
 
-    // A menu, so the same chevron every other dropdown carries (instead of
-    // a typed "▾").
-    if (auto* chipBox = dynamic_cast<Gtk::Box*>(aiBtn->get_child())) {
-        auto* chevron = Gtk::manage(new RTImage("expander-open-small"));
-        chipBox->pack_start(*chevron, Gtk::PACK_SHRINK);
-    }
     aiBtn->signal_clicked().connect([this, aiBtn]() {
         refreshAIMenuThumbs();
         aiMenu_->popupAtWidget(*aiBtn);
@@ -127,7 +112,7 @@ SmartMaskBar::SmartMaskBar() :
         const int shape = entry.shape;
         // The lasso draws its own outline, so it gets its own tooltip
         // explaining the magnetic snapping instead of the generic one.
-        Gtk::Button* chip = makeChip(flow, entry.icon, M(entry.labelKey),
+        Gtk::Button* chip = makeChip(row, entry.icon, M(entry.labelKey),
                                      M(shape == SHAPE_POLY
                                        ? "TP_LOCALLAB_SMARTMASK_LASSO_TOOLTIP"
                                        : "TP_LOCALLAB_SMARTMASK_SHAPE_TOOLTIP"));
@@ -137,14 +122,14 @@ SmartMaskBar::SmartMaskBar() :
     }
 
     // Click-to-select: arm a one-shot picker on the photo.
-    Gtk::Button* pickChip = makeChip(flow, "crosshair-adjust",
+    Gtk::Button* pickChip = makeChip(row, "mask-pick",
                                      M("TP_LOCALLAB_SMARTMASK_PICK"),
                                      M("TP_LOCALLAB_SMARTMASK_PICK_TOOLTIP"));
     pickChip->signal_clicked().connect([this]() {
         pickRequested_.emit();
     });
 
-    pack_start(*flow, Gtk::PACK_SHRINK);
+    pack_start(*row, Gtk::PACK_SHRINK);
 }
 
 SmartMaskBar::~SmartMaskBar() = default;
@@ -176,24 +161,23 @@ void SmartMaskBar::refreshAIMenuThumbs()
     }
 }
 
-Gtk::Button* SmartMaskBar::makeChip(Gtk::FlowBox* flow, const Glib::ustring& icon,
+Gtk::Button* SmartMaskBar::makeChip(Gtk::Box* row, const Glib::ustring& icon,
                                     const Glib::ustring& label, const Glib::ustring& tooltip)
 {
     Gtk::Button* chip = Gtk::manage(new Gtk::Button());
 
-    Gtk::Box* content = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
-    content->pack_start(*Gtk::manage(new RTImage(icon)), Gtk::PACK_SHRINK);
-    content->pack_start(*Gtk::manage(new Gtk::Label(label)), Gtk::PACK_SHRINK);
-    // Centred inside the homogeneous cell so the two columns read as a grid.
+    Gtk::Box* content = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 0));
+    content->pack_start(*Gtk::manage(new RTImage(icon, Gtk::ICON_SIZE_LARGE_TOOLBAR)), Gtk::PACK_SHRINK);
     content->set_halign(Gtk::ALIGN_CENTER);
     chip->add(*content);
 
-    chip->set_hexpand(true);
     chip->set_relief(Gtk::RELIEF_NONE);
     chip->set_can_focus(true);
-    chip->set_tooltip_text(tooltip);
+    // The name heads the tooltip, in place of a label on the button.
+    chip->set_tooltip_markup("<b>" + Glib::Markup::escape_text(label) + "</b>\n" + Glib::Markup::escape_text(tooltip));
+    chip->get_accessible()->set_name(label);
     chip->get_style_context()->add_class("smart-mask-chip");
 
-    flow->add(*chip);
+    row->pack_start(*chip, Gtk::PACK_EXPAND_WIDGET);
     return chip;
 }

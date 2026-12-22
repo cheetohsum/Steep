@@ -1628,10 +1628,83 @@ void focusGlow(Imagefloat *img, float glow, double diagonal)
 }
 
 // `depth` may be null when the focus is a tilted plane.
+// Nearest source pixel within `reach` of every pixel, as its index, or -1:
+// an exact distance transform, one pass along the columns and one along
+// the rows.
+template<class Source>
+std::vector<int> nearestSource(int W, int H, int reach, Source source)
+{
+    const int none = reach + 1;
+    std::vector<int> away(size_t(W) * H);   // signed rows to the nearest source of the column
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int x0 = 0; x0 < W; x0 += 64) {
+        const int x1 = std::min(W, x0 + 64);
+        for (int y = 0; y < H; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const size_t i = size_t(y) * W + x;
+                away[i] = source(i) ? 0 : (y ? std::max(-none, away[i-W] - 1) : -none);
+            }
+        }
+        for (int y = H - 2; y >= 0; --y) {
+            for (int x = x0; x < x1; ++x) {
+                const size_t i = size_t(y) * W + x;
+                const int below = away[i+W];
+                // Rows downwards are positive; an unreached column stays at -none.
+                if (below >= 0 && below + 1 < -away[i]) away[i] = below + 1;
+            }
+        }
+    }
+    std::vector<int> found(size_t(W) * H, -1);
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        std::vector<int> site(W);
+        std::vector<float> from(W + 1);
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 16)
+#endif
+        for (int y = 0; y < H; ++y) {
+            const int* row = &away[size_t(y) * W];
+            int n = 0;
+            const auto height = [&](int x) { return float(row[x]) * row[x] + float(x) * x; };
+            for (int x = 0; x < W; ++x) {
+                if (std::abs(row[x]) > reach) continue;
+                float start = -1.f;
+                while (n > 0) {
+                    const int last = site[n-1];
+                    start = (height(x) - height(last)) / (2.f * (x - last));
+                    if (start > from[n-1]) break;
+                    --n;
+                }
+                site[n] = x;
+                from[n] = n ? start : -1.f;
+                ++n;
+            }
+            for (int x = 0, k = 0; n && x < W; ++x) {
+                while (k + 1 < n && from[k+1] < x) ++k;
+                const int dx = site[k] - x, dy = row[site[k]];
+                if (dx*dx + dy*dy <= reach*reach) {
+                    found[size_t(y) * W + x] = (y + dy) * W + site[k];
+                }
+            }
+        }
+    }
+    return found;
+}
+
 // A defocused foreground reveals rays from behind its silhouette. The
 // photograph has no samples there. Extend the already rendered far layers
 // under it with normalized, progressively wider gathers. Never sample
 // foreground colour to fill that hole. One grid sample per 4x4 block.
+//
+// That fill is smooth, and next to a sharp street it draws the original
+// outline again: detail stops dead where the subject used to be, and a
+// plain grey rim runs around the blur. So up to a disc's radius inside the
+// outline the background carries on as its own mirror image, which meets it
+// without a seam and has the same texture, and fades into the smooth fill.
 void extendBackground(const LayerFrame& f, float radius)
 {
     struct Sample {
@@ -1660,6 +1733,71 @@ void extendBackground(const LayerFrame& f, float radius)
         }
     };
     const int W = f.W, H = f.H;
+    // The pixels right along the outline hold some of the foreground's own
+    // light, and often a sharpening rim. They are not background either.
+    constexpr float kSolid = -3.f;
+    const int rim = rtengine::LIM(int(std::lround(.0018 * std::hypot(f.fullW, f.fullH) / f.scale)),
+                                  1, std::max(1, int(.2f * radius)));
+    std::vector<unsigned char> hidden(size_t(W) * H);   // 1: under the foreground, 2: along its outline
+    {
+        const auto solid = nearestSource(W, H, rim, [&](size_t i) { return f.coc[i] < kSolid; });
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int y = 0; y < H; ++y) {
+            for (size_t i = size_t(y) * W; i < size_t(y+1) * W; ++i) {
+                hidden[i] = f.coc[i] < kSolid ? 1 : solid[i] >= 0 ? 2 : f.coc[i] < -.5f ? 1 : 0;
+            }
+        }
+    }
+    const int reach = int(std::ceil(radius)) + rim;
+    const auto open = nearestSource(W, H, reach + 1, [&](size_t i) { return !hidden[i]; });
+
+    // The way out of the outline, averaged over a neighbourhood on a coarse
+    // grid. The outline is jagged from pixel to pixel; mirrored straight
+    // across it, the picture would break up into fans.
+    struct Way { float x = 0.f, y = 0.f, n = 0.f; };
+    const int pitch = rtengine::LIM(int(radius / 10.f), 1, 8);
+    const int ww = (W + pitch - 1) / pitch, wh = (H + pitch - 1) / pitch;
+    std::vector<Way> ways(size_t(ww) * wh);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int j = 0; j < wh; ++j) {
+        for (int i = 0; i < ww; ++i) {
+            const int x = std::min(W-1, i*pitch + pitch/2), y = std::min(H-1, j*pitch + pitch/2);
+            const int q = open[size_t(y)*W+x];
+            const float dx = q % W - x, dy = q / W - y, d = std::sqrt(dx*dx + dy*dy);
+            if (q >= 0 && d > 0.f) ways[size_t(j)*ww+i] = {dx/d, dy/d, 1.f};
+        }
+    }
+    {
+        const int r = std::max(1, int(std::lround(.3f * radius / pitch)));
+        std::vector<Way> pass(ways.size());
+        for (int round = 0; round < 2; ++round) {
+            const auto smooth = [&](const std::vector<Way>& from, std::vector<Way>& to, int n, int m, int along, int across) {
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(static)
+#endif
+                for (int j = 0; j < m; ++j) {
+                    Way sum;
+                    const auto add = [&](int i, float s) {
+                        if (i < 0 || i >= n) return;
+                        const auto& a = from[size_t(j)*across + size_t(i)*along];
+                        sum.x += s*a.x; sum.y += s*a.y; sum.n += s*a.n;
+                    };
+                    for (int i = 0; i < r; ++i) add(i, 1.f);
+                    for (int i = 0; i < n; ++i) {
+                        add(i + r, 1.f);
+                        to[size_t(j)*across + size_t(i)*along] = sum;
+                        add(i - r, -1.f);
+                    }
+                }
+            };
+            smooth(ways, pass, ww, wh, 1, ww);
+            smooth(pass, ways, wh, ww, ww, 1);
+        }
+    }
     std::vector<Level> pyramid;
     pyramid.emplace_back((W+3)/4, (H+3)/4);
     auto& base = pyramid.front();
@@ -1670,7 +1808,7 @@ void extendBackground(const LayerFrame& f, float radius)
         for (int j = y; j < std::min(y+4, H); ++j) {
             for (int x = 0; x < W; ++x) {
                 const size_t i = size_t(j) * W + x;
-                if (f.coc[i] < -.5f) continue;
+                if (hidden[i]) continue;
                 const float* colour = f.out + 3*i;
                 auto& a = base.at(x/4, y/4);
                 a.r += colour[0]; a.g += colour[1]; a.b += colour[2]; a.w += 1.f;
@@ -1708,16 +1846,53 @@ void extendBackground(const LayerFrame& f, float radius)
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
             const size_t i = size_t(y)*W+x;
-            if (f.coc[i] >= -.5f) continue;
+            if (!hidden[i]) continue;
             const auto a = filled.sample(x*.25f-.375f, y*.25f-.375f);
             if (a.w <= 0.f) continue;
+            float fill[3] = {a.r/a.w, a.g/a.w, a.b/a.w};
+            const int q = open[i];
+            const float gx = std::max(0.f, std::min(ww - 1.f, (x + .5f) / pitch - .5f));
+            const float gy = std::max(0.f, std::min(wh - 1.f, (y + .5f) / pitch - .5f));
+            const int gi = int(gx), gj = int(gy), gi1 = std::min(gi + 1, ww - 1), gj1 = std::min(gj + 1, wh - 1);
+            Way way;
+            const auto lean = [&](int u, int v, float t) {
+                const auto& a = ways[size_t(v)*ww+u];
+                way.x += t*a.x; way.y += t*a.y; way.n += t*a.n;
+            };
+            lean(gi, gj, (1-gx+gi)*(1-gy+gj)); lean(gi1, gj, (gx-gi)*(1-gy+gj));
+            lean(gi, gj1, (1-gx+gi)*(gy-gj)); lean(gi1, gj1, (gx-gi)*(gy-gj));
+            const float length = std::sqrt(way.x*way.x + way.y*way.y);
+            // Opposite ways out cancel along the middle of a thin subject.
+            const float agree = way.n > 0.f ? rtengine::LIM01(3.f * length / way.n - .5f) : 0.f;
+            if (q >= 0 && agree > 0.f) {
+                const float dx = q % W - x, dy = q / W - y;
+                const float inside = std::sqrt(dx*dx + dy*dy);
+                const float mx = x + 2.f*inside*way.x/length, my = y + 2.f*inside*way.y/length;
+                if (mx >= 0.f && my >= 0.f && mx < W-1 && my < H-1) {
+                    const int u = int(mx), v = int(my);
+                    const float s = mx - u, t = my - v;
+                    const float part[4] = {(1-s)*(1-t), s*(1-t), (1-s)*t, s*t};
+                    const size_t at = size_t(v)*W+u;
+                    const size_t cell[4] = {at, at+1, at+W, at+W+1};
+                    float m[3] = {}, seen = 0.f;
+                    for (int k = 0; k < 4; ++k) {
+                        // Only pixels this pass leaves alone.
+                        if (hidden[cell[k]]) continue;
+                        for (int c = 0; c < 3; ++c) m[c] += part[k] * f.out[3*cell[k]+c];
+                        seen += part[k];
+                    }
+                    if (seen > 0.f) {
+                        const float fade = rtengine::LIM01((reach - inside) / (.4f * reach));
+                        const float keep = agree * std::min(1.f, 2.f*seen) * fade*fade*(3.f-2.f*fade);
+                        for (int c = 0; c < 3; ++c) fill[c] += keep * (m[c]/seen - fill[c]);
+                    }
+                }
+            }
             // A base cell represents 16 pixels. One stray background
             // sample must not supply a whole patch under the foreground.
-            const float blend = std::min(1.f, -f.coc[i]-.5f) * std::min(1.f, .25f*a.w);
+            const float blend = (hidden[i] == 2 ? 1.f : std::min(1.f, -f.coc[i]-.5f)) * std::min(1.f, .25f*a.w);
             float* out = f.out + i*3;
-            out[0] += blend * (a.r/a.w-out[0]);
-            out[1] += blend * (a.g/a.w-out[1]);
-            out[2] += blend * (a.b/a.w-out[2]);
+            for (int c = 0; c < 3; ++c) out[c] += blend * (fill[c]-out[c]);
         }
     }
 }

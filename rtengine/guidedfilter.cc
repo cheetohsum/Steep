@@ -88,6 +88,8 @@ void guidedFilter(const array2D<float> &guide, const array2D<float> &src, array2
     if (subsampling <= 0) {
         subsampling = calculate_subsampling(W, H, r);
     }
+    // A picture smaller than the step would leave nothing to work on.
+    subsampling = std::max(1, std::min(subsampling, std::min(W, H)));
 
     enum Op { MUL, DIVEPSILON, ADD, SUB, ADDMUL, SUBMUL };
 

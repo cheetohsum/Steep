@@ -240,9 +240,9 @@ LensBlur::LensBlur(): FoldableToolPanel(this, TOOL_NAME, M("TP_LENSBLUR_LABEL"),
 
     // Focus point: click or drag on the photo while the button is down.
     auto *pickRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 6));
-    pickFocus = Gtk::manage(new Gtk::ToggleButton(M("TP_LENSBLUR_PICKFOCUS")));
-    pickFocus->set_image(*Gtk::manage(new RTImage("crosshair-adjust", Gtk::ICON_SIZE_BUTTON)));
-    pickFocus->set_always_show_image(true);
+    pickFocus = Gtk::manage(new Gtk::ToggleButton());
+    pickFocus->set_image(*Gtk::manage(new RTImage("focus-pick", Gtk::ICON_SIZE_BUTTON)));
+    pickFocus->get_accessible()->set_name(M("TP_LENSBLUR_PICKFOCUS"));
     pickFocus->set_tooltip_text(M("TP_LENSBLUR_PICKFOCUS_TOOLTIP"));
     pickConn = pickFocus->signal_toggled().connect(sigc::mem_fun(*this, &LensBlur::pickToggled));
     clearFocus = Gtk::manage(new Gtk::Button());

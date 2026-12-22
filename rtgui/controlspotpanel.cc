@@ -76,7 +76,7 @@ ControlSpotPanel::ControlSpotPanel():
     avoidgamutMethod_(Gtk::manage(new MyComboBoxText())),
     maskType_(Gtk::manage(new PopUpButton())),
     aiMaskClass_(Gtk::manage(new PopUpButton())),
-    aiMaskEdit_(Gtk::manage(new Gtk::Button(M("TP_LOCALLAB_AIMASK_REFINE_BYHAND")))),
+    aiMaskEdit_(Gtk::manage(new Gtk::Button())),
     aiMaskTolerance_(Gtk::manage(new Adjuster(M("TP_LOCALLAB_AIMASK_TOLERANCE"), 0, 100, 1, 70))),
     maskBlendMode_(Gtk::manage(new PopUpButton())),
     gradType_(Gtk::manage(new PopUpButton())),
@@ -85,9 +85,9 @@ ControlSpotPanel::ControlSpotPanel():
     dodgeBurn_(Gtk::manage(new Adjuster(M("TP_LOCALLAB_DODGEBURN"), -100., 100., 1., 0.,
                                         Gtk::manage(new RTImage("circle-black-small")),
                                         Gtk::manage(new RTImage("circle-white-small"))))),
-    dbShadowsBtn_(Gtk::manage(new Gtk::CheckButton(M("TP_LOCALLAB_DODGEBURN_RANGE_SHADOWS")))),
-    dbMidsBtn_(Gtk::manage(new Gtk::CheckButton(M("TP_LOCALLAB_DODGEBURN_RANGE_MIDS")))),
-    dbHighlightsBtn_(Gtk::manage(new Gtk::CheckButton(M("TP_LOCALLAB_DODGEBURN_RANGE_HIGHLIGHTS")))),
+    dbShadowsBtn_(Gtk::manage(new Gtk::ToggleButton())),
+    dbMidsBtn_(Gtk::manage(new Gtk::ToggleButton())),
+    dbHighlightsBtn_(Gtk::manage(new Gtk::ToggleButton())),
     dbShadowsAmt_(Gtk::manage(new Adjuster(M("TP_LOCALLAB_DODGEBURN_AMT_SHADOWS"), 0., 200., 1., 100.))),
     dbMidsAmt_(Gtk::manage(new Adjuster(M("TP_LOCALLAB_DODGEBURN_AMT_MIDS"), 0., 200., 1., 100.))),
     dbHighlightsAmt_(Gtk::manage(new Adjuster(M("TP_LOCALLAB_DODGEBURN_AMT_HIGHLIGHTS"), 0., 200., 1., 100.))),
@@ -445,7 +445,7 @@ ControlSpotPanel::ControlSpotPanel():
     // the tree view paints transparent so the well corners show through.
     scrolledwindow_->set_name("MaskListWell");
     // Start compact — grows as masks are added, caps at 300px then scrolls
-    scrolledwindow_->set_min_content_height(40);
+    scrolledwindow_->set_min_content_height(32);
     scrolledwindow_->set_max_content_height(300);
     scrolledwindow_->set_propagate_natural_height(true);
     scrolledwindow_->set_margin_end(4);
@@ -472,7 +472,6 @@ ControlSpotPanel::ControlSpotPanel():
     shape_->buttonGroup->set_hexpand(false);
     shape_->buttonGroup->set_halign(Gtk::ALIGN_START);
     ctboxshape->pack_start(*shape_->buttonGroup, Gtk::PACK_SHRINK);
-    shape_->setShowSelectionLabel(true);
     // ctboxshape packed into maskDetailBox_ below
     if (showtooltip) {
         shape_->set_tooltip_text(M("TP_LOCALLAB_SHAPE_TOOLTIP"));
@@ -606,7 +605,6 @@ ControlSpotPanel::ControlSpotPanel():
     maskType_->buttonGroup->set_hexpand(false);
     maskType_->buttonGroup->set_halign(Gtk::ALIGN_START);
     ctboxmasktype->pack_start(*maskType_->buttonGroup, Gtk::PACK_SHRINK);
-    maskType_->setShowSelectionLabel(true);
 
     // AI Class combo
     // Rows follow aimaskclasses::menu(); rowOf/classAt translate.
@@ -629,6 +627,8 @@ ControlSpotPanel::ControlSpotPanel():
     aiMaskClass_->setShowSelectionLabel(true);
 
     // Hand-correcting the automatic selection, next to the class that made it.
+    aiMaskEdit_->set_image(*Gtk::manage(new RTImage("mask-brush")));
+    aiMaskEdit_->get_accessible()->set_name(M("TP_LOCALLAB_AIMASK_REFINE_BYHAND"));
     aiMaskEdit_->set_tooltip_text(M("TP_LOCALLAB_AIMASK_REFINE_BYHAND_TOOLTIP"));
     aiMaskEdit_->signal_clicked().connect(sigc::mem_fun(*this, &ControlSpotPanel::openMaskEditor));
     aiMaskEdit_->show();
@@ -704,6 +704,21 @@ ControlSpotPanel::ControlSpotPanel():
     dbHighlightsConn_ = dbHighlightsBtn_->signal_toggled().connect(
         sigc::mem_fun(*this, &ControlSpotPanel::dodgeBurnTonesChanged));
 
+    const struct {
+        Gtk::ToggleButton* button;
+        const char* icon;
+        const char* key;
+    } toneButtons[] = {
+        {dbShadowsBtn_, "tone-shadows", "TP_LOCALLAB_DODGEBURN_RANGE_SHADOWS"},
+        {dbMidsBtn_, "tone-midtones", "TP_LOCALLAB_DODGEBURN_RANGE_MIDS"},
+        {dbHighlightsBtn_, "tone-highlights", "TP_LOCALLAB_DODGEBURN_RANGE_HIGHLIGHTS"},
+    };
+    for (const auto& tone : toneButtons) {
+        tone.button->set_image(*Gtk::manage(new RTImage(tone.icon)));
+        tone.button->get_accessible()->set_name(M(tone.key));
+        tone.button->set_tooltip_text(M(tone.key));
+    }
+
     dodgeBurn_->setAdjusterListener(this);
     dbShadowsAmt_->setAdjusterListener(this);
     dbMidsAmt_->setAdjusterListener(this);
@@ -713,9 +728,6 @@ ControlSpotPanel::ControlSpotPanel():
         gradType_->set_tooltip_text(M("TP_LOCALLAB_GRADTYPE_TOOLTIP"));
         gradProfile_->set_tooltip_text(M("TP_LOCALLAB_GRADPROFILE_TOOLTIP"));
         dodgeBurn_->set_tooltip_text(M("TP_LOCALLAB_DODGEBURN_TOOLTIP"));
-        dbShadowsBtn_->set_tooltip_text(M("TP_LOCALLAB_DODGEBURN_RANGE_TOOLTIP"));
-        dbMidsBtn_->set_tooltip_text(M("TP_LOCALLAB_DODGEBURN_RANGE_TOOLTIP"));
-        dbHighlightsBtn_->set_tooltip_text(M("TP_LOCALLAB_DODGEBURN_RANGE_TOOLTIP"));
     }
 
     // Quality method (not packed at top level, used internally)
@@ -954,7 +966,7 @@ ControlSpotPanel::ControlSpotPanel():
     shapeTypeRow_->pack_start(*polyVertexLabel_, Gtk::PACK_SHRINK);
 
     maskDetailBox_->pack_start(*shapeTypeRow_, Gtk::PACK_SHRINK);
-    maskDetailBox_->pack_start(*ctboxaiclass, Gtk::PACK_SHRINK);
+    shapeTypeRow_->pack_start(*ctboxaiclass, Gtk::PACK_EXPAND_WIDGET);
 
     aiDepthBox_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 2));
     {
@@ -1044,9 +1056,12 @@ ControlSpotPanel::ControlSpotPanel():
         auto* const rangeLabel = Gtk::manage(new Gtk::Label(M("TP_LOCALLAB_DODGEBURN_RANGE")));
         rangeLabel->set_halign(Gtk::ALIGN_START);
         rangeLabel->set_xalign(0.f);
-        dodgeBurnBox_->pack_start(*rangeLabel, Gtk::PACK_SHRINK);
+        if (showtooltip) {
+            rangeLabel->set_tooltip_text(M("TP_LOCALLAB_DODGEBURN_RANGE_TOOLTIP"));
+        }
 
-        auto* const rangeRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 10));
+        auto* const rangeRow = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_HORIZONTAL, 4));
+        rangeRow->pack_start(*rangeLabel, Gtk::PACK_EXPAND_WIDGET);
         rangeRow->pack_start(*dbShadowsBtn_, Gtk::PACK_SHRINK);
         rangeRow->pack_start(*dbMidsBtn_, Gtk::PACK_SHRINK);
         rangeRow->pack_start(*dbHighlightsBtn_, Gtk::PACK_SHRINK);
@@ -1936,22 +1951,16 @@ void ControlSpotPanel::render_name(
     auto row = *iter;
     Gtk::CellRendererText *ct = static_cast<Gtk::CellRendererText *>(cell);
 
-    // Name on the first line; what the mask is on a quiet second line
-    // ("AI mask", "AI mask - Everything but Subject", "Ellipse - Darken").
+    // The swatch beside the name shows what the mask is. A quiet second line
+    // only adds what neither says: the class of a renamed mask, or its blend.
     static const Glib::ustring separator = "  \xc2\xb7  ";
     const Glib::ustring name = row[spots_.name];
     Glib::ustring detail;
     if (row[spots_.maskType] == 1) {
         const Glib::ustring className = M(aimaskclasses::labelKey(row[spots_.aiMaskClass]));
-        detail = M("TP_LOCALLAB_MASKTYPE_AI");
-        if (name != className) {
-            detail += separator + className;
+        if (name.find(className) == Glib::ustring::npos) {
+            detail = className;
         }
-    } else {
-        static const char* const shapeKeys[] = {
-            "TP_LOCALLAB_ELI", "TP_LOCALLAB_RECT", "TP_LOCALLAB_GRAD", "TP_LOCALLAB_POLY"
-        };
-        detail = M(shapeKeys[rtengine::LIM(static_cast<int>(row[spots_.shape]), 0, 3)]);
     }
     const int blend = rtengine::LIM(static_cast<int>(row[spots_.maskBlendMode]), 0, 4);
     if (blend != 0) {
@@ -1960,13 +1969,13 @@ void ControlSpotPanel::render_name(
             "TP_LOCALLAB_MASK_BLEND_LIGHTEN", "TP_LOCALLAB_MASK_BLEND_LUMINOSITY",
             "TP_LOCALLAB_MASK_BLEND_COLOR"
         };
-        detail += separator + M(blendKeys[blend]);
+        detail += (detail.empty() ? Glib::ustring() : separator) + M(blendKeys[blend]);
     }
 
     ct->property_markup() =
         Glib::Markup::escape_text(name)
-        + "\n<span size=\"small\" alpha=\"60%\">"
-        + Glib::Markup::escape_text(detail) + "</span>";
+        + (detail.empty() ? Glib::ustring() : "\n<span size=\"small\" alpha=\"60%\">"
+            + Glib::Markup::escape_text(detail) + "</span>");
     applyRowHover(cell, row);
 }
 

@@ -73,6 +73,7 @@
 #include "rtengine/procevents.h"
 #include "rtengine/refreshmap.h"
 #include "rtengine/procparams.h"
+#include "rtengine/rt_math.h"
 #include "rtengine/profilestore.h"
 #include "rtengine/refreshmap.h"
 #include "rtengine/rtengine.h"
@@ -1137,6 +1138,23 @@ int runAIMaskEval(const char* listFile)
         const std::string base = Glib::path_get_basename(line);
         const std::string stem = base.substr(0, base.rfind('.'));
         const rtengine::MaskPaint noPaint;
+        {
+            // The picture the maps belong to, to draw their outlines on.
+            rtengine::Image8 png(input->getWidth(), input->getHeight());
+            for (int y = 0; y < input->getHeight(); ++y) {
+                for (int x = 0; x < input->getWidth(); ++x) {
+                    const auto tone = [](float v) {
+                        return static_cast<unsigned char>(255.f * std::sqrt(rtengine::LIM01(v / 65535.f)) + 0.5f);
+                    };
+                    png.r(y, x) = tone(input->r(y, x));
+                    png.g(y, x) = tone(input->g(y, x));
+                    png.b(y, x) = tone(input->b(y, x));
+                }
+            }
+            const std::string dir = Glib::build_filename(outDir, "input");
+            g_mkdir_with_parents(dir.c_str(), 0755);
+            png.saveAsPNG(Glib::build_filename(dir, stem + ".png"), 8);
+        }
         for (const char* kind : {"raw", "prepared"}) {
             const std::string dir = Glib::build_filename(outDir, kind, stem);
             g_mkdir_with_parents(dir.c_str(), 0755);

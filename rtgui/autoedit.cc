@@ -38,6 +38,7 @@
 #include "multilangmgr.h"
 #include "options.h"
 #include "cachemanager.h"
+#include "gradingpresets.h"
 #include "steepperflog.h"
 #include "thumbnail.h"
 
@@ -135,11 +136,63 @@ SteepAutoLook steepAutoLook()
     return currentLook();
 }
 
+namespace
+{
+
+rtengine::procparams::ColorGradingParams gradeOfStyle(Style style);
+
+// The colours a style puts into the shadows, midtones and highlights, at the
+// end of its row, drawn as in the grading preset menu. Adaptive picks among
+// the others by the photo, so it shows a sample of each.
+void addGradeSwatches(Gtk::ComboBoxText& combo)
+{
+    struct Chip { std::vector<std::array<double, 3>> colours; };
+    static const std::vector<Chip> chips = []() {
+        std::vector<Chip> all(int(Style::Count));
+        for (int i = 1; i < int(Style::Count); ++i) {
+            const auto grade = gradeOfStyle(static_cast<Style>(i));
+            for (int zone = 0; zone < 3; ++zone) {
+                all[i].colours.push_back(gradingpresets::swatch(grade, zone));
+            }
+            all[0].colours.push_back(all[i].colours[i % 3]);
+        }
+        return all;
+    }();
+
+    // As a one-column list the menu opens under its button, whole. Laid over
+    // the current row, it opens part scrolled with a gap at the top.
+    combo.set_wrap_width(1);
+
+    auto* cell = Gtk::manage(new Gtk::CellRendererPixbuf());
+    cell->property_xpad() = 4;
+    combo.pack_end(*cell, false);
+    combo.set_cell_data_func(*cell, [cell, &combo](const Gtk::TreeModel::const_iterator& row) {
+        const auto path = combo.get_model()->get_path(row);
+        const int index = path.empty() ? 0 : path[0];
+        const auto& colours = chips[index >= 0 && index < int(chips.size()) ? index : 0].colours;
+        constexpr int width = 36, height = 12;
+        const int scale = combo.get_scale_factor();
+        const auto surface = Cairo::ImageSurface::create(Cairo::FORMAT_ARGB32, width * scale, height * scale);
+        cairo_surface_set_device_scale(surface->cobj(), scale, scale);
+        const auto cr = Cairo::Context::create(surface);
+        const double each = double(width) / colours.size();
+        for (size_t i = 0; i < colours.size(); ++i) {
+            cr->set_source_rgb(colours[i][0], colours[i][1], colours[i][2]);
+            cr->rectangle(i * each, 0, each, height);
+            cr->fill();
+        }
+        g_object_set(cell->gobj(), "surface", surface->cobj(), nullptr);
+    });
+}
+
+} // namespace
+
 void bindSteepGradeDefaults(Gtk::ComboBoxText& style, Adjuster& amount, std::function<void()> styleChosen)
 {
     for (int i = 0; i < int(Style::Count); ++i) {
         style.append(M(steepAutoStyleKey(static_cast<Style>(i))));
     }
+    addGradeSwatches(style);
     // New defaults only fill the controls in; a pick by the user is an edit.
     const auto syncing = std::make_shared<bool>(false);
     const auto sync = [&style, &amount, syncing]() {
@@ -192,6 +245,7 @@ void configureSteepAutoLook(Gtk::Widget& owner)
     for (int i = 0; i < int(Style::Count); ++i) {
         style.append(M(steepAutoStyleKey(static_cast<Style>(i))));
     }
+    addGradeSwatches(style);
     pages[Tone].attach(*Gtk::manage(new Gtk::Label(M("QUICKEDIT_LIGHT"), Gtk::ALIGN_START)), 0, 0, 1, 1);
     pages[Tone].attach(light, 1, 0, 1, 1);
     pages[Grade].attach(*Gtk::manage(new Gtk::Label(M("QUICKEDIT_STYLE"), Gtk::ALIGN_START)), 0, 0, 1, 1);
@@ -2537,6 +2591,14 @@ void applySteepAutoGrade(
     params.filmPresets.enabled = false;
 }
 
+rtengine::procparams::ColorGradingParams gradeOfStyle(Style style)
+{
+    SteepAutoLook look;
+    look.style = style;
+    rtengine::procparams::ProcParams params;
+    applySteepAutoGrade(AutoGradeFeatures(), AutoEditRender(), params, look, 1.0, true);
+    return params.colorGrading;
+}
 
 void applySteepAutoFilm(
     const AutoGradeFeatures& features,

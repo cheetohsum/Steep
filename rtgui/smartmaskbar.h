@@ -32,8 +32,8 @@ class PopupMenu;
 
 /** Mask creation chip strip ("Smart Masks").
  *
- *  One "AI Mask ▾" dropdown chip holding every segmentation class, plus a
- *  chip per normal mask shape (Ellipse, Rectangle, Gradient). Everything
+ *  One row of icons: a dropdown holding every segmentation class, one per
+ *  drawn mask shape, and click-to-select. Names are tooltips. Everything
  *  routes through the same creation paths as the add-mask menu. Lives in
  *  the Masking group's persistent box so it stays usable while the group
  *  is collapsed.
@@ -81,7 +81,7 @@ private:
         int classIndex = 0;
     };
 
-    Gtk::Button* makeChip(Gtk::FlowBox* flow, const Glib::ustring& icon,
+    Gtk::Button* makeChip(Gtk::Box* row, const Glib::ustring& icon,
                           const Glib::ustring& label, const Glib::ustring& tooltip);
     void refreshAIMenuThumbs();
 

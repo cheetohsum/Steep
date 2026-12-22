@@ -96,7 +96,9 @@ std::uint64_t aiMaskGeometryKey(const procparams::ProcParams& params)
     Fnv h;
     // Earlier cache entries could come from a fast preview demosaic.
     // Keep that input generation separate, including in the disk cache.
-    h.value(std::uint32_t(3));
+    // 5: class maps that line up with the picture (see AISegmentationEngine)
+    // and follow its colour edges (see snapToColour in AIMaskCache).
+    h.value(std::uint32_t(5));
     h.text(params.icm.workingProfile);
     h.value(params.coarse.rotate);
     h.value(params.coarse.hflip);

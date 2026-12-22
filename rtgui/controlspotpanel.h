@@ -697,9 +697,9 @@ private:
     Adjuster* const dodgeBurn_;
     // One toggle per tonal range, each with its own amount. Nothing ticked
     // means the dodge or burn works the whole scale evenly.
-    Gtk::CheckButton* const dbShadowsBtn_;
-    Gtk::CheckButton* const dbMidsBtn_;
-    Gtk::CheckButton* const dbHighlightsBtn_;
+    Gtk::ToggleButton* const dbShadowsBtn_;
+    Gtk::ToggleButton* const dbMidsBtn_;
+    Gtk::ToggleButton* const dbHighlightsBtn_;
     sigc::connection dbShadowsConn_;
     sigc::connection dbMidsConn_;
     sigc::connection dbHighlightsConn_;

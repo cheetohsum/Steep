@@ -2259,14 +2259,14 @@ progressbar progress {
 /*** end Queue Overlay Drawer ******************************************************************/
 
 /*** Smart Masks tile grid *********************************************************************/
-/* One-click AI mask tiles in the Masking group (SmartMaskBar). Square-cornered
-   and equal-width to match the Smart Tools grid above (tools/spot.cc). */
+/* Mask creation in the Masking group (SmartMaskBar): one row of icons. */
 #SmartMaskBar .smart-mask-chip {
     background-color: @steep_surface_2;
     border: 1px solid @steep_border_soft;
-    border-radius: 3px;
-    padding: 2px 6px;
-    min-height: 22px;
+    border-radius: 6px;
+    padding: 2px 0;
+    min-width: 0;
+    min-height: 28px;
     color: @steep_text;
 }
 
@@ -2278,10 +2278,6 @@ progressbar progress {
 
 #SmartMaskBar .smart-mask-chip:active {
     background-color: alpha(@steep_accent, 0.35);
-}
-
-#SmartMaskBar flowboxchild {
-    padding: 0;
 }
 
 /*** Keyboard focus ****************************************************************************/

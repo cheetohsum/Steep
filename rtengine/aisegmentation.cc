@@ -519,8 +519,16 @@ std::vector<array2D<float>> AISegmentationEngine::segment(
             k = static_cast<float>(MODEL_MAX_SIDE) / std::max(width, height);
         }
 
-        const int pw = std::max(1, static_cast<int>(std::lround(width * k)));
-        const int ph = std::max(1, static_cast<int>(std::lround(height * k)));
+        // The network halves its input five times and scales the coarse maps
+        // back up to the finest one. On a side that is not a multiple of 32
+        // each halving rounds up, so the coarse maps cover a little more
+        // than the picture and are squeezed into it: classes land up to a
+        // percent of the frame too far left and up, worse away from the corner.
+        const auto whole = [](float side) {
+            return 32 * std::max(1, static_cast<int>(std::lround(side / 32.f)));
+        };
+        const int pw = whole(width * k);
+        const int ph = whole(height * k);
 
         if (std::find(passes.begin(), passes.end(), std::make_pair(pw, ph)) == passes.end()) {
             passes.emplace_back(pw, ph);
