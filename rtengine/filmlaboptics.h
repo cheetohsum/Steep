@@ -8,6 +8,7 @@ namespace filmoptics {
 
 // Small reserve for display conversion and mixing with an already-clipped base.
 constexpr float printWhite = 0.99f;
+constexpr float printKnee = 0.72f; // where its shoulder starts
 
 inline float sizeMultiplier(int size)
 {
@@ -101,18 +102,18 @@ inline float emulsionSharpnessScale(int amount)
 
 inline float printHighlightGain(float displayLuma)
 {
-    constexpr float knee = 0.72f;
-    if (displayLuma <= knee) {
+    if (displayLuma <= printKnee) {
         return 1.f;
     }
     // Value/slope continuous at the knee, asymptotic to display white.
-    const float headroom = printWhite - knee;
-    const float excess = displayLuma - knee;
-    const float mapped = knee + headroom * (excess / (headroom + excess));
+    const float headroom = printWhite - printKnee;
+    const float excess = displayLuma - printKnee;
+    const float mapped = printKnee + headroom * (excess / (headroom + excess));
     return mapped / displayLuma;
 }
 
-inline void mapPrintHighlights(float& r, float& g, float& b)
+// `byLayer`: film model 6. Edits made with model 5 keep the single gain.
+inline void mapPrintHighlights(float& r, float& g, float& b, bool byLayer)
 {
     // Linear sRGB. Roll off luminance, then smoothly fit chroma into its
     // remaining headroom. Peak-only scaling locks hot lights into colored
@@ -123,10 +124,31 @@ inline void mapPrintHighlights(float& r, float& g, float& b)
         return;
     }
     const float gain = printHighlightGain(y);
-    r *= gain;
-    g *= gain;
-    b *= gain;
     const float mappedY = y * gain;
+    const float peak = std::max(r, std::max(g, b));
+    float gainR = gain;
+    float gainG = gain;
+    float gainB = gain;
+    if (byLayer && peak > printKnee) {
+        // Each dye runs out by itself. As a light grows the strongest layer
+        // reaches clear film first and the others catch up, so a lamp goes
+        // from orange through yellow to paper white, and a warm white settles
+        // to white. One gain for all three kept the ratio and paled it into
+        // salmon. Less so for blue lights, which would turn cyan.
+        const float layerR = printHighlightGain(r);
+        const float layerG = printHighlightGain(g);
+        const float layerB = printHighlightGain(b);
+        const float layerY = 0.2126729f * r * layerR + 0.7151522f * g * layerG + 0.0721750f * b * layerB;
+        const float warmth = std::max(0.f, std::min(1.f, 0.5f + (r - b) / (0.6f * peak)));
+        const float own = 0.35f + 0.45f * warmth * warmth * (3.f - 2.f * warmth);
+        const float level = mappedY / std::max(layerY, 1e-6f);
+        gainR += own * (layerR * level - gain);
+        gainG += own * (layerG * level - gain);
+        gainB += own * (layerB * level - gain);
+    }
+    r *= gainR;
+    g *= gainG;
+    b *= gainB;
     const float high = std::max(r, std::max(g, b));
     const float low = std::min(r, std::min(g, b));
     const float extent = std::max((high - mappedY) / std::max(printWhite - mappedY, 1e-6f),

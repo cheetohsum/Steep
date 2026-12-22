@@ -19,6 +19,7 @@ the depth model promises:
  13. near and far rail edges stay smooth while focused wires remain sharp.
  14. fine details crossing defocused surfaces do not become a sharp third layer.
  15. changes in depth slope and background brightness do not leave thin lines or colour fringes.
+ 16. a blurred background keeps the photo's own noise, and a clean one stays clean.
 
 Run after ANY change to rtengine/iplensblur.cc, rtengine/lenscharacter.h or
 the pp3 load/save of [Lens Blur].
@@ -81,7 +82,7 @@ def blur_pp3(name, amount=50, lens="", depth=0, rng=0, bokeh=0, aperture=1.4, ex
         % (amount, shape, bokeh, depth, rng, lens, aperture, extra)))
 
 
-def render(pp3, image, out, depth=None, cli=None, far=None, refine=True, preview=False):
+def render(pp3, image, out, depth=None, cli=None, far=None, refine=True, preview=False, noise=False):
     outp = os.path.join(WORK, out)
     for candidate in (outp, outp + ".tif"):
         if os.path.exists(candidate):
@@ -99,6 +100,10 @@ def render(pp3, image, out, depth=None, cli=None, far=None, refine=True, preview
     env.pop("STEEP_LENSBLUR_NO_REFINE", None)
     if not refine:
         env["STEEP_LENSBLUR_NO_REFINE"] = "1"
+    # The other checks look for specks and lines: kept noise would hide them.
+    env.pop("STEEP_LENSBLUR_NO_NOISE", None)
+    if not noise:
+        env["STEEP_LENSBLUR_NO_NOISE"] = "1"
     r = subprocess.run([cli or CLI, "-Y", "-o", outp, "-d", "-p", pp3, "-t", "-b16", "-c", image],
                        capture_output=True, text=True, env=env)
     path = outp + ".tif" if os.path.exists(outp + ".tif") else outp
@@ -888,6 +893,30 @@ check("glow: a halo beside a light in focus", g_on[cy, cx + 7] > g_plain[cy, cx 
       "7 px from the light: %.5f, without %.5f" % (g_on[cy, cx + 7], g_plain[cy, cx + 7]))
 check("...that keeps the light's core", g_on[cy, cx] > 0.6 * g_plain[cy, cx])
 check("...and its energy", abs(g_on.sum() / g_plain.sum() - 1.0) < 0.03, "ratio %.4f" % (g_on.sum() / g_plain.sum()))
+
+# --- 16: noise ----------------------------------------------------------------
+# A flat grey wall, wholly out of focus, with and without noise.
+grey = np.full((H, W, 3), 110.)
+grainy = grey + np.random.default_rng(16).normal(0, 4, grey.shape)
+noise_pp = blur_pp3("noise.pp3", amount=60)
+all_far = write_pgm("noise_far.pgm", np.ones((H, W)))
+
+
+def fine_noise(img):
+    d = img[41:-41, 41:-41] - .25 * (img[40:-42, 41:-41] + img[42:-40, 41:-41]
+                                     + img[41:-41, 40:-42] + img[41:-41, 42:-40])
+    return d.std() / 257.
+
+
+grainy_png = write_png("noise.png", grainy)
+before = render(OFF, grainy_png, "noise_off")
+after = render(noise_pp, grainy_png, "noise_on", all_far, noise=True)
+gone = render(noise_pp, grainy_png, "noise_gone", all_far)
+clean = render(noise_pp, write_png("clean.png", grey), "noise_clean", all_far, noise=True)
+check("a blurred wall keeps its noise", .6 < fine_noise(after) / fine_noise(before) < 1.1 and fine_noise(gone) < .2 * fine_noise(before),
+      "%.2f of %.2f, blur alone %.2f" % (fine_noise(after), fine_noise(before), fine_noise(gone)))
+check("...and its brightness", abs(after.mean() - before.mean()) / 257. < .5, "%.2f, was %.2f" % (after.mean() / 257., before.mean() / 257.))
+check("a clean wall stays clean", fine_noise(clean) < .05, "%.3f" % fine_noise(clean))
 
 # --- 6: the original look is untouched ---------------------------------------
 legacy = write_pp3("legacy.pp3", "[Lens Blur]\nEnabled=true\nAmount=30\nShape=6blade\nCatEye=20\nBokeh=50\nDepth=50\nRange=30\n")

@@ -28,6 +28,13 @@ namespace rtengine
 
 void guidedFilter(const array2D<float> &guide, const array2D<float> &src, array2D<float> &dst, int r, float epsilon, bool multithread, int subsampling=0);
 
+// The same with a colour picture as the guide. An outline between two colours
+// of equal brightness (skin on a wall, stone on sky) is no edge at all to the
+// filter above. `red`, `green` and `blue` are read as they are: pass them
+// perceptually encoded, about 0..1.
+void guidedFilter(const array2D<float> &red, const array2D<float> &green, const array2D<float> &blue,
+                  const array2D<float> &src, array2D<float> &dst, int r, float epsilon, bool multithread, int subsampling = 1);
+
 void guidedFilterLog(float base, array2D<float> &chan, int r, float eps, bool multithread, int subsampling=0);
 
 void guidedFilterLog(const array2D<float> &guide, float base, array2D<float> &chan, int r, float eps, bool multithread, int subsampling=0);

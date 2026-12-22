@@ -169,8 +169,11 @@ void rasterizePolygonMask(
                     continue; // Outside feather zone, keep current value
                 }
 
+                // From 1 at feather depth inside, through a half on the line,
+                // to 0 at feather distance outside.
                 float& value = mask[y][x];
-                value = value > 0.5f ? dist * featherInv : 1.f - dist * featherInv;
+                const float ramp = 0.5f + (value > 0.5f ? 0.5f : -0.5f) * dist * featherInv;
+                value = ramp * ramp * (3.f - 2.f * ramp);
             }
         }
     }

@@ -246,13 +246,12 @@ namespace
 {
 
 // Upsample the chosen decoder logits onto the source grid and refine them
-// against luminance: a narrow image-guided band follows detail between
+// against the colours: a narrow image-guided band follows detail between
 // decoder pixels without adding texture to confident interiors.
 array2D<float> refineSelection(const Imagefloat& src, const std::vector<float>& logits, int size)
 {
     const int w = src.getWidth(), h = src.getHeight();
-    array2D<float> seed(w, h), guide(w, h), refined(w, h), mask(w, h);
-    const auto mat = ICCStore::getInstance()->workingSpaceMatrix("ProPhoto");
+    array2D<float> seed(w, h), red(w, h), green(w, h), blue(w, h), refined(w, h), mask(w, h);
     struct Position {
         int first, second;
         double fraction;
@@ -282,14 +281,14 @@ array2D<float> refineSelection(const Imagefloat& src, const std::vector<float>& 
                 (upper[column.first] * (1 - column.fraction) + upper[column.second] * column.fraction) * (1 - row.fraction) +
                 (lower[column.first] * (1 - column.fraction) + lower[column.second] * column.fraction) * row.fraction;
             seed[y][x] = ease(.5f + value * .25f);
-            float X, Y, Z;
-            Color::rgbxyz(src.r(y, x), src.g(y, x), src.b(y, x), X, Y, Z, mat);
-            guide[y][x] = std::sqrt(composite::unit(Y / 65535.f));
+            red[y][x] = std::sqrt(composite::unit(src.r(y, x) / 65535.f));
+            green[y][x] = std::sqrt(composite::unit(src.g(y, x) / 65535.f));
+            blue[y][x] = std::sqrt(composite::unit(src.b(y, x) / 65535.f));
         }
     }
     if (std::min(w, h) >= 8) {
         const int radius = std::max(2, std::min(24, int(std::ceil(double(std::max(w, h)) / size))));
-        guidedFilter(guide, seed, refined, radius, .0001f, true, 1);
+        guidedFilter(red, green, blue, seed, refined, radius, .0003f, true, radius >= 6 ? 2 : 1);
     } else {
         refined = seed;
     }

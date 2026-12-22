@@ -3784,7 +3784,7 @@ void filmPresetsV3(
                 // preserve a saturated dye plateau at arbitrarily high light.
                 if (finalPrintShoulder) {
                     (toDisplay * Float4(r, g, b, 0.f)).store(lanes);
-                    filmoptics::mapPrintHighlights(lanes[0], lanes[1], lanes[2]);
+                    filmoptics::mapPrintHighlights(lanes[0], lanes[1], lanes[2], fp.modelVersion >= 6);
                     (fromDisplay * Float4(lanes[0], lanes[1], lanes[2], 0.f)).store(lanes);
                     r = lanes[0];
                     g = lanes[1];

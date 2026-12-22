@@ -235,6 +235,7 @@ private:
         DistanceKey key;
         std::uint64_t generation;
         std::shared_ptr<const array2D<float>> signedDistance;
+        std::shared_ptr<const array2D<float>> matte; // the refined mask it was measured on
     };
 
     mutable MyMutex mutex_;

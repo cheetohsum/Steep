@@ -244,6 +244,122 @@ void guidedFilter(const array2D<float> &guide, const array2D<float> &src, array2
 }
 
 
+void guidedFilter(const array2D<float> &red, const array2D<float> &green, const array2D<float> &blue,
+                  const array2D<float> &src, array2D<float> &dst, int r, float epsilon, bool multithread, int subsampling)
+{
+    const int W = src.getWidth();
+    const int H = src.getHeight();
+    const int step = std::max(1, subsampling);
+    const int w = std::max(1, W / step);
+    const int h = std::max(1, H / step);
+    const int radius = LIM(r / step, 0, (std::min(w, h) - 1) / 2 - 1);
+
+    // Local means of the picture, the mask, and their products.
+    enum { R, G, B, P, RR, RG, RB, GG, GB, BB, RP, GP, BP, PLANES };
+    std::array<array2D<float>, PLANES> mean;
+    for (auto &plane : mean) {
+        plane(w, h);
+    }
+    const auto reduce = [&](const array2D<float> &from, array2D<float> &to) {
+        if (step == 1) {
+#ifdef _OPENMP
+            #pragma omp parallel for if (multithread)
+#endif
+            for (int y = 0; y < h; ++y) {
+                std::copy(from[y], from[y] + w, to[y]);
+            }
+        } else {
+            rescaleBilinear(from, to, multithread);
+        }
+    };
+    reduce(red, mean[R]);
+    reduce(green, mean[G]);
+    reduce(blue, mean[B]);
+    reduce(src, mean[P]);
+#ifdef _OPENMP
+    #pragma omp parallel for if (multithread)
+#endif
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float cr = mean[R][y][x];
+            const float cg = mean[G][y][x];
+            const float cb = mean[B][y][x];
+            const float p = mean[P][y][x];
+            mean[RR][y][x] = cr * cr;
+            mean[RG][y][x] = cr * cg;
+            mean[RB][y][x] = cr * cb;
+            mean[GG][y][x] = cg * cg;
+            mean[GB][y][x] = cg * cb;
+            mean[BB][y][x] = cb * cb;
+            mean[RP][y][x] = cr * p;
+            mean[GP][y][x] = cg * p;
+            mean[BP][y][x] = cb * p;
+        }
+    }
+    for (auto &plane : mean) {
+        boxblur(static_cast<float**>(plane), static_cast<float**>(plane), radius, w, h, multithread);
+    }
+
+    // The mask as a linear function of the colour in every window.
+    std::array<array2D<float>, 4> fit;
+    for (auto &plane : fit) {
+        plane(w, h);
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for if (multithread)
+#endif
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const double mr = mean[R][y][x];
+            const double mg = mean[G][y][x];
+            const double mb = mean[B][y][x];
+            const double mp = mean[P][y][x];
+            const double rr = mean[RR][y][x] - mr * mr + epsilon;
+            const double rg = mean[RG][y][x] - mr * mg;
+            const double rb = mean[RB][y][x] - mr * mb;
+            const double gg = mean[GG][y][x] - mg * mg + epsilon;
+            const double gb = mean[GB][y][x] - mg * mb;
+            const double bb = mean[BB][y][x] - mb * mb + epsilon;
+            const double cr = mean[RP][y][x] - mr * mp;
+            const double cg = mean[GP][y][x] - mg * mp;
+            const double cb = mean[BP][y][x] - mb * mp;
+            const double i00 = gg * bb - gb * gb;
+            const double i01 = gb * rb - rg * bb;
+            const double i02 = rg * gb - gg * rb;
+            const double i11 = rr * bb - rb * rb;
+            const double i12 = rb * rg - rr * gb;
+            const double i22 = rr * gg - rg * rg;
+            const double determinant = rr * i00 + rg * i01 + rb * i02;
+            const double inverse = determinant > 0.0 ? 1.0 / determinant : 0.0;
+            const double ar = (i00 * cr + i01 * cg + i02 * cb) * inverse;
+            const double ag = (i01 * cr + i11 * cg + i12 * cb) * inverse;
+            const double ab = (i02 * cr + i12 * cg + i22 * cb) * inverse;
+            fit[0][y][x] = ar;
+            fit[1][y][x] = ag;
+            fit[2][y][x] = ab;
+            fit[3][y][x] = mp - ar * mr - ag * mg - ab * mb;
+        }
+    }
+    for (auto &plane : fit) {
+        boxblur(static_cast<float**>(plane), static_cast<float**>(plane), radius, w, h, multithread);
+    }
+
+    const float scaleX = float(w) / W;
+    const float scaleY = float(h) / H;
+#ifdef _OPENMP
+    #pragma omp parallel for if (multithread)
+#endif
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const auto at = [&](int plane) {
+                return step == 1 ? fit[plane][y][x] : getBilinearValue(fit[plane], x * scaleX, y * scaleY);
+            };
+            dst[y][x] = at(0) * red[y][x] + at(1) * green[y][x] + at(2) * blue[y][x] + at(3);
+        }
+    }
+}
+
+
 void guidedFilterLog(const array2D<float> &guide, float base, array2D<float> &chan, int r, float eps, bool multithread, int subsampling)
 {
 #ifdef _OPENMP

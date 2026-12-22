@@ -1209,6 +1209,7 @@ AIMaskSnapshot AIMaskCache::getPreparedMask(
     std::shared_ptr<const array2D<float>> baseMask;
     std::shared_ptr<const array2D<float>> guide;
     std::shared_ptr<const array2D<float>> signedDistance;
+    std::shared_ptr<const array2D<float>> matte;
     bool hasRefinedMask = false;
     // A depth class is the depth map, not a mask: its base mask depends on
     // the spot's own range, which the refined/distance caches do not key on.
@@ -1254,6 +1255,7 @@ AIMaskSnapshot AIMaskCache::getPreparedMask(
         for (auto it = distanceMasks_.rbegin(); !bypassCaches && it != distanceMasks_.rend(); ++it) {
             if (it->generation == generation_ && it->key == distanceKey) {
                 signedDistance = it->signedDistance;
+                matte = it->matte;
                 break;
             }
         }
@@ -1373,8 +1375,30 @@ AIMaskSnapshot AIMaskCache::getPreparedMask(
                     refineRadius * std::min(1.f, std::min(width, height) / 1365.f))));
                 const int radius = std::min(scaled, maxRadius);
                 auto refined = std::make_shared<array2D<float>>(width, height);
-                guidedFilter(*guide, *refinedWorking, *refined, radius,
-                             LIM(refineEps, 0.0001f, 0.5f), multiThread);
+                const float epsilon = LIM(refineEps, 0.0001f, 0.5f);
+                if (samSource && samSource->getWidth() == width && samSource->getHeight() == height) {
+                    std::array<array2D<float>, 3> colour;
+                    for (auto& plane : colour) {
+                        plane(width, height);
+                    }
+#ifdef _OPENMP
+                    #pragma omp parallel for if(multiThread)
+#endif
+                    for (int y = 0; y < height; ++y) {
+                        const float* const planes[3] = {samSource->r(y), samSource->g(y), samSource->b(y)};
+                        for (int c = 0; c < 3; ++c) {
+                            for (int x = 0; x < width; ++x) {
+                                colour[c][y][x] = std::sqrt(LIM(planes[c][x] / MAXVALF, 0.f, 1.f));
+                            }
+                        }
+                    }
+                    // A colour difference is a surer sign of an edge than one
+                    // of brightness: it takes less of it to hold the outline.
+                    guidedFilter(colour[0], colour[1], colour[2], *refinedWorking, *refined, radius,
+                                 0.1f * epsilon, multiThread, radius >= 6 ? 2 : 1);
+                } else {
+                    guidedFilter(*guide, *refinedWorking, *refined, radius, epsilon, multiThread);
+                }
                 refinedWorking = std::move(refined);
             }
 
@@ -1390,9 +1414,10 @@ AIMaskSnapshot AIMaskCache::getPreparedMask(
 
         signedDistance = buildSignedDistance(
             *refinedWorking, safeThreshold, width, height, multiThread);
+        matte = refinedWorking;
         MyMutex::MyLock lock(mutex_);
         if (generation == generation_ && !bypassCaches) {
-            distanceMasks_.push_back({distanceKey, generation, signedDistance});
+            distanceMasks_.push_back({distanceKey, generation, signedDistance, matte});
             while (distanceMasks_.size() > MAX_DISTANCE_MASKS) {
                 distanceMasks_.pop_front();
             }
@@ -1413,6 +1438,17 @@ AIMaskSnapshot AIMaskCache::getPreparedMask(
     const float featherRadius = (std::max(0.f, feather) / 100.f) * 0.12f
                                 * static_cast<float>(std::min(width, height));
     auto prepared = std::make_shared<array2D<float>>(width, height);
+    // The outline as the picture has it: hard along a wall, soft through hair
+    // and what is out of focus. A ramp of one width everywhere spilled the
+    // edit onto the background as a halo, however good the outline was. The
+    // Feather slider blurs that away, and a grown or shrunk mask has left it.
+    const float softness = LIM(feather / 50.f, 0.f, 1.f);
+    const float follow = matte
+        ? (1.f - softness * softness * (3.f - 2.f * softness)) * std::max(0.f, 1.f - std::fabs(sizeShift) / 4.f)
+        : 0.f;
+    // Further than this from the outline a doubtful pixel is the network's
+    // doubt, not translucency.
+    const float matteReach = 0.02f * static_cast<float>(std::min(width, height));
 
 #ifdef _OPENMP
     #pragma omp parallel for if(multiThread)
@@ -1429,6 +1465,16 @@ AIMaskSnapshot AIMaskCache::getPreparedMask(
                     const float transition = LIM(
                         0.5f + edgeDistance / (2.f * featherRadius), 0.f, 1.f);
                     value = transition * transition * (3.f - 2.f * transition);
+                }
+                if (follow > 0.f) {
+                    const float m = (*matte)[y][x];
+                    const float centred = m < safeThreshold
+                        ? 0.5f * m / safeThreshold
+                        : 0.5f + 0.5f * (m - safeThreshold) / std::max(1.f - safeThreshold, 1e-4f);
+                    const float solid = edgeDistance >= 0.f ? 1.f : 0.f;
+                    const float beyond = LIM(std::fabs(edgeDistance) / matteReach - 1.f, 0.f, 1.f);
+                    const float outline = LIM(0.5f + 1.5f * (centred - 0.5f), 0.f, 1.f);
+                    value += follow * (outline + beyond * (solid - outline) - value);
                 }
             }
             if (invert) {

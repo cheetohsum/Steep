@@ -28,14 +28,18 @@
 #include "partnerdepthstore.h"
 #include "procparams.h"
 #include "rt_math.h"
+#include "sleef.h"
 
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -2384,6 +2388,209 @@ bool compositeDepth(const Imagefloat* src, Imagefloat* dst, const LensBlurParams
     return true;
 }
 
+// The sensor's noise, which a real defocused background keeps: the lens blurs
+// the light, the noise comes after it. Averaging it away with the picture
+// leaves a background of plastic behind a subject with grain.
+class SensorNoise
+{
+public:
+    // Measures it on the flattest parts of the picture, stop by stop, as
+    // brightness and two colour differences: demosaicing and denoising leave
+    // far less of the colour part. What is clean measures as nothing.
+    explicit SensorNoise(const Imagefloat &src)
+    {
+        const int W = src.getWidth();
+        const int H = src.getHeight();
+        constexpr int block = 8;
+        const int stride = std::max(block, static_cast<int>(std::sqrt(static_cast<double>(W) * H / 40000.0)));
+        const int rows = (H - 2 - block) / stride + 1;
+        const int columns = (W - 2 - block) / stride + 1;
+
+        // The probe judges the blur without it.
+        static const bool off = std::getenv("STEEP_LENSBLUR_NO_NOISE") != nullptr;
+        if (off || W < 64 || H < 64) {
+            return;
+        }
+
+        struct Sample {
+            float level;
+            float noise[3];
+        };
+        std::vector<Sample> samples(static_cast<size_t>(rows) * columns);
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int j = 0; j < rows; ++j) {
+            for (int i = 0; i < columns; ++i) {
+                Sample &sample = samples[static_cast<size_t>(j) * columns + i];
+                float sum = 0.f;
+                float energy[3] = {};
+                for (int y = 1 + j * stride; y < 1 + j * stride + block; ++y) {
+                    for (int x = 1 + i * stride; x < 1 + i * stride + block; ++x) {
+                        const auto detail = [x, y](const auto &plane) {
+                            return plane(y)[x] - 0.25f * (plane(y)[x - 1] + plane(y)[x + 1] + plane(y - 1)[x] + plane(y + 1)[x]);
+                        };
+                        const float r = detail([&](int at) { return src.r(at); });
+                        const float g = detail([&](int at) { return src.g(at); });
+                        const float b = detail([&](int at) { return src.b(at); });
+                        sum += 0.25f * src.r(y)[x] + 0.5f * src.g(y)[x] + 0.25f * src.b(y)[x];
+                        // Three axes that noise alike in every colour leaves independent.
+                        energy[0] += rtengine::SQR((r + g + b) / 3.f);
+                        energy[1] += rtengine::SQR(r - b);
+                        energy[2] += rtengine::SQR(g - 0.5f * (r + b));
+                    }
+                }
+                for (int c = 0; c < 3; ++c) {
+                    sample.noise[c] = std::sqrt(energy[c] / (block * block));
+                }
+                sample.level = stopOf(sum / (block * block));
+            }
+        }
+
+        std::array<std::vector<float>, STOPS> bins[3];
+        for (const Sample &sample : samples) {
+            for (int c = 0; c < 3; ++c) {
+                bins[c][static_cast<int>(sample.level + 0.5f)].push_back(sample.noise[c]);
+            }
+        }
+        for (int c = 0; c < 3; ++c) {
+            constexpr float unknown = std::numeric_limits<float>::max();
+            float *const sigma = sigma_[c];
+            std::fill(sigma, sigma + STOPS, unknown);
+            // Not where the picture is clipped, at either end.
+            for (int k = 1; k <= 13; ++k) {
+                auto &bin = bins[c][k];
+                if (bin.size() >= 20) {
+                    const auto low = bin.begin() + bin.size() / 7;
+                    std::nth_element(bin.begin(), low, bin.end());
+                    sigma[k] = *low / tile().detail;
+                    any_[c] = true;
+                }
+            }
+            if (!any_[c]) {
+                std::fill(sigma, sigma + STOPS, 0.f);
+                continue;
+            }
+            // Noise grows with light, by no more than its root. What breaks
+            // that is texture: foliage has no flat parts to measure.
+            for (int k = STOPS - 2; k >= 0; --k) {
+                sigma[k] = std::min(sigma[k], sigma[k + 1]);
+            }
+            for (int k = 1; k < STOPS; ++k) {
+                sigma[k] = std::min(sigma[k], sigma[k - 1] * 1.41421356f);
+            }
+        }
+    }
+
+    // Gives it back where the blur took it.
+    void apply(Imagefloat &image, const std::vector<float> &coc, int originX, int originY) const
+    {
+        if (!any_[0] && !any_[1] && !any_[2]) {
+            return;
+        }
+        const int W = image.getWidth();
+        const int H = image.getHeight();
+        const std::vector<float> &grain = tile().value;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int y = 0; y < H; ++y) {
+            float *const rows[3] = {image.r(y), image.g(y), image.b(y)};
+            const float *const radius = &coc[static_cast<size_t>(y) * W];
+            for (int x = 0; x < W; ++x) {
+                const float lost = rtengine::LIM01((std::fabs(radius[x]) - 0.5f) / 1.5f);
+                if (lost <= 0.f) {
+                    continue;
+                }
+                const float level = stopOf(0.25f * rows[0][x] + 0.5f * rows[1][x] + 0.25f * rows[2][x]);
+                const int k = std::min(static_cast<int>(level), STOPS - 2);
+                const float t = level - k;
+                float noise[3];
+                for (int c = 0; c < 3; ++c) {
+                    const float sigma = sigma_[c][k] + t * (sigma_[c][k + 1] - sigma_[c][k]);
+                    // Each reads the tile from a place of its own.
+                    const int u = (originX + x + c * 191) & (TILE - 1);
+                    const int v = (originY + y + c * 317) & (TILE - 1);
+                    noise[c] = lost * sigma * grain[static_cast<size_t>(v) * TILE + u];
+                }
+                const float even = noise[0] - noise[2] / 3.f;
+                const float delta[3] = {even + 0.5f * noise[1], even + noise[2], even - 0.5f * noise[1]};
+                for (int c = 0; c < 3; ++c) {
+                    // Never through black, which would lift the average.
+                    rows[c][x] += std::max(delta[c], -0.5f * std::max(rows[c][x], 0.f));
+                }
+            }
+        }
+    }
+
+private:
+    static constexpr int STOPS = 18;
+    static constexpr int TILE = 512;
+
+    // Stops above 2^-14 of white.
+    static float stopOf(float level)
+    {
+        return rtengine::LIM(1.4426950f * xlogf(std::max(level, 1.f)) - 2.f, 0.f, STOPS - 1.f);
+    }
+
+    // Unit noise as fine as a demosaiced picture's, wrapping at the edges.
+    struct Tile {
+        std::vector<float> value;
+        float detail; // what the measurement above reads on it
+    };
+    static const Tile &tile()
+    {
+        static const Tile result = [] {
+            constexpr int mask = TILE - 1;
+            std::vector<float> white(TILE * TILE);
+            std::mt19937 random(20261221);
+            for (float &w : white) {
+                // Close to a normal distribution, and the same on every platform.
+                float sum = 0.f;
+                for (int i = 0; i < 6; ++i) {
+                    sum += static_cast<float>(random() >> 8) / 16777216.f;
+                }
+                w = sum - 3.f;
+            }
+            const auto smooth = [](const std::vector<float> &from, int across, int down) {
+                std::vector<float> to(from.size());
+                for (int y = 0; y < TILE; ++y) {
+                    for (int x = 0; x < TILE; ++x) {
+                        to[y * TILE + x] = from[y * TILE + x]
+                            + 0.15f * (from[((y - down) & mask) * TILE + ((x - across) & mask)]
+                                      + from[((y + down) & mask) * TILE + ((x + across) & mask)]);
+                    }
+                }
+                return to;
+            };
+            Tile t;
+            t.value = smooth(smooth(white, 1, 0), 0, 1);
+            double energy = 0.0;
+            for (float v : t.value) {
+                energy += static_cast<double>(v) * v;
+            }
+            const float scale = static_cast<float>(1.0 / std::sqrt(energy / t.value.size()));
+            for (float &v : t.value) {
+                v *= scale;
+            }
+            energy = 0.0;
+            for (int y = 0; y < TILE; ++y) {
+                for (int x = 0; x < TILE; ++x) {
+                    const auto at = [&](int dx, int dy) { return t.value[((y + dy) & mask) * TILE + ((x + dx) & mask)]; };
+                    const double detail = at(0, 0) - 0.25f * (at(-1, 0) + at(1, 0) + at(0, -1) + at(0, 1));
+                    energy += detail * detail;
+                }
+            }
+            t.detail = static_cast<float>(std::sqrt(energy / t.value.size()));
+            return t;
+        }();
+        return result;
+    }
+
+    float sigma_[3][STOPS] = {};
+    bool any_[3] = {};
+};
+
 bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams &params, double expcomp,
                    int fw, int fh, int originX, int originY, double scale, const PartnerDepth *depth,
                    bool& provisional, const std::function<bool()>& superseded,
@@ -2522,11 +2729,18 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
 
     // Keep the signed focus field at crop resolution. Bound only the
     // multi-layer compositor, in scene-linear light, during fit-view edits.
+    const SensorNoise noise(*src); // before `dst`, which may be the same picture, is written
+    const int noiseX = static_cast<int>(originX / s);
+    const int noiseY = static_cast<int>(originY / s);
     const int step = provisional ? std::min(6, int(std::ceil(std::sqrt(double(W) * H / 320000.0)))) : 1;
     provisional = step > 1;
     if (!provisional) {
-        return compositeDepth(src, dst, params, traits, fullW, fullH, originX, originY, s,
-                              coc, nearest, farthest, superseded, nullptr, nullptr, &contours);
+        if (!compositeDepth(src, dst, params, traits, fullW, fullH, originX, originY, s,
+                            coc, nearest, farthest, superseded, nullptr, nullptr, &contours)) {
+            return false;
+        }
+        noise.apply(*dst, coc, noiseX, noiseY);
+        return true;
     }
     const int w = (W + step - 1) / step, h = (H + step - 1) / step;
     Imagefloat small(w, h), blurred(w, h);
@@ -2631,6 +2845,7 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
     };
     applyFocusContours(contours, channel);
     featherFocusRamps(contours, channel);
+    noise.apply(*dst, coc, noiseX, noiseY);
     return true;
 }
 
