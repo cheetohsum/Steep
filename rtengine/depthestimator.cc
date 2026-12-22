@@ -3,7 +3,7 @@
 #include "imagefloat.h"
 #include "iccstore.h"
 #include "color.h"
-#include "guidedfilter.h"
+#include "boxblur.h"
 #include "array2D.h"
 #include <algorithm>
 #include <array>
@@ -310,62 +310,49 @@ std::unique_ptr<Imagefloat> DepthEstimator::detailedDepth(const Imagefloat &src,
         }
 
     const auto tilesDone = edittrace::nowUs();
-    // The tiles add detail only: their fine structure on top of the whole
-    // frame's layout. A tile's fit is good but not exact, and its own
-    // large-scale shape would shift whole walls against the next tile's.
-    array2D<float> tiles(W, H), coarse(W, H), joined(W, H), guide(W, H), snapped(W, H);
+    // The tiles bring the outlines, the whole frame the distances. A tile's fit
+    // is good but not exact, and its own large-scale shape would shift whole
+    // walls against the next tile's. So in every neighbourhood the tiles are
+    // scaled and shifted to the frame's distances: a step stays where the tile
+    // has it, with a level surface on both sides. Adding the tiles' fine
+    // structure to the frame's instead counts each step twice, which pulls the
+    // rim of everything towards the camera and pushes what is behind it away.
+    array2D<float> tiles(W, H), layout(W, H), gain(W, H), offset(W, H), product(W, H), square(W, H);
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
-            const float b = sampleGrid(B, bw, bh, (x + .5f) * bw / W - .5f, (y + .5f) * bh / H - .5f);
-            tiles[y][x] = wsum[y * W + x] > 0 ? float(acc[y * W + x] / wsum[y * W + x]) : b;
+            layout[y][x] = sampleGrid(B, bw, bh, (x + .5f) * bw / W - .5f, (y + .5f) * bh / H - .5f);
+            tiles[y][x] = wsum[y * W + x] > 0 ? float(acc[y * W + x] / wsum[y * W + x]) : layout[y][x];
         }
-    coarse = tiles;
-    {
-        // box blur over a sixtieth of the frame: what counts as layout
-        const int r = std::max(2, W / 60);
-        std::vector<float> row(std::max(W, H));
-        for (int pass = 0; pass < 2; ++pass) {
-            for (int y = 0; y < H; ++y) {
-                double sum = 0; int n = 0;
-                for (int x = -r; x <= r; ++x) if (x >= 0 && x < W) { sum += coarse[y][x]; ++n; }
-                for (int x = 0; x < W; ++x) {
-                    row[x] = float(sum / n);
-                    if (x - r >= 0) { sum -= coarse[y][x - r]; --n; }
-                    if (x + r + 1 < W) { sum += coarse[y][x + r + 1]; ++n; }
-                }
-                for (int x = 0; x < W; ++x) coarse[y][x] = row[x];
-            }
-            for (int x = 0; x < W; ++x) {
-                double sum = 0; int n = 0;
-                for (int y = -r; y <= r; ++y) if (y >= 0 && y < H) { sum += coarse[y][x]; ++n; }
-                for (int y = 0; y < H; ++y) {
-                    row[y] = float(sum / n);
-                    if (y - r >= 0) { sum -= coarse[y - r][x]; --n; }
-                    if (y + r + 1 < H) { sum += coarse[y + r + 1][x]; ++n; }
-                }
-                for (int y = 0; y < H; ++y) coarse[y][x] = row[y];
-            }
-        }
-    }
-    const auto matrix = ICCStore::getInstance()->workingSpaceMatrix(workingProfile);
-    const auto columns = depthSpans(0, sw, W);
-    const auto rows = depthSpans(0, sh, H);
+    const int reach = std::max(3, std::max(W, H) / 100);
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
-            const float b = sampleGrid(B, bw, bh, (x + .5f) * bw / W - .5f, (y + .5f) * bh / H - .5f);
-            joined[y][x] = b + (tiles[y][x] - coarse[y][x]);
-            const auto linear = depthRGB(src, columns[x], rows[y]);
-            float X, Y, Z;
-            Color::rgbxyz(linear[0], linear[1], linear[2], X, Y, Z, matrix);
-            guide[y][x] = std::sqrt(std::max(0.f, std::min(1.f, Y / 65535.f)));
+            product[y][x] = tiles[y][x] * layout[y][x];
+            square[y][x] = tiles[y][x] * tiles[y][x];
         }
-    // snapped to the picture's own edges within a few pixels
-    guidedFilter(guide, joined, snapped, std::max(2, W / 400), 1e-4f, false, 1);
+    const auto mean = [&](array2D<float>& from, array2D<float>& to) {
+        boxblur(static_cast<float**>(from), static_cast<float**>(to), reach, W, H, false);
+    };
+    mean(tiles, gain);
+    mean(layout, offset);
+    mean(product, product);
+    mean(square, square);
+    for (int y = 0; y < H; ++y)
+        for (int x = 0; x < W; ++x) {
+            const float t = gain[y][x], l = offset[y][x];
+            constexpr float flat = 1e-4f;
+            // Never under half the tile's own steps: what the whole frame is
+            // too coarse to see, a twig against the sky, is still there.
+            const float a = std::max(.5f, std::min(3.f, (product[y][x] - t * l + flat) / (square[y][x] - t * t + flat)));
+            gain[y][x] = a;
+            offset[y][x] = l - a * t;
+        }
+    mean(gain, gain);
+    mean(offset, offset);
 
     auto map = std::unique_ptr<Imagefloat>(new Imagefloat(W, H));
     for (int y = 0; y < H; ++y)
         for (int x = 0; x < W; ++x) {
-            const float v = 65535.f * std::max(0.f, std::min(1.f, snapped[y][x]));
+            const float v = 65535.f * std::max(0.f, std::min(1.f, gain[y][x] * tiles[y][x] + offset[y][x]));
             map->r(y, x) = map->g(y, x) = map->b(y, x) = v;
         }
     edittrace::logf("[depth] base=%.1fms tiles=%.1fms finish=%.1fms",

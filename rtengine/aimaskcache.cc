@@ -557,6 +557,9 @@ constexpr char DISK_MAGIC[4] = {'S', 'A', 'I', 'M'};
 // Version 4 has independent blocks, with one shared depth plane. The
 // version is part of the filename, so stale entries are cache misses.
 constexpr std::uint32_t DISK_VERSION = steep::maskstorage::version;
+// What a file holds. A distance map stored before its tiles were joined
+// correctly (OLD_DEPTH) is read past and estimated again.
+constexpr std::uint32_t DISK_SUBJECT = 1, DISK_OLD_DEPTH = 2, DISK_DEPTH = 4;
 
 std::string diskCachePath(const std::string& imageId, std::uint64_t inputKey, const std::string& workingProfile,
                           int width, int height, int fullW, int fullH)
@@ -601,17 +604,18 @@ bool loadMapsFromDisk(const std::string& path, int width, int height,
             || std::fread(header, sizeof(header[0]), 5, file.get()) != 5
             || header[0] != DISK_VERSION || header[1] != static_cast<unsigned>(width)
             || header[2] != static_cast<unsigned>(height)
-            || header[3] != static_cast<unsigned>(AISegClass::TOTAL_CLASSES) || header[4] > 3) {
+            || header[3] != static_cast<unsigned>(AISegClass::TOTAL_CLASSES) || header[4] > 7) {
         return false;
     }
-    const bool depth = (header[4] & 2) != 0;
+    const bool depth = (header[4] & DISK_DEPTH) != 0;
+    const bool storedDepth = depth || (header[4] & DISK_OLD_DEPTH) != 0;
     std::vector<array2D<float>> decoded;
     decoded.reserve(header[3]);
     std::vector<unsigned char> bytes(std::size_t(width) * height * 2);
     std::vector<unsigned char> packed(compressBound(bytes.size()));
     for (unsigned c = 0; c < header[3]; ++c) {
         decoded.emplace_back(width, height);
-        if (isDepthClass(c) && !depth) {
+        if (isDepthClass(c) && !storedDepth) {
             decoded.back().fill(0.f);
             continue;
         }
@@ -632,8 +636,11 @@ bool loadMapsFromDisk(const std::string& path, int width, int height,
         for (int y = 0; y < height; ++y) {
             aimaskcodec::unpack(bytes.data() + std::size_t(y) * width * 2, width, decoded.back()[y]);
         }
+        if (isDepthClass(c) && !depth) {
+            decoded.back().fill(0.f);
+        }
     }
-    usedSubjectModel = (header[4] & 1) != 0;
+    usedSubjectModel = (header[4] & DISK_SUBJECT) != 0;
     depthReady = depth;
     maps.swap(decoded);
     file.reset();
@@ -662,7 +669,7 @@ void saveMapsToDisk(const std::string& path, const std::vector<array2D<float>>& 
             if (!f) {
                 return false;
             }
-            const std::uint32_t flags = (usedSubjectModel ? 1u : 0u) | (depthReady ? 2u : 0u);
+            const std::uint32_t flags = (usedSubjectModel ? DISK_SUBJECT : 0u) | (depthReady ? DISK_DEPTH : 0u);
             const std::uint32_t header[5] = {DISK_VERSION, static_cast<unsigned>(width), static_cast<unsigned>(height),
                                              static_cast<unsigned>(maps.size()), flags};
             bool ok = std::fwrite(DISK_MAGIC, 1, 4, f) == 4 && std::fwrite(header, sizeof(header[0]), 5, f) == 5;
