@@ -2239,7 +2239,7 @@ void CropWindow::expose (Cairo::RefPtr<Cairo::Context> cr)
             }
 
             auto* guide = RetouchView::get(iarea);
-            if (guide && guide->radius > 0 && !solidCropOverlay_) {
+            if (guide && guide->radius > 0) {
                 const auto origin = windowPos + imgAreaPos + imgPos;
                 const auto pos = cropHandler.getPosition();
                 const double device = RTScalable::getScaleForWidget(iarea);
@@ -2268,14 +2268,23 @@ void CropWindow::expose (Cairo::RefPtr<Cairo::Context> cr)
                 cr->stroke();
                 cr->restore();
             }
-            if (iarea->maskDisplay && !solidCropOverlay_) {
+            if (iarea->maskDisplay) {
                 const auto origin = windowPos + imgAreaPos + imgPos;
                 const auto pos = cropHandler.getPosition();
                 const double device = RTScalable::getScaleForWidget(iarea);
+                cr->save();
+                if (solidCropOverlay_ && cropHandler.cropParams->enabled) {
+                    // Only the cropped picture shows outside the Crop pane.
+                    const double scale = zoomSteps[cropZoom].zoom / device;
+                    cr->rectangle(origin.x + (cropParams.x - pos.x) * scale, origin.y + (cropParams.y - pos.y) * scale,
+                                  cropParams.w * scale, cropParams.h * scale);
+                    cr->clip();
+                }
                 iarea->maskDisplay->paint(cr, origin.x, origin.y,
                     std::min<double>(imgSize.width / device, imgAreaSize.width - imgPos.x),
                     std::min<double>(imgSize.height / device, imgAreaSize.height - imgPos.y),
                     pos.x, pos.y, zoomSteps[cropZoom].zoom / device);
+                cr->restore();
             }
 
             if (cropHandler.cropParams->enabled && !solidCropOverlay_) {
