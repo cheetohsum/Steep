@@ -16,6 +16,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "float4.h"
 #include "improcfun.h"
 #include "lenspreview.h"
 #include "array2D.h"
@@ -709,6 +710,9 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
     const int zonesX = zoned ? kZonesX : 1;
     const int zonesY = zoned ? kZonesY : 1;
     std::vector<std::vector<LensTap>> kernels(static_cast<size_t>(zonesX) * zonesY);
+    // The same, laid out for the gather: the weights of a cell's first four
+    // channels tap by tap, and where each tap's cell is.
+    std::vector<std::vector<float>> weights(kernels.size());
     std::vector<std::vector<std::ptrdiff_t>> offsets(kernels.size());
     const double halfDiagonal = 0.5 * std::sqrt(f.fullW * f.fullW + f.fullH * f.fullH);
     const lenscharacter::Traits plain;
@@ -730,14 +734,26 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
 
     for (int zy = 0; zy < zonesY; ++zy) {
         for (int zx = 0; zx < zonesX; ++zx) {
-            auto &taps = kernels[static_cast<size_t>(zy) * zonesX + zx];
-            auto &offs = offsets[static_cast<size_t>(zy) * zonesX + zx];
-            offs.reserve(taps.size());
-
-            for (const auto &t : taps) {
-                offs.push_back((static_cast<std::ptrdiff_t>(t.dy) * sw + t.dx) * 6);
+            for (const auto &t : kernels[static_cast<size_t>(zy) * zonesX + zx]) {
                 extent = std::max(extent, std::max(std::abs(t.dx), std::abs(t.dy)));
             }
+        }
+    }
+
+    // Eight values a cell: weighted RGB, photometric weight, pupil coverage,
+    // membership and 1 for a cell of the picture. The rest is an empty margin
+    // as wide as the disc, which keeps the gather free of bounds: outside the
+    // buffer contributes nothing, and the means renormalise over what is there.
+    constexpr int kCell = 8;
+    const std::ptrdiff_t gridStride = (static_cast<std::ptrdiff_t>(sw) + 2 * extent) * kCell;
+
+    for (size_t zone = 0; zone < kernels.size(); ++zone) {
+        offsets[zone].reserve(kernels[zone].size());
+        weights[zone].reserve(kernels[zone].size() * 4);
+
+        for (const auto &t : kernels[zone]) {
+            offsets[zone].push_back(t.dy * gridStride + t.dx * kCell);
+            weights[zone].insert(weights[zone].end(), {t.wc, t.w, t.wc, t.w});
         }
     }
 
@@ -784,6 +800,19 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
         }
     }
 
+    // Where each column of the picture reads the reduced grid.
+    struct Between {
+        int c0;
+        int c1;
+        float t;
+    };
+    std::vector<Between> gridColumn(factor > 1 ? W : 0);
+    for (int x = 0; x < static_cast<int>(gridColumn.size()); ++x) {
+        const float u = std::max(0.f, std::min(static_cast<float>(sw - 1), (x + 0.5f) * (1.f / factor) - 0.5f));
+        const int c0 = static_cast<int>(u);
+        gridColumn[x] = {c0 * 4, std::min(c0 + 1, sw - 1) * 4, u - c0};
+    }
+
     const float invGap = 1.f / std::max(6.f, radius);
     const float rampBelow = layer.first ? 0.f : 1.f / std::max(1e-6f, layer.centre - layer.below);
     const float rampAbove = layer.last ? 0.f : 1.f / std::max(1e-6f, layer.above - layer.centre);
@@ -815,6 +844,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
     {
         std::vector<float> grid;
         std::vector<float> blurred;
+        std::vector<char> filled;
 
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic, 1)
@@ -834,8 +864,12 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                 }
             }
 
-            // Cells: weighted RGB, photometric weight, pupil coverage and membership.
-            grid.assign(static_cast<size_t>(g1 - g0) * sw * 6, 0.f);
+            // The cells, from row b0 - extent.
+            const int gridTop = b0 - extent;
+            grid.assign((static_cast<size_t>(gatherEnd - b0) + 2 * extent) * gridStride, 0.f);
+            const auto cellAt = [&grid, gridTop, gridStride, extent](int gy, int gx) {
+                return &grid[(gy - gridTop) * gridStride + static_cast<std::ptrdiff_t>(gx + extent) * kCell];
+            };
             bool any = false;
 
             for (int gy = g0; gy < g1; ++gy) {
@@ -919,8 +953,10 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                         }
                     }
 
+                    float *cell = cellAt(gy, gx);
+                    cell[6] = 1.f;
+
                     if (cover > 0.f) {
-                        float *cell = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 6];
                         const float invArea = 1.f / ((y1 - y0) * (x1 - x0));
                         cell[0] = sx * invArea;
                         cell[1] = sy * invArea;
@@ -940,15 +976,16 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
             // Gather: premultiplied R, G, B and the cover.
             blurred.assign(static_cast<size_t>(gatherEnd - b0) * sw * 4, 0.f);
 
+            filled.assign(gatherEnd - b0, 0);
+
             for (int gy = b0; gy < gatherEnd; ++gy) {
-                const bool rowInside = gy - extent >= 0 && gy + extent < sh;
                 const ZoneBlend &zr = zoneOfRow[gy];
 
                 for (int gx = 0; gx < sw; ++gx) {
                     const ZoneBlend &zc = zoneOfColumn[gx];
-                    const float *centre = &grid[(static_cast<size_t>(gy - g0) * sw + gx) * 6];
-                    const bool inside = rowInside && gx >= extent && gx < sw - extent;
-                    float ax = 0.f, ay = 0.f, az = 0.f, aw = 0.f, am = 0.f, visible = 0.f, tw = 0.f;
+                    const float *const centre = cellAt(gy, gx);
+                    Float4 light;    // R, G, B and weight
+                    Float4 presence; // coverage, membership and the kernel's own weight
 
                     const auto gatherZone = [&](int zoneY, int zoneX, float weight) {
                         if (weight <= 0.f) {
@@ -956,59 +993,48 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                         }
 
                         const size_t zone = static_cast<size_t>(zoneY) * zonesX + zoneX;
-                        const auto &taps = kernels[zone];
-                        float bx = 0.f, by = 0.f, bz = 0.f, bw = 0.f, bm = 0.f, bv = 0.f, bt = 0.f;
+                        const std::ptrdiff_t *const offs = offsets[zone].data();
+                        const float *const w = weights[zone].data();
+                        const size_t count = offsets[zone].size();
+                        // Four running sums, so that no addition waits for
+                        // the one before it.
+                        Float4 sum[4];
+                        Float4 seen[4];
+                        size_t i = 0;
 
-                        if (inside) {
-                            const auto &offs = offsets[zone];
-
-                            for (size_t i = 0; i < taps.size(); ++i) {
-                                const float *p = centre + offs[i];
-                                const float w = taps[i].w;
-                                const float wc = taps[i].wc;
-                                bx += wc * p[0];
-                                by += w * p[1];
-                                bz += wc * p[2];
-                                bw += w * p[3];
-                                bm += w * p[4];
-                                bv += w * p[5];
-                                bt += w;
-                            }
-                        } else {
-                            // Outside the buffer contributes nothing; the means
-                            // renormalise over what is there.
-                            for (const auto &t : taps) {
-                                const int xx = gx + t.dx;
-                                const int yy = gy + t.dy;
-
-                                if (xx < 0 || yy < 0 || xx >= sw || yy >= sh) {
-                                    continue;
-                                }
-
-                                const float *p = &grid[(static_cast<size_t>(yy - g0) * sw + xx) * 6];
-                                bx += t.wc * p[0];
-                                by += t.w * p[1];
-                                bz += t.wc * p[2];
-                                bw += t.w * p[3];
-                                bm += t.w * p[4];
-                                bv += t.w * p[5];
-                                bt += t.w;
+                        for (; i + 4 <= count; i += 4) {
+                            for (int k = 0; k < 4; ++k) {
+                                const float *const p = centre + offs[i + k];
+                                const Float4 tap = Float4::load(w + (i + k) * 4);
+                                sum[k] = sum[k] + tap * Float4::load(p);
+                                seen[k] = seen[k] + tap.spread<1>() * Float4::load(p + 4);
                             }
                         }
 
-                        ax += weight * bx;
-                        ay += weight * by;
-                        az += weight * bz;
-                        aw += weight * bw;
-                        am += weight * bm;
-                        visible += weight * bv;
-                        tw += weight * bt;
+                        for (; i < count; ++i) {
+                            const float *const p = centre + offs[i];
+                            const Float4 tap = Float4::load(w + i * 4);
+                            sum[0] = sum[0] + tap * Float4::load(p);
+                            seen[0] = seen[0] + tap.spread<1>() * Float4::load(p + 4);
+                        }
+
+                        light = light + Float4(weight) * ((sum[0] + sum[1]) + (sum[2] + sum[3]));
+                        presence = presence + Float4(weight) * ((seen[0] + seen[1]) + (seen[2] + seen[3]));
                     };
 
                     gatherZone(zr.z0, zc.z0, (1.f - zr.t) * (1.f - zc.t));
                     gatherZone(zr.z0, zc.z1, (1.f - zr.t) * zc.t);
                     gatherZone(zr.z1, zc.z0, zr.t * (1.f - zc.t));
                     gatherZone(zr.z1, zc.z1, zr.t * zc.t);
+
+                    float a[4];
+                    float seen[4];
+                    light.store(a);
+                    presence.store(seen);
+                    const float aw = a[3];
+                    const float am = seen[0];
+                    const float visible = seen[1];
+                    const float tw = seen[2];
 
                     // No pixel of the layer within reach: nothing to show
                     // here, whatever the layer would cover.
@@ -1031,10 +1057,11 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                     const float cover = measured / tw + (opacity - measured / tw)
                         * support * support * (3.f - 2.f * support);
                     float *o = &blurred[(static_cast<size_t>(gy - b0) * sw + gx) * 4];
-                    o[0] = cover * ax / aw;
-                    o[1] = cover * ay / aw;
-                    o[2] = cover * az / aw;
+                    o[0] = cover * a[0] / aw;
+                    o[1] = cover * a[1] / aw;
+                    o[2] = cover * a[2] / aw;
                     o[3] = cover;
+                    filled[gy - b0] = 1;
                 }
             }
 
@@ -1048,26 +1075,30 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                 const int r0 = std::max(b0, std::min(gatherEnd - 1, static_cast<int>(v)));
                 const int r1 = std::min(r0 + 1, gatherEnd - 1);
                 const float fv = rtengine::LIM01(v - r0);
+
+                if (!filled[r0 - b0] && !filled[r1 - b0]) {
+                    continue;
+                }
+
                 const float *row0 = &blurred[static_cast<size_t>(r0 - b0) * sw * 4];
                 const float *row1 = &blurred[static_cast<size_t>(r1 - b0) * sw * 4];
+                const Float4 down(fv);
                 float *o = f.out + static_cast<size_t>(y) * W * 3;
 
                 for (int x = 0; x < W; ++x, o += 3) {
-                    const float u = std::max(0.f, std::min(static_cast<float>(sw - 1), (x + 0.5f) * invFactor - 0.5f));
-                    const int c0 = static_cast<int>(u);
-                    const int c1 = std::min(c0 + 1, sw - 1);
-                    const float fu = u - c0;
-                    const float *p00 = row0 + static_cast<size_t>(c0) * 4;
-                    const float *p01 = row0 + static_cast<size_t>(c1) * 4;
-                    const float *p10 = row1 + static_cast<size_t>(c0) * 4;
-                    const float *p11 = row1 + static_cast<size_t>(c1) * 4;
-                    float px[4];
+                    Float4 value;
 
-                    for (int c = 0; c < 4; ++c) {
-                        const float top = p00[c] + fu * (p01[c] - p00[c]);
-                        const float bottom = p10[c] + fu * (p11[c] - p10[c]);
-                        px[c] = top + fv * (bottom - top);
+                    if (factor == 1) {
+                        value = Float4::load(row0 + static_cast<size_t>(x) * 4);
+                    } else {
+                        const Between &c = gridColumn[x];
+                        const Float4 along(c.t);
+                        value = Float4::mix(Float4::mix(Float4::load(row0 + c.c0), Float4::load(row0 + c.c1), along),
+                                            Float4::mix(Float4::load(row1 + c.c0), Float4::load(row1 + c.c1), along), down);
                     }
+
+                    float px[4];
+                    value.store(px);
 
                     if (px[3] <= 1e-5f) {
                         continue;
@@ -1079,7 +1110,7 @@ void compositeLayer(const LayerFrame &f, const BlurLayer &layer, bool whole)
                     o[2] = o[2] * keep + px[2];
                     if (f.front && !whole && !back) {
                         float *front = f.front + (size_t(y) * W + x) * 4;
-                        for (int c = 0; c < 4; ++c) front[c] = front[c] * keep + px[c];
+                        (Float4::load(front) * Float4(keep) + value).store(front);
                     }
                 }
             }

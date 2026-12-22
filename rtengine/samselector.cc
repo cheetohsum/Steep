@@ -253,29 +253,53 @@ array2D<float> refineSelection(const Imagefloat& src, const std::vector<float>& 
     const int w = src.getWidth(), h = src.getHeight();
     array2D<float> seed(w, h), guide(w, h), refined(w, h), mask(w, h);
     const auto mat = ICCStore::getInstance()->workingSpaceMatrix("ProPhoto");
-    for (int y = 0; y < h; ++y)
+    struct Position {
+        int first, second;
+        double fraction;
+    };
+    const auto position = [size](int at, int length) {
+        const double p = std::max(0., std::min(double(size - 1), (at + .5) * size / length - .5));
+        const int first = p;
+        return Position{first, std::min(size - 1, first + 1), p - first};
+    };
+    // composite::ease with shape 1, short of its pow().
+    const auto ease = [](float t) {
+        t = composite::unit(t);
+        return t * t * (3.f - 2.f * t);
+    };
+    std::vector<Position> columns(w);
+    for (int x = 0; x < w; ++x) columns[x] = position(x, w);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < h; ++y) {
+        const Position row = position(y, h);
+        const float* const upper = &logits[row.first * size];
+        const float* const lower = &logits[row.second * size];
         for (int x = 0; x < w; ++x) {
-            const double px = std::max(0., std::min(double(size - 1), (x + .5) * size / w - .5));
-            const double py = std::max(0., std::min(double(size - 1), (y + .5) * size / h - .5));
-            const int ix = px, iy = py, x1 = std::min(size - 1, ix + 1), y1 = std::min(size - 1, iy + 1);
+            const Position& column = columns[x];
             const float value =
-                (logits[iy * size + ix] * (1 - (px - ix)) + logits[iy * size + x1] * (px - ix)) * (1 - (py - iy)) +
-                (logits[y1 * size + ix] * (1 - (px - ix)) + logits[y1 * size + x1] * (px - ix)) * (py - iy);
-            seed[y][x] = composite::ease(.5f + value * .25f, 1);
+                (upper[column.first] * (1 - column.fraction) + upper[column.second] * column.fraction) * (1 - row.fraction) +
+                (lower[column.first] * (1 - column.fraction) + lower[column.second] * column.fraction) * row.fraction;
+            seed[y][x] = ease(.5f + value * .25f);
             float X, Y, Z;
             Color::rgbxyz(src.r(y, x), src.g(y, x), src.b(y, x), X, Y, Z, mat);
             guide[y][x] = std::sqrt(composite::unit(Y / 65535.f));
         }
+    }
     if (std::min(w, h) >= 8) {
         const int radius = std::max(2, std::min(24, int(std::ceil(double(std::max(w, h)) / size))));
-        guidedFilter(guide, seed, refined, radius, .0001f, false, 1);
+        guidedFilter(guide, seed, refined, radius, .0001f, true, 1);
     } else {
         refined = seed;
     }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
     for (int y = 0; y < h; ++y)
         for (int x = 0; x < w; ++x)
             mask[y][x] = seed[y][x] == 0 || seed[y][x] == 1 ? seed[y][x]
-                                                              : composite::ease((refined[y][x] - .08f) / .84f, 1);
+                                                              : ease((refined[y][x] - .08f) / .84f);
     return mask;
 }
 

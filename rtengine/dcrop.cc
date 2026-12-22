@@ -2303,8 +2303,20 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             if (!needsinitupdate && params.filmPresets.enabled && superseded) {
                 filmLabContext.superseded = superseded;
             }
-            if (!filmLabContext.superseded || !superseded()) {
-                parent->ipf.filmPresets(labnCrop, params.filmPresets, filmLabContext);
+            // An edit to what follows the film leaves its picture as it was.
+            // The second such pass in a row keeps a copy for the next ones.
+            const bool sameFilm = effectsReplay && params.filmPresets.enabled && filmCropParams_ == params.filmPresets;
+            const bool keptFilm = sameFilm && filmCrop_ && filmCrop_->W == labnCrop->W && filmCrop_->H == labnCrop->H
+                && !(settledPass && filmCropDegraded_);
+            if (keptFilm) {
+                labnCrop->CopyFrom(filmCrop_.get());
+                filmLabContext.reducedOptics = filmCropDegraded_;
+            } else {
+                filmCrop_.reset();
+                filmCropParams_.enabled = false;
+                if (!filmLabContext.superseded || !superseded()) {
+                    parent->ipf.filmPresets(labnCrop, params.filmPresets, filmLabContext);
+                }
             }
             if (filmLabContext.superseded && superseded()) {
                 noteSkippedUpdate(LUMINANCECURVE);
@@ -2312,6 +2324,14 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
                 return;
             }
             filmOpticsDegraded = filmLabContext.reducedOptics;
+            if (!keptFilm && params.filmPresets.enabled) {
+                if (sameFilm) {
+                    filmCrop_.reset(new LabImage(labnCrop->W, labnCrop->H));
+                    filmCrop_->CopyFrom(labnCrop);
+                    filmCropDegraded_ = filmLabContext.reducedOptics;
+                }
+                filmCropParams_ = params.filmPresets;
+            }
         }
         traceStage("detail-film-lab");
         parent->ipf.softLight(labnCrop, params.softlight);

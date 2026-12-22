@@ -22,30 +22,13 @@
 #include <sstream>
 
 #include "array2D.h"
+#include "segmentfield.h"
 
 namespace rtengine
 {
 
 namespace
 {
-
-// Distance from a point to a segment, the shape a brush actually leaves: a
-// stroke is a chain of these, not a string of separate discs.
-float distanceToSegment(float px, float py, float ax, float ay, float bx, float by)
-{
-    const float vx = bx - ax;
-    const float vy = by - ay;
-    const float len2 = vx * vx + vy * vy;
-    float t = 0.f;
-
-    if (len2 > 1e-12f) {
-        t = std::min(std::max(((px - ax) * vx + (py - ay) * vy) / len2, 0.f), 1.f);
-    }
-
-    const float dx = px - (ax + t * vx);
-    const float dy = py - (ay + t * vy);
-    return std::sqrt(dx * dx + dy * dy);
-}
 
 // Brush profile: 1 at the centre, 0 at the rim, with `hardness` deciding how
 // much of the radius stays at full strength before the smoothstep falls away.
@@ -279,47 +262,63 @@ void applyLasso(const MaskStroke& stroke, array2D<float>& mask, int width, int h
         return;
     }
 
+    const SegmentField outline(px, py, true, std::max(rim, 0.f), y0, y1);
+
 #ifdef _OPENMP
-    #pragma omp parallel for if(multiThread)
+    #pragma omp parallel if(multiThread)
 #endif
-    for (int y = y0; y <= y1; ++y) {
-        for (int x = x0; x <= x1; ++x) {
-            const float fx = x + 0.5f;
+    {
+        std::vector<float> distance(x1 - x0 + 4);
+        std::vector<float> crossings;
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 16)
+#endif
+        for (int y = y0; y <= y1; ++y) {
             const float fy = y + 0.5f;
-            bool inside = false;
+            crossings.clear();
 
             for (size_t i = 0, j = n - 1; i < n; j = i++) {
-                if ((py[i] > fy) != (py[j] > fy)
-                        && fx < (px[j] - px[i]) * (fy - py[i]) / (py[j] - py[i]) + px[i]) {
-                    inside = !inside;
+                if ((py[i] > fy) != (py[j] > fy)) {
+                    crossings.push_back((px[j] - px[i]) * (fy - py[i]) / (py[j] - py[i]) + px[i]);
                 }
             }
 
-            float weight = inside ? 1.f : 0.f;
+            std::sort(crossings.begin(), crossings.end());
 
-            if (!inside && rim > 0.f) {
-                float nearest = rim;
+            if (rim > 0.f) {
+                outline.row(y, x0, x1, distance.data());
+            }
 
-                for (size_t i = 0, j = n - 1; i < n; j = i++) {
-                    nearest = std::min(nearest, distanceToSegment(fx, fy, px[j], py[j], px[i], py[i]));
+            float* const values = mask[y - originY];
+            size_t passed = 0;
+
+            for (int x = x0; x <= x1; ++x) {
+                // Inside with an odd number of crossings still to the right.
+                while (passed < crossings.size() && !(x + 0.5f < crossings[passed])) {
+                    ++passed;
                 }
 
-                weight = nearest < rim ? 1.f - nearest / rim : 0.f;
-                weight *= weight * (3.f - 2.f * weight);
-            }
+                const bool inside = (crossings.size() - passed) % 2;
+                float weight = inside ? 1.f : 0.f;
 
-            weight *= strength;
+                if (!inside && rim > 0.f) {
+                    weight = distance[x - x0] < rim ? 1.f - distance[x - x0] / rim : 0.f;
+                    weight *= weight * (3.f - 2.f * weight);
+                }
 
-            if (weight <= 0.f) {
-                continue;
-            }
+                weight *= strength;
 
-            float& value = mask[y - originY][x - originX];
+                if (weight <= 0.f) {
+                    continue;
+                }
 
-            if (stroke.add) {
-                value = std::max(value, weight);
-            } else {
-                value = std::min(value, 1.f - weight);
+                float& value = values[x - originX];
+
+                if (stroke.add) {
+                    value = std::max(value, weight);
+                } else {
+                    value = std::min(value, 1.f - weight);
+                }
             }
         }
     }
@@ -385,42 +384,34 @@ void MaskPaint::applyRegion(array2D<float>& mask, int width, int height,
             continue;
         }
 
-        const size_t segments = px.size() > 1 ? px.size() - 1 : 1;
+        const SegmentField line(px, py, false, radius, y0, y1);
 
 #ifdef _OPENMP
-        #pragma omp parallel for if(multiThread)
+        #pragma omp parallel if(multiThread)
 #endif
-        for (int y = y0; y <= y1; ++y) {
-            for (int x = x0; x <= x1; ++x) {
-                const float fx = x + 0.5f;
-                const float fy = y + 0.5f;
-                float nearest = radius;
+        {
+            std::vector<float> distance(x1 - x0 + 4);
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 16)
+#endif
+            for (int y = y0; y <= y1; ++y) {
+                line.row(y, x0, x1, distance.data());
+                float* const values = mask[y - originY];
 
-                for (size_t seg = 0; seg < segments; ++seg) {
-                    const size_t next = px.size() > 1 ? seg + 1 : seg;
-                    const float d = distanceToSegment(fx, fy, px[seg], py[seg], px[next], py[next]);
+                for (int x = x0; x <= x1; ++x) {
+                    const float weight = strength * brushFalloff(distance[x - x0], radius, hardness);
 
-                    if (d < nearest) {
-                        nearest = d;
-
-                        if (nearest == 0.f) {
-                            break;
-                        }
+                    if (weight <= 0.f) {
+                        continue;
                     }
-                }
 
-                const float weight = strength * brushFalloff(nearest, radius, hardness);
+                    float& value = values[x - originX];
 
-                if (weight <= 0.f) {
-                    continue;
-                }
-
-                float& value = mask[y - originY][x - originX];
-
-                if (stroke.add) {
-                    value = std::max(value, weight);
-                } else {
-                    value = std::min(value, 1.f - weight);
+                    if (stroke.add) {
+                        value = std::max(value, weight);
+                    } else {
+                        value = std::min(value, 1.f - weight);
+                    }
                 }
             }
         }

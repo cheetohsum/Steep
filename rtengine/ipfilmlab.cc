@@ -20,6 +20,7 @@
 #include "array2D.h"
 #include "boxblur.h"
 #include "filmhalation.h"
+#include "float4.h"
 #include "filmremap.h"
 #include "memguard.h"
 #include "filmlaboptics.h"
@@ -523,6 +524,35 @@ struct FilmLabV3CurveBank {
         const float coordinate = LIM((value - baseFog) * outputIndexScale, 0.f, static_cast<float>(V3_OUTPUT_LUT_SIZE));
         const int index = std::min(static_cast<int>(coordinate), V3_OUTPUT_LUT_SIZE - 1);
         return intp(coordinate - index, output[channel][index + 1], output[channel][index]);
+    }
+
+    // The same for the three layers at once. The spare lane reads the green
+    // layer's density curve (the adjacency signal's); of the output curves
+    // it reads none.
+    Float4 sampleDensity(Float4 value) const
+    {
+        Float4 coordinate;
+        if (stopsIndexed) {
+            coordinate = (Float4::log2(max(Float4(1e-7f), value) * Float4(1.f / 0.18f)) - Float4(V4_STOPS_MIN))
+                * Float4(static_cast<float>(V3_DENSITY_LUT_SIZE) / (V4_STOPS_MAX - V4_STOPS_MIN));
+        } else {
+            coordinate = value * Float4(static_cast<float>(V3_DENSITY_LUT_SIZE) / V3_MAX_INPUT);
+        }
+        int i[4];
+        Float4 fraction;
+        Float4::split(coordinate, V3_DENSITY_LUT_SIZE, i, fraction);
+        return Float4::mix(Float4(density[0][i[0]], density[1][i[1]], density[2][i[2]], density[1][i[3]]),
+                           Float4(density[0][i[0] + 1], density[1][i[1] + 1], density[2][i[2] + 1], density[1][i[3] + 1]),
+                           fraction);
+    }
+
+    Float4 sampleOutput(Float4 value) const
+    {
+        int i[4];
+        Float4 fraction;
+        Float4::split((value - Float4(baseFog)) * Float4(outputIndexScale), V3_OUTPUT_LUT_SIZE, i, fraction);
+        return Float4::mix(Float4(output[0][i[0]], output[1][i[1]], output[2][i[2]], 0.f),
+                           Float4(output[0][i[0] + 1], output[1][i[1] + 1], output[2][i[2] + 1], 0.f), fraction);
     }
 };
 
@@ -1057,16 +1087,154 @@ struct FilmLabV4SceneFetch {
             displayGain[2] = LIM((snapB + soften) / std::max(baseB + soften, soften), 0.05f, 8.f);
         }
     }
+
+    // What fetch() returns, for a whole row.
+    void fetchRow(int row, struct FilmLabSceneRow& out, bool wantGain, bool wantPeak) const;
 };
 
-inline void applyV3Spectral(const FilmLabV3Profile& profile, float r, float g, float b, float density[3])
+// One row of film input: a plane per value, so four pixels convert at a time.
+struct FilmLabSceneRow {
+    enum Plane { R, G, B, LAB_R, LAB_G, LAB_B, GAIN_R, GAIN_G, GAIN_B, PEAK, PLANES };
+
+    explicit FilmLabSceneRow(int width) : stride(width), data(static_cast<size_t>(width) * PLANES, 0.f) {}
+    float* operator[](int plane) { return data.data() + static_cast<size_t>(plane) * stride; }
+
+    const int stride;
+    std::vector<float> data;
+};
+
+void toCanonicalRow(const LabImage* lab, int row, const float inverse[3][3], float* r, float* g, float* b)
 {
-    r = std::max(r, 0.f);
-    g = std::max(g, 0.f);
-    b = std::max(b, 0.f);
-    density[0] = profile.spectral[0] * r + profile.spectral[1] * g + profile.spectral[2] * b;
-    density[1] = profile.spectral[3] * r + profile.spectral[4] * g + profile.spectral[5] * b;
-    density[2] = profile.spectral[6] * r + profile.spectral[7] * g + profile.spectral[8] * b;
+    int col = 0;
+#if defined(__SSE2__) || defined(RT_SIMDE)
+    vfloat matrix[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            matrix[i][j] = F2V(inverse[i][j]);
+        }
+    }
+    const vfloat white = F2V(MAXVALF);
+    for (; col < lab->W - 3; col += 4) {
+        vfloat x, y, z, rv, gv, bv;
+        Color::Lab2XYZ(LVFU(lab->L[row][col]), LVFU(lab->a[row][col]), LVFU(lab->b[row][col]), x, y, z);
+        Color::xyz2rgb(x, y, z, rv, gv, bv, matrix);
+        STVFU(r[col], rv / white);
+        STVFU(g[col], gv / white);
+        STVFU(b[col], bv / white);
+    }
+#endif
+    for (; col < lab->W; ++col) {
+        toCanonicalV3(lab, row, col, inverse, r[col], g[col], b[col]);
+    }
+}
+
+void FilmLabV4SceneFetch::fetchRow(int row, FilmLabSceneRow& out, bool wantGain, bool wantPeak) const
+{
+    using Row = FilmLabSceneRow;
+    int col = 0;
+#if defined(__SSE2__) || defined(RT_SIMDE)
+    const float* const tapR = tap->r(row);
+    const float* const tapG = tap->g(row);
+    const float* const tapB = tap->b(row);
+    vfloat inverse[3][3];
+    vfloat canonical[3][3];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            inverse[i][j] = F2V(labInverse[i][j]);
+            canonical[i][j] = F2V(tapMatrix[i][j]);
+        }
+    }
+    const vfloat white = F2V(MAXVALF);
+    const vfloat soften = F2V(0.004f);
+    const vfloat zero = ZEROV;
+    const vfloat maxGain = F2V(32.f);
+    const auto clampf = [](vfloat x, vfloat low, vfloat high) { return vmaxf(vminf(x, high), low); };
+    for (; col < lab->W - 3; col += 4) {
+        const vfloat t[3] = {LVFU(tapR[col]), LVFU(tapG[col]), LVFU(tapB[col])};
+        vfloat raw[3];
+        Color::xyz2rgb(t[0], t[1], t[2], raw[0], raw[1], raw[2], canonical);
+        if (wantPeak) {
+            STVFU(out[Row::PEAK][col], vmaxf(raw[0], vmaxf(raw[1], raw[2])));
+        }
+        const vfloat L = LVFU(lab->L[row][col]);
+        const vfloat a = LVFU(lab->a[row][col]);
+        const vfloat b = LVFU(lab->b[row][col]);
+        const vfloat snapL = LVFU(snapshot->L[row][col]);
+        const vfloat snapA = LVFU(snapshot->a[row][col]);
+        const vfloat snapB = LVFU(snapshot->b[row][col]);
+        vfloat x, y, z, now[3], snap[3];
+        Color::Lab2XYZ(L, a, b, x, y, z);
+        Color::xyz2rgb(x, y, z, now[0], now[1], now[2], inverse);
+        for (int c = 0; c < 3; ++c) {
+            now[c] /= white;
+            STVFU(out[Row::LAB_R + c][col], now[c]);
+        }
+        // Most pictures reach the film unedited in Lab: the gain is then 1.
+        const bool edited = _mm_movemask_ps(_mm_and_ps(_mm_cmpeq_ps(L, snapL),
+                                                       _mm_and_ps(_mm_cmpeq_ps(a, snapA), _mm_cmpeq_ps(b, snapB)))) != 15;
+        if (edited) {
+            Color::Lab2XYZ(snapL, snapA, snapB, x, y, z);
+            Color::xyz2rgb(x, y, z, snap[0], snap[1], snap[2], inverse);
+            for (int c = 0; c < 3; ++c) {
+                snap[c] /= white;
+                const vfloat gain = clampf((now[c] + soften) / (snap[c] + soften), zero, maxGain);
+                STVFU(out[c][col], vmaxf(raw[c] * gain, zero));
+            }
+        } else {
+            for (int c = 0; c < 3; ++c) {
+                snap[c] = now[c];
+                STVFU(out[c][col], vmaxf(raw[c], zero));
+            }
+        }
+        if (wantGain) {
+            vfloat base[3];
+            if (workingClipReference) {
+                vfloat clip[3] = {t[0], t[1], t[2]};
+                if (clampOOG) {
+                    for (int c = 0; c < 3; ++c) {
+                        clip[c] = vmaxf(clip[c], zero);
+                    }
+                    const int over = _mm_movemask_ps(_mm_cmpgt_ps(vmaxf(clip[0], vmaxf(clip[1], clip[2])), white));
+                    if (over) {
+                        float cr[4], cg[4], cb[4];
+                        STVFU(cr[0], clip[0]);
+                        STVFU(cg[0], clip[1]);
+                        STVFU(cb[0], clip[2]);
+                        for (int k = 0; k < 4; ++k) {
+                            if (over & (1 << k)) {
+                                filmlike_clip(cr + k, cg + k, cb + k);
+                            }
+                        }
+                        clip[0] = LVFU(cr[0]);
+                        clip[1] = LVFU(cg[0]);
+                        clip[2] = LVFU(cb[0]);
+                    }
+                } else {
+                    setUnlessOOG(clip[0], clip[1], clip[2], clampf(clip[0], zero, white),
+                                 clampf(clip[1], zero, white), clampf(clip[2], zero, white));
+                }
+                Color::xyz2rgb(clip[0], clip[1], clip[2], base[0], base[1], base[2], canonical);
+            } else {
+                for (int c = 0; c < 3; ++c) {
+                    base[c] = clampf(raw[c], zero, F2V(1.f));
+                }
+            }
+            for (int c = 0; c < 3; ++c) {
+                STVFU(out[Row::GAIN_R + c][col], clampf((snap[c] + soften) / vmaxf(base[c] + soften, soften), F2V(0.05f), F2V(8.f)));
+            }
+        }
+    }
+#endif
+    for (; col < lab->W; ++col) {
+        float gain[3];
+        fetch(row, col, out[Row::R][col], out[Row::G][col], out[Row::B][col],
+              out[Row::LAB_R][col], out[Row::LAB_G][col], out[Row::LAB_B][col], wantGain ? gain : nullptr, &out[Row::PEAK][col]);
+        if (wantGain) {
+            for (int c = 0; c < 3; ++c) {
+                out[Row::GAIN_R + c][col] = gain[c];
+            }
+        }
+    }
 }
 
 // V4 layer-exposure crosstalk, derived rather than hand-tuned: class-plausible
@@ -1586,37 +1754,32 @@ struct FilmSpectralResponse {
         active = true;
     }
 
-    // Applies the departure for the colour (r, g, b) to its layer exposures.
-    void apply(float r, float g, float b, float exposure[3]) const
+    // Applies the departure for the colour (r, g, b), none below zero, to its
+    // layer exposures.
+    Float4 apply(float r, float g, float b, Float4 exposure) const
     {
-        r = std::max(r, 0.f);
-        g = std::max(g, 0.f);
-        b = std::max(b, 0.f);
         const float sum = r + g + b;
-        if (sum <= 1e-9f) {
-            return;
+        if (!(sum > 1e-9f)) {
+            return exposure;
         }
         constexpr int last = filmspectrum::gridSize - 1;
         const float u = r / sum * last;
         const float v = g / sum * last;
         const int i = std::min(static_cast<int>(u), last - 1);
         const int j = std::min(static_cast<int>(v), last - 1);
-        const float fu = u - i;
-        const float fv = v - j;
-        for (int k = 0; k < 3; ++k) {
-            const float value = (ratio[i][j][k] * (1.f - fu) + ratio[i + 1][j][k] * fu) * (1.f - fv)
-                + (ratio[i][j + 1][k] * (1.f - fu) + ratio[i + 1][j + 1][k] * fu) * fv;
-            if (additive) {
-                // Bounded to about half a stop of the layer's own exposure:
-                // the spectrum is an estimate, and a steep stock (reversal)
-                // would turn a large correction to a barely exposed layer
-                // into a change of hue.
-                const float bound = 0.4f * exposure[k];
-                exposure[k] += LIM(value * sum, -bound, bound);
-            } else {
-                exposure[k] *= value;
-            }
+        const auto node = [this](int a, int c) { return Float4(ratio[a][c][0], ratio[a][c][1], ratio[a][c][2], 0.f); };
+        const Float4 fu(u - i);
+        const Float4 value = Float4::mix(Float4::mix(node(i, j), node(i + 1, j), fu),
+                                         Float4::mix(node(i, j + 1), node(i + 1, j + 1), fu), Float4(v - j));
+        if (additive) {
+            // Bounded to about half a stop of the layer's own exposure: the
+            // spectrum is an estimate, and a steep stock (reversal) would
+            // turn a large correction to a barely exposed layer into a
+            // change of hue.
+            const Float4 bound = Float4(0.4f) * exposure;
+            return exposure + Float4::clamp(value * Float4(sum), Float4() - bound, bound);
         }
+        return exposure * value;
     }
 };
 
@@ -1655,61 +1818,56 @@ inline float v4LangmuirInhibitor(float density, float baseFog, float inverseRang
     return normalized / (normalized + V4_COUPLER_K);
 }
 
-inline void applyV4Couplers(float density[3], float amount, float baseFog, float maxDensity)
-{
-    if (amount <= 0.0001f) {
-        return;
+// Pairwise inter-layer inhibition weights - per-layer DIR coupler loading, a
+// real emulsion-design dial. By layer (red, green, blue rows), from each
+// rival: {0, 1.6, 1}, {2.4, 0, 2.4}, {1, 1.6, 0}. The green row is heaviest:
+// the green layer's broad sensitivity is what washes the magenta-green axis,
+// and it needs strong inhibition from BOTH neighbours to hold magenta (two
+// dense rivals push together). On a blue subject the two pushes largely
+// cancel, which a mean-differential formulation cannot express - it either
+// starves magenta or over-drives blue.
+//
+// A layer denser than its rivals is pushed further up, a thinner one further
+// down, by no more than a fraction of the headroom left toward fog or Dmax:
+// development cannot remove silver that never formed, and a hard clamp there
+// parks saturated colours in a regime where the gain stops doing anything.
+//
+// Works on the three layers at once; the spare lane passes through.
+struct FilmLabCouplers {
+    FilmLabCouplers(float amount, float fog, float densest) :
+        active(amount > 0.0001f),
+        baseFog(fog),
+        maxDensity(densest),
+        inverseRange(1.f / std::max(densest - fog, 1e-5f)),
+        halfGain(amount * V4_COUPLER_GAIN * std::max(densest - fog, 1e-5f) * 0.5f)
+    {
     }
 
-    const float range = std::max(maxDensity - baseFog, 1e-5f);
-    const float inverseRange = 1.f / range;
-    const float inhibitor[3] = {
-        v4LangmuirInhibitor(density[0], baseFog, inverseRange),
-        v4LangmuirInhibitor(density[1], baseFog, inverseRange),
-        v4LangmuirInhibitor(density[2], baseFog, inverseRange)
-    };
-    const float gain = amount * V4_COUPLER_GAIN * range;
-
-    // Pairwise inter-layer inhibition weights - per-layer DIR coupler
-    // loading, a real emulsion-design dial. The green row is heaviest: the
-    // green layer's broad sensitivity is what washes the magenta-green
-    // axis, and it needs strong inhibition from BOTH neighbours to hold
-    // magenta (two dense rivals push together). On a blue subject the two
-    // pushes largely cancel, which a mean-differential formulation cannot
-    // express - it either starves magenta or over-drives blue.
-    constexpr float pairWeight[3][3] = {
-        {0.f, 1.6f, 1.f},
-        {2.4f, 0.f, 2.4f},
-        {1.f, 1.6f, 0.f}
-    };
-
-    for (int channel = 0; channel < 3; ++channel) {
-        float differential = 0.f;
-        for (int other = 0; other < 3; ++other) {
-            differential += pairWeight[channel][other] * (inhibitor[channel] - inhibitor[other]);
-        }
-
-        // A layer denser than its rivals is pushed further up, a thinner
-        // one further down. The push may never take more than a fraction
-        // of the headroom left toward fog or Dmax: development cannot
-        // remove silver that never formed, and a hard clamp here parks
-        // saturated colours in a regime where the gain constant stops
-        // doing anything at all.
-        float delta = gain * 0.5f * differential;
-        const float headroom = delta > 0.f
-            ? maxDensity - density[channel]
-            : density[channel] - baseFog;
-        const float limit = 0.55f * std::max(headroom, 0.f);
-
-        if (delta > limit) {
-            delta = limit;
-        } else if (delta < -limit) {
-            delta = -limit;
-        }
-
-        density[channel] += delta;
+    Float4 apply(Float4 density) const
+    {
+        const Float4 zero;
+        const Float4 one(1.f);
+        const Float4 normalized = Float4::clamp((density - baseFog) * inverseRange, zero, one);
+        const Float4 inhibitor = normalized / (normalized + Float4(V4_COUPLER_K));
+        // The weights by column. Differences, not a matrix product: on a
+        // neutral they are exactly nothing.
+        const Float4 differential = Float4(0.f, 2.4f, 1.f, 0.f) * (inhibitor - inhibitor.spread<0>())
+            + Float4(1.6f, 0.f, 1.6f, 0.f) * (inhibitor - inhibitor.spread<1>())
+            + Float4(1.f, 2.4f, 0.f, 0.f) * (inhibitor - inhibitor.spread<2>());
+        const Float4 delta = halfGain * differential;
+        const Float4 up = Float4(0.55f) * max(maxDensity - density, zero);
+        const Float4 down = Float4(0.55f) * max(density - baseFog, zero);
+        return density + Float4::clamp(delta, zero - down, up);
     }
-}
+
+    const bool active;
+
+private:
+    const Float4 baseFog;
+    const Float4 maxDensity;
+    const Float4 inverseRange;
+    const Float4 halfGain;
+};
 
 // ---------------------------------------------------------------------------
 // V4 spectral print-through (LUT-B v1).
@@ -1751,30 +1909,20 @@ struct FilmLabV4PrintLUT {
     float indexScale = 0.f;
     std::vector<float> ratio; // SIZE^3 * 3, innermost = channel
 
-    void sample(const float density[3], float out[3]) const
+    Float4 sample(Float4 density) const
     {
         constexpr int N = V4_PRINT_LUT_SIZE;
-        float fx[3];
-        int i0[3];
-        for (int c = 0; c < 3; ++c) {
-            const float x = LIM((density[c] - baseFog) * indexScale, 0.f, static_cast<float>(N - 1));
-            i0[c] = std::min(static_cast<int>(x), N - 2);
-            fx[c] = x - i0[c];
-        }
-        for (int c = 0; c < 3; ++c) {
-            float accum = 0.f;
-            for (int corner = 0; corner < 8; ++corner) {
-                const int di = corner & 1;
-                const int dj = (corner >> 1) & 1;
-                const int dk = (corner >> 2) & 1;
-                const float w = (di ? fx[0] : 1.f - fx[0])
-                    * (dj ? fx[1] : 1.f - fx[1])
-                    * (dk ? fx[2] : 1.f - fx[2]);
-                const int index = (((i0[0] + di) * N + (i0[1] + dj)) * N + (i0[2] + dk)) * 3 + c;
-                accum += w * ratio[index];
-            }
-            out[c] = accum;
-        }
+        int i[4];
+        Float4 fraction;
+        Float4::split((density - Float4(baseFog)) * Float4(indexScale), N - 1, i, fraction);
+        // Three entries and the start of the next node, or the padding.
+        const float* const node = &ratio[((static_cast<size_t>(i[0]) * N + i[1]) * N + i[2]) * 3];
+        const Float4 fk = fraction.spread<2>();
+        const auto alongK = [&fk](const float* p) { return Float4::mix(Float4::load(p), Float4::load(p + 3), fk); };
+        const auto alongJ = [&](const float* p) {
+            return Float4::mix(alongK(p), alongK(p + N * 3), fraction.spread<1>());
+        };
+        return Float4::mix(alongJ(node), alongJ(node + N * N * 3), fraction.spread<0>());
     }
 };
 
@@ -1993,7 +2141,7 @@ void makeV4PrintLUT(
     const float range = std::max(curves.maxDensity - curves.baseFog, 1e-5f);
     lut.baseFog = curves.baseFog;
     lut.indexScale = (N - 1) / range;
-    lut.ratio.assign(static_cast<size_t>(N) * N * N * 3, 1.f);
+    lut.ratio.assign(static_cast<size_t>(N) * N * N * 3 + 1, 1.f); // sample() reads one past the last node
 
     std::vector<float> signal(static_cast<size_t>(N) * N * N * 3);
 
@@ -2133,11 +2281,28 @@ constexpr float V4_ADJACENCY_MM = 0.014f;
 // stock shows, and the outputSoftness slider scales it down from there.
 constexpr float V4_ADJACENCY_KNEE = 0.09f;
 
-inline float v4AdjacencySignal(const FilmLabV3CurveBank& curves, float luma)
+// For four pixels' luminances.
+inline Float4 v4AdjacencySignal(const FilmLabV3CurveBank& curves, Float4 luma)
 {
-    const float density = curves.sampleDensity(1, luma);
-    const float inverseRange = 1.f / std::max(curves.maxDensity - curves.baseFog, 1e-5f);
-    return v4LangmuirInhibitor(density, curves.baseFog, inverseRange);
+    float value[4];
+    luma.store(value);
+    Float4 density;
+    if (curves.stopsIndexed) {
+        const Float4 coordinate = (Float4::log2(max(Float4(1e-7f), luma) * Float4(1.f / 0.18f)) - Float4(V4_STOPS_MIN))
+            * Float4(static_cast<float>(V3_DENSITY_LUT_SIZE) / (V4_STOPS_MAX - V4_STOPS_MIN));
+        const auto& green = curves.density[1];
+        int i[4];
+        Float4 fraction;
+        Float4::split(coordinate, V3_DENSITY_LUT_SIZE, i, fraction);
+        density = Float4::mix(Float4(green[i[0]], green[i[1]], green[i[2]], green[i[3]]),
+                              Float4(green[i[0] + 1], green[i[1] + 1], green[i[2] + 1], green[i[3] + 1]), fraction);
+    } else {
+        density = Float4(curves.sampleDensity(1, value[0]), curves.sampleDensity(1, value[1]),
+                         curves.sampleDensity(1, value[2]), curves.sampleDensity(1, value[3]));
+    }
+    const Float4 normalized = Float4::clamp((density - Float4(curves.baseFog))
+        * Float4(1.f / std::max(curves.maxDensity - curves.baseFog, 1e-5f)), Float4(), Float4(1.f));
+    return normalized / (normalized + Float4(V4_COUPLER_K));
 }
 
 inline void applyV3DensityCoupling(float density[3], StockClass stockClass, float amount, float baseFog, float maxDensity)
@@ -2270,16 +2435,6 @@ inline void applyV3ZoneTint(
     r *= scale;
     g *= scale;
     b *= scale;
-}
-
-inline void applyV3OutputMatrix(const FilmLabV3Output& output, float& r, float& g, float& b)
-{
-    const float rr = output.matrix[0] * r + output.matrix[1] * g + output.matrix[2] * b;
-    const float gg = output.matrix[3] * r + output.matrix[4] * g + output.matrix[5] * b;
-    const float bb = output.matrix[6] * r + output.matrix[7] * g + output.matrix[8] * b;
-    r = rr;
-    g = gg;
-    b = bb;
 }
 
 inline float sampleV3Plane(const array2D<float>& plane, int width, int height, float x, float y)
@@ -2811,50 +2966,72 @@ void filmPresetsV3(
         }
         float tapPeakMax = 0.f; // diagnostics only
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 16) reduction(max:tapPeakMax) if (multiThread)
+        #pragma omp parallel reduction(max:tapPeakMax) if (multiThread)
 #endif
-        for (int y = 0; y < halationHeight; ++y) {
-            for (int x = 0; x < halationWidth; ++x) {
-                float sum[3] = {};
-                float clipSum[3] = {};
-                float maskSum = 0.f;
-                float surroundSum = 0.f;
-                int count = 0;
-                for (int sy = y * halationReduction; sy < std::min((y + 1) * halationReduction, lab->H); ++sy) {
-                    for (int sx = x * halationReduction; sx < std::min((x + 1) * halationReduction, lab->W); ++sx) {
-                        float r, g, b, lr, lg, lb;
-                        float peak = 0.f;
-                        if (sceneMode) {
-                            sceneFetch.fetch(sy, sx, r, g, b, lr, lg, lb, nullptr, &peak);
-                        } else {
-                            toCanonicalV3(lab, sy, sx, inverse, r, g, b);
+        {
+            FilmLabSceneRow scene(lab->W);
+            constexpr int SUMS = 8; // light, clipped light, clip mask, surround
+            std::vector<float> sums(static_cast<size_t>(halationWidth) * SUMS);
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 16)
+#endif
+            for (int y = 0; y < halationHeight; ++y) {
+                std::fill(sums.begin(), sums.end(), 0.f);
+                const int firstRow = y * halationReduction;
+                const int endRow = std::min(firstRow + halationReduction, lab->H);
+                for (int sy = firstRow; sy < endRow; ++sy) {
+                    if (sceneMode) {
+                        sceneFetch.fetchRow(sy, scene, false, true);
+                    } else {
+                        toCanonicalRow(lab, sy, inverse, scene[0], scene[1], scene[2]);
+                    }
+                    const float* const red = scene[FilmLabSceneRow::R];
+                    const float* const green = scene[FilmLabSceneRow::G];
+                    const float* const blue = scene[FilmLabSceneRow::B];
+                    const float* const peaks = scene[FilmLabSceneRow::PEAK];
+                    float* sum = sums.data();
+                    for (int x = 0; x < halationWidth; ++x, sum += SUMS) {
+                        const int endCol = std::min((x + 1) * halationReduction, lab->W);
+                        for (int sx = x * halationReduction; sx < endCol; ++sx) {
+                            const float r = red[sx];
+                            const float g = green[sx];
+                            const float b = blue[sx];
+                            const float weight = sourceWeight(std::max(r, std::max(g, b)));
+                            sum[0] += std::max(r, 0.f) * weight;
+                            sum[1] += std::max(g, 0.f) * weight;
+                            sum[2] += std::max(b, 0.f) * weight;
+                            if (recoverLights) {
+                                const float peak = sceneMode ? peaks[sx] : 0.f;
+                                if (peak > clipLow) {
+                                    const float ramp = smoothStep(clipLow, clipHigh, peak);
+                                    const float k = ramp * ramp;
+                                    sum[3] += std::max(r, 0.f) * weight * k;
+                                    sum[4] += std::max(g, 0.f) * weight * k;
+                                    sum[5] += std::max(b, 0.f) * weight * k;
+                                    sum[6] += k;
+                                    sum[7] += (1.f - k) * peak;
+                                    tapPeakMax = std::max(tapPeakMax, peak);
+                                } else {
+                                    sum[7] += std::max(peak, 0.f);
+                                }
+                            }
                         }
-                        const float weight = sourceWeight(std::max(r, std::max(g, b)));
-                        sum[0] += std::max(r, 0.f) * weight;
-                        sum[1] += std::max(g, 0.f) * weight;
-                        sum[2] += std::max(b, 0.f) * weight;
-                        if (recoverLights) {
-                            const float ramp = smoothStep(clipLow, clipHigh, peak);
-                            const float k = ramp * ramp;
-                            clipSum[0] += std::max(r, 0.f) * weight * k;
-                            clipSum[1] += std::max(g, 0.f) * weight * k;
-                            clipSum[2] += std::max(b, 0.f) * weight * k;
-                            maskSum += k;
-                            surroundSum += (1.f - k) * std::max(peak, 0.f);
-                            tapPeakMax = std::max(tapPeakMax, peak);
-                        }
-                        ++count;
                     }
                 }
-                for (int c = 0; c < 3; ++c) {
-                    source[c][y][x] = sum[c] / count;
-                }
-                if (recoverLights) {
+                const float* sum = sums.data();
+                for (int x = 0; x < halationWidth; ++x, sum += SUMS) {
+                    const int count = (endRow - firstRow)
+                        * (std::min((x + 1) * halationReduction, lab->W) - x * halationReduction);
                     for (int c = 0; c < 3; ++c) {
-                        clipped[c][y][x] = clipSum[c] / count;
+                        source[c][y][x] = sum[c] / count;
                     }
-                    clipMask[y][x] = maskSum / count;
-                    clipSurround[y][x] = surroundSum / count;
+                    if (recoverLights) {
+                        for (int c = 0; c < 3; ++c) {
+                            clipped[c][y][x] = sum[3 + c] / count;
+                        }
+                        clipMask[y][x] = sum[6] / count;
+                        clipSurround[y][x] = sum[7] / count;
+                    }
                 }
             }
         }
@@ -3115,6 +3292,7 @@ void filmPresetsV3(
     }
     array2D<float> sceneLuma;
 
+    const Matrix4 spectralMatrix(stock.spectral.data());
     array2D<float> layerSoften[3];
     bool softenLayers = false;
     if (tracedEnergy && stockRecord.stockClass != StockClass::Custom && fp.filmSharpness < 100
@@ -3138,31 +3316,40 @@ void filmPresetsV3(
                 sceneLuma(lab->W, lab->H);
             }
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
+            #pragma omp parallel if (multiThread)
 #endif
-            for (int row = 0; row < lab->H; ++row) {
-                for (int col = 0; col < lab->W; ++col) {
-                    float r;
-                    float g;
-                    float b;
+            {
+                FilmLabSceneRow scene(lab->W);
+#ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 16)
+#endif
+                for (int row = 0; row < lab->H; ++row) {
                     if (sceneMode) {
-                        float labR;
-                        float labG;
-                        float labB;
-                        sceneFetch.fetch(row, col, r, g, b, labR, labG, labB);
+                        sceneFetch.fetchRow(row, scene, false, false);
                     } else {
-                        toCanonicalV3(lab, row, col, inverse, r, g, b);
+                        toCanonicalRow(lab, row, inverse, scene[0], scene[1], scene[2]);
                     }
+                    const float* const red = scene[FilmLabSceneRow::R];
+                    const float* const green = scene[FilmLabSceneRow::G];
+                    const float* const blue = scene[FilmLabSceneRow::B];
+                    float* const rows[3] = {layerSoften[0][row], layerSoften[1][row], layerSoften[2][row]};
                     if (adjacencyWanted) {
-                        sceneLuma[row][col] = luminance(r, g, b);
+                        for (int col = 0; col < lab->W; ++col) {
+                            sceneLuma[row][col] = luminance(red[col], green[col], blue[col]);
+                        }
                     }
-                    float exposure[3];
-                    applyV3Spectral(stock, r, g, b, exposure);
-                    if (spectralResponse.active) {
-                        spectralResponse.apply(r, g, b, exposure);
-                    }
-                    for (int k = 0; k < 3; ++k) {
-                        layerSoften[k][row][col] = exposure[k];
+                    for (int col = 0; col < lab->W; ++col) {
+                        const Float4 light(std::max(red[col], 0.f), std::max(green[col], 0.f), std::max(blue[col], 0.f), 0.f);
+                        Float4 exposure = spectralMatrix * light;
+                        if (spectralResponse.active) {
+                            exposure = spectralResponse.apply(std::max(red[col], 0.f), std::max(green[col], 0.f),
+                                                              std::max(blue[col], 0.f), exposure);
+                        }
+                        float layer[4];
+                        exposure.store(layer);
+                        for (int k = 0; k < 3; ++k) {
+                            rows[k][col] = layer[k];
+                        }
                     }
                 }
             }
@@ -3245,30 +3432,38 @@ void filmPresetsV3(
             adjacencyBlur(lab->W, lab->H, ARRAY2D_CLEAR_DATA);
 
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
+            #pragma omp parallel if (multiThread)
 #endif
-            for (int row = 0; row < lab->H; ++row) {
-                for (int col = 0; col < lab->W; ++col) {
-                    float sourceLuma;
+            {
+                FilmLabSceneRow scene(lab->W);
+                std::vector<float> luma(lab->W + 3, 0.f);
+#ifdef _OPENMP
+                #pragma omp for schedule(dynamic, 16)
+#endif
+                for (int row = 0; row < lab->H; ++row) {
                     if (sceneLuma) {
-                        sourceLuma = sceneLuma[row][col];
+                        std::copy_n(sceneLuma[row], lab->W, luma.begin());
                     } else {
-                        float r;
-                        float g;
-                        float b;
-
                         if (sceneMode) {
-                            float labR;
-                            float labG;
-                            float labB;
-                            sceneFetch.fetch(row, col, r, g, b, labR, labG, labB);
+                            sceneFetch.fetchRow(row, scene, false, false);
                         } else {
-                            toCanonicalV3(lab, row, col, inverse, r, g, b);
+                            toCanonicalRow(lab, row, inverse, scene[0], scene[1], scene[2]);
                         }
-                        sourceLuma = luminance(r, g, b);
+                        const float* const red = scene[FilmLabSceneRow::R];
+                        const float* const green = scene[FilmLabSceneRow::G];
+                        const float* const blue = scene[FilmLabSceneRow::B];
+                        for (int col = 0; col < lab->W; ++col) {
+                            luma[col] = luminance(red[col], green[col], blue[col]);
+                        }
                     }
-
-                    adjacencySource[row][col] = v4AdjacencySignal(curves, std::max(sourceLuma + softenedLuma(row, col), 0.f));
+                    for (int col = 0; col < lab->W; ++col) {
+                        luma[col] = std::max(luma[col] + softenedLuma(row, col), 0.f);
+                    }
+                    for (int col = 0; col < lab->W; col += 4) {
+                        float signal[4];
+                        v4AdjacencySignal(curves, Float4::load(&luma[col])).store(signal);
+                        std::copy_n(signal, std::min(4, lab->W - col), adjacencySource[row] + col);
+                    }
                 }
             }
             sceneLuma.free();
@@ -3342,28 +3537,100 @@ void filmPresetsV3(
     }
 
     const float couplerStrength = coupling * v4CouplerClassGain(stockRecord.stockClass);
-    const auto printRow = [&](int row) {
-        for (int col = 0; col < lab->W; ++col) {
-            float sourceR;
-            float sourceG;
-            float sourceB;
-            float r;
-            float g;
-            float b;
+    const float adjacencyInverseRange = 1.f / std::max(curves.maxDensity - curves.baseFog, 1e-5f);
+    const FilmLabCouplers couplers(couplerStrength, curves.baseFog, curves.maxDensity);
+    const Matrix4 outputMatrix(output.matrix.data());
+    const Matrix4 toDisplay(displayMatrix);
+    const Matrix4 fromDisplay(displayToCanonical);
+    const float (*const uniform)[3] = optics ? optics->haloUniform : nullptr;
+    const Matrix4 uniformHalo = uniform ? Matrix4(std::array<float, 9>{{uniform[0][0], uniform[1][0], uniform[2][0],
+                                                                       uniform[0][1], uniform[1][1], uniform[2][1],
+                                                                       uniform[0][2], uniform[1][2], uniform[2][2]}}.data())
+        : Matrix4();
+    float labMatrix[3][3];
+    for (int col = 0; col < 3; ++col) {
+        labMatrix[0][col] = matrix[0][col] / Color::D50x;
+        labMatrix[1][col] = matrix[1][col];
+        labMatrix[2][col] = matrix[2][col] / Color::D50z;
+    }
+    // Where each pixel sits on the reduced optical planes.
+    const bool resample = optics && halationReduction > 1;
+    std::vector<int> planeColumn(resample ? lab->W : 0);
+    std::vector<float> planeFraction(planeColumn.size());
+    for (size_t col = 0; col < planeColumn.size(); ++col) {
+        const float x = LIM((col + 0.5f) / halationReduction - 0.5f, 0.f, static_cast<float>(halationWidth - 1));
+        planeColumn[col] = static_cast<int>(x);
+        planeFraction[col] = x - planeColumn[col];
+    }
 
-            float displayGain[3] = {1.f, 1.f, 1.f};
+    struct PrintScratch {
+        PrintScratch(int width, int planeWidth) :
+            scene(width),
+            print(static_cast<size_t>(width) * 3),
+            halo(static_cast<size_t>(planeWidth) * 4),
+            bloom(static_cast<size_t>(planeWidth) * 4)
+        {
+        }
+        FilmLabSceneRow scene;
+        std::vector<float> print;
+        std::vector<float> halo;  // this row's, layers interleaved, one column to spare
+        std::vector<float> bloom;
+    };
 
-            if (sceneMode) {
-                // sourceR/G/B stay display-referred: they are the blend base
-                // for strength < 100 and the skin-protection reference, i.e.
-                // what the user sees with the film stage switched off.
-                sceneFetch.fetch(row, col, r, g, b, sourceR, sourceG, sourceB, displayGain);
-            } else {
-                toCanonicalV3(lab, row, col, inverse, sourceR, sourceG, sourceB);
-                r = sourceR;
-                g = sourceG;
-                b = sourceB;
+    const auto printRow = [&](int row, PrintScratch& scratch) {
+        FilmLabSceneRow& scene = scratch.scene;
+        if (sceneMode) {
+            // The Lab colours stay display-referred: they are the blend base
+            // for strength < 100 and the skin-protection reference, i.e.
+            // what the user sees with the film stage switched off.
+            sceneFetch.fetchRow(row, scene, true, false);
+        } else {
+            toCanonicalRow(lab, row, inverse, scene[FilmLabSceneRow::LAB_R], scene[FilmLabSceneRow::LAB_G],
+                           scene[FilmLabSceneRow::LAB_B]);
+        }
+        const int lightPlane = sceneMode ? FilmLabSceneRow::R : FilmLabSceneRow::LAB_R;
+        const float* const lightR = scene[lightPlane];
+        const float* const lightG = scene[lightPlane + 1];
+        const float* const lightB = scene[lightPlane + 2];
+        const float* const labR = scene[FilmLabSceneRow::LAB_R];
+        const float* const labG = scene[FilmLabSceneRow::LAB_G];
+        const float* const labB = scene[FilmLabSceneRow::LAB_B];
+        const float* const gainR = scene[FilmLabSceneRow::GAIN_R];
+        const float* const gainG = scene[FilmLabSceneRow::GAIN_G];
+        const float* const gainB = scene[FilmLabSceneRow::GAIN_B];
+        float* const printR = scratch.print.data();
+        float* const printG = printR + lab->W;
+        float* const printB = printG + lab->W;
+
+        if (resample) {
+            const float y = LIM((row + 0.5f) / halationReduction - 0.5f, 0.f, static_cast<float>(halationHeight - 1));
+            const int y0 = static_cast<int>(y);
+            const int y1 = std::min(y0 + 1, halationHeight - 1);
+            const float fy = y - y0;
+            for (int c = 0; c < 3; ++c) {
+                const float* const halo0 = optics->halo[c][y0];
+                const float* const halo1 = optics->halo[c][y1];
+                const float* const bloom0 = optics->bloom[c][y0];
+                const float* const bloom1 = optics->bloom[c][y1];
+                for (int x = 0; x < halationWidth; ++x) {
+                    scratch.halo[x * 4 + c] = halo0[x] + fy * (halo1[x] - halo0[x]);
+                    scratch.bloom[x * 4 + c] = bloom0[x] + fy * (bloom1[x] - bloom0[x]);
+                }
             }
+            for (int c = 0; c < 4; ++c) {
+                scratch.halo[halationWidth * 4 + c] = scratch.halo[(halationWidth - 1) * 4 + c];
+                scratch.bloom[halationWidth * 4 + c] = scratch.bloom[(halationWidth - 1) * 4 + c];
+            }
+        }
+
+        const Float4 zero;
+        for (int col = 0; col < lab->W; ++col) {
+            const float sourceR = labR[col];
+            const float sourceG = labG[col];
+            const float sourceB = labB[col];
+            float r = lightR[col];
+            float g = lightG[col];
+            float b = lightB[col];
 
             // Must match what the adjacency pre-pass stored: scene
             // luminance before halation is added.
@@ -3372,65 +3639,68 @@ void filmPresetsV3(
                 adjacencySourceLuma = std::max(luminance(r, g, b) + softenedLuma(row, col), 0.f);
             }
 
+            Float4 light(r, g, b, 0.f);
             if (optics) {
-                const auto& materialHalo = optics->halo;
-                const auto& materialBloom = optics->bloom;
-                const auto& haloUniform = optics->haloUniform;
-                const float lowX = (col + 0.5f) / halationReduction - 0.5f;
-                const float lowY = (row + 0.5f) / halationReduction - 0.5f;
                 const float weight = sourceWeight(std::max(r, std::max(g, b)));
-                // This pixel's share of the halo source, as the reduced plane
-                // was built: read before the loop below rewrites r, g, b.
-                const float lit[3] = {std::max(r, 0.f) * weight, std::max(g, 0.f) * weight, std::max(b, 0.f) * weight};
-                float* rgb[] = {&r, &g, &b};
-                for (int c = 0; c < 3; ++c) {
-                    // At preview scale the optical planes already match the
-                    // image grid; interpolation at integer coordinates is redundant.
-                    const float reflected = (halationReduction == 1 ? materialHalo[c][row][col]
-                        : sampleV3Plane(materialHalo[c], halationWidth, halationHeight, lowX, lowY))
-                        - (haloUniform[0][c] * lit[0] + haloUniform[1][c] * lit[1] + haloUniform[2][c] * lit[2]);
-                    const float scattered = halationReduction == 1 ? materialBloom[c][row][col]
-                        : sampleV3Plane(materialBloom[c], halationWidth, halationHeight, lowX, lowY);
-                    *rgb[c] = std::max(0.f, *rgb[c] * (1.f - bloomFraction * weight)
-                        + bloomFraction * scattered + reflected);
+                Float4 halo;
+                Float4 scattered;
+                // At preview scale the optical planes already match the
+                // image grid; there is nothing to interpolate.
+                if (resample) {
+                    const size_t at = static_cast<size_t>(planeColumn[col]) * 4;
+                    const Float4 along(planeFraction[col]);
+                    halo = Float4::mix(Float4::load(&scratch.halo[at]), Float4::load(&scratch.halo[at + 4]), along);
+                    scattered = Float4::mix(Float4::load(&scratch.bloom[at]), Float4::load(&scratch.bloom[at + 4]), along);
+                } else {
+                    halo = Float4(optics->halo[0][row][col], optics->halo[1][row][col], optics->halo[2][row][col], 0.f);
+                    scattered = Float4(optics->bloom[0][row][col], optics->bloom[1][row][col], optics->bloom[2][row][col], 0.f);
                 }
+                // Less this pixel's own share of the halo source, as the
+                // reduced plane was built.
+                const Float4 reflected = halo - uniformHalo * (max(light, zero) * Float4(weight));
+                light = max(zero, light * Float4(1.f - bloomFraction * weight)
+                    + Float4(bloomFraction) * scattered + reflected);
             } else if (halationInner) {
                 const float lowX = (col + 0.5f) / halationReduction - 0.5f;
                 const float lowY = (row + 0.5f) / halationReduction - 0.5f;
                 const float halationEnergy = sampleV3Plane(halationInner, halationWidth, halationHeight, lowX, lowY);
                 const float neutralBloom = sampleV3Plane(halationOuter, halationWidth, halationHeight, lowX, lowY);
-                r += halationEnergy * stock.halationColor[0] * halationWarmth + neutralBloom;
-                g += halationEnergy * stock.halationColor[1] + neutralBloom;
-                b += halationEnergy * stock.halationColor[2] / halationWarmth + neutralBloom;
+                light = light + Float4(halationEnergy * stock.halationColor[0] * halationWarmth + neutralBloom,
+                                       halationEnergy * stock.halationColor[1] + neutralBloom,
+                                       halationEnergy * stock.halationColor[2] / halationWarmth + neutralBloom, 0.f);
             }
 
-            float layerExposure[3];
-            if (stockRecord.stockClass == StockClass::Custom) {
-                layerExposure[0] = std::max(r, 0.f);
-                layerExposure[1] = std::max(g, 0.f);
-                layerExposure[2] = std::max(b, 0.f);
-            } else {
-                applyV3Spectral(stock, r, g, b, layerExposure);
+            Float4 layerExposure = max(light, zero);
+            if (stockRecord.stockClass != StockClass::Custom) {
+                const Float4 lit = layerExposure;
+                layerExposure = spectralMatrix * lit;
                 if (spectralResponse.active) {
-                    spectralResponse.apply(r, g, b, layerExposure);
+                    float rgb[4];
+                    lit.store(rgb);
+                    layerExposure = spectralResponse.apply(rgb[0], rgb[1], rgb[2], layerExposure);
                 }
             }
             if (softenLayers) {
-                for (int k = 0; k < 3; ++k) {
-                    layerExposure[k] = std::max(0.f, layerExposure[k] + layerSoften[k][row][col]);
-                }
+                layerExposure = max(zero, layerExposure + Float4(layerSoften[0][row][col], layerSoften[1][row][col],
+                                                                 layerSoften[2][row][col], 0.f));
             }
-            float density[3] = {
-                curves.sampleDensity(0, layerExposure[0]),
-                curves.sampleDensity(1, layerExposure[1]),
-                curves.sampleDensity(2, layerExposure[2])
-            };
+            // The adjacency signal's density comes along in the spare lane.
+            Float4 density = curves.sampleDensity(layerExposure + Float4(0.f, 0.f, 0.f, adjacencySourceLuma));
+            float adjacencyDensity = 0.f;
+            if (adjacencyBlur) {
+                float lanes[4];
+                density.store(lanes);
+                adjacencyDensity = lanes[3];
+            }
             if (stopsIndexed) {
-                if (stockRecord.stockClass != StockClass::Monochrome) {
-                    applyV4Couplers(density, couplerStrength, curves.baseFog, curves.maxDensity);
+                if (couplers.active && stockRecord.stockClass != StockClass::Monochrome) {
+                    density = couplers.apply(density);
                 }
             } else {
-                applyV3DensityCoupling(density, stockRecord.stockClass, coupling, curves.baseFog, curves.maxDensity);
+                float lanes[4];
+                density.store(lanes);
+                applyV3DensityCoupling(lanes, stockRecord.stockClass, coupling, curves.baseFog, curves.maxDensity);
+                density = Float4::load(lanes);
             }
 
             if (adjacencyBlur) {
@@ -3440,30 +3710,26 @@ void filmPresetsV3(
                 // so its density rises, and a thinner neighbour falls. That
                 // is film's real edge effect - the acutance the V3 model
                 // faked with an unsharp mask on L.
-                const float local = v4AdjacencySignal(curves, adjacencySourceLuma);
+                const float local = v4LangmuirInhibitor(adjacencyDensity, curves.baseFog, adjacencyInverseRange);
                 const float diff = local - adjacencyBlur[row][col];
                 const float compressed = diff / (1.f + std::fabs(diff) / V4_ADJACENCY_KNEE);
-                const float correction = adjacencyGain * compressed;
-                density[0] = LIM(density[0] + correction, curves.baseFog, curves.maxDensity);
-                density[1] = LIM(density[1] + correction, curves.baseFog, curves.maxDensity);
-                density[2] = LIM(density[2] + correction, curves.baseFog, curves.maxDensity);
+                density = Float4::clamp(density + Float4(adjacencyGain * compressed),
+                                        Float4(curves.baseFog), Float4(curves.maxDensity));
             }
 
-            r = curves.sampleOutput(0, density[0]);
-            g = curves.sampleOutput(1, density[1]);
-            b = curves.sampleOutput(2, density[2]);
-
+            Float4 print = curves.sampleOutput(density);
             if (printLUT.active) {
-                float spectralRatio[3];
-                printLUT.sample(density, spectralRatio);
-                r *= spectralRatio[0];
-                g *= spectralRatio[1];
-                b *= spectralRatio[2];
+                print = print * printLUT.sample(density);
+            }
+            if (outputMatrixActive) {
+                print = outputMatrix * print;
             }
 
-            if (outputMatrixActive) {
-                applyV3OutputMatrix(output, r, g, b);
-            }
+            float lanes[4];
+            print.store(lanes);
+            r = lanes[0];
+            g = lanes[1];
+            b = lanes[2];
 
             if (monochromeOutput) {
                 const float mono = 0.272229f * r + 0.674082f * g + 0.053689f * b;
@@ -3504,9 +3770,9 @@ void filmPresetsV3(
             // the rendered shadows exactly as dialled instead of being
             // silently discarded with the clipped input.
             if (sceneMode) {
-                r *= displayGain[0];
-                g *= displayGain[1];
-                b *= displayGain[2];
+                r *= gainR[col];
+                g *= gainG[col];
+                b *= gainB[col];
             }
 
             if (materialModel) {
@@ -3517,13 +3783,12 @@ void filmPresetsV3(
                 // Chroma must approach the display white point smoothly, not
                 // preserve a saturated dye plateau at arbitrarily high light.
                 if (finalPrintShoulder) {
-                    float dr = displayMatrix[0][0] * r + displayMatrix[0][1] * g + displayMatrix[0][2] * b;
-                    float dg = displayMatrix[1][0] * r + displayMatrix[1][1] * g + displayMatrix[1][2] * b;
-                    float db = displayMatrix[2][0] * r + displayMatrix[2][1] * g + displayMatrix[2][2] * b;
-                    filmoptics::mapPrintHighlights(dr, dg, db);
-                    r = displayToCanonical[0][0] * dr + displayToCanonical[0][1] * dg + displayToCanonical[0][2] * db;
-                    g = displayToCanonical[1][0] * dr + displayToCanonical[1][1] * dg + displayToCanonical[1][2] * db;
-                    b = displayToCanonical[2][0] * dr + displayToCanonical[2][1] * dg + displayToCanonical[2][2] * db;
+                    (toDisplay * Float4(r, g, b, 0.f)).store(lanes);
+                    filmoptics::mapPrintHighlights(lanes[0], lanes[1], lanes[2]);
+                    (fromDisplay * Float4(lanes[0], lanes[1], lanes[2], 0.f)).store(lanes);
+                    r = lanes[0];
+                    g = lanes[1];
+                    b = lanes[2];
                 }
                 const float y = luminance(r, g, b);
                 if (!finalPrintShoulder && y > 0.0001f && y < 0.9999f) {
@@ -3542,15 +3807,11 @@ void filmPresetsV3(
             r = std::max(sourceR + (r - sourceR) * strength, 0.f);
             g = std::max(sourceG + (g - sourceG) * strength, 0.f);
             b = std::max(sourceB + (b - sourceB) * strength, 0.f);
-            r = LIM(r, 0.f, V3_MAX_INPUT) * MAXVALF;
-            g = LIM(g, 0.f, V3_MAX_INPUT) * MAXVALF;
-            b = LIM(b, 0.f, V3_MAX_INPUT) * MAXVALF;
-            float x;
-            float y;
-            float z;
-            Color::rgbxyz(r, g, b, x, y, z, matrix);
-            Color::XYZ2Lab(x, y, z, lab->L[row][col], lab->a[row][col], lab->b[row][col]);
+            printR[col] = LIM(r, 0.f, V3_MAX_INPUT) * MAXVALF;
+            printG[col] = LIM(g, 0.f, V3_MAX_INPUT) * MAXVALF;
+            printB[col] = LIM(b, 0.f, V3_MAX_INPUT) * MAXVALF;
         }
+        Color::RGB2Lab(printR, printG, printB, lab->L[row], lab->a[row], lab->b[row], labMatrix, lab->W);
     };
 
     // Poll on the coordinator thread only. A partial print is discarded by
@@ -3562,10 +3823,16 @@ void filmPresetsV3(
         }
         const int last = std::min(first + rowsPerBand, lab->H);
 #ifdef _OPENMP
-        #pragma omp parallel for schedule(dynamic, 16) if (multiThread)
+        #pragma omp parallel if (multiThread)
 #endif
-        for (int row = first; row < last; ++row) {
-            printRow(row);
+        {
+            PrintScratch scratch(lab->W, resample ? halationWidth + 1 : 0);
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic, 16)
+#endif
+            for (int row = first; row < last; ++row) {
+                printRow(row, scratch);
+            }
         }
     }
 

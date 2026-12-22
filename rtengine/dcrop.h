@@ -99,6 +99,11 @@ protected:
     // The Lab image just before Film Lab, kept while a creative effect is on
     // so an EFFECTS-only pass (grain, light effects) replays only the tail.
     std::unique_ptr<LabImage> preEffectsCrop_;
+    // The Lab image just after Film Lab, kept only while an effect that comes
+    // later (grain, light effects) is being edited over an unchanged film.
+    std::unique_ptr<LabImage> filmCrop_;
+    procparams::FilmPresetsParams filmCropParams_; // of the last film pass
+    bool         filmCropDegraded_ = false;
     // Per-pass local-adjustment working copies, kept between passes.
     std::unique_ptr<LabImage> locallabReservBuf_;
     std::unique_ptr<LabImage> locallabLastOrigBuf_;

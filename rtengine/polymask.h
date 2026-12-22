@@ -37,18 +37,6 @@ void rasterizePolygonMask(
     array2D<float>& mask
 );
 
-// Point-in-polygon test using ray casting algorithm
-bool pointInPolygon(
-    float px, float py,
-    const std::vector<std::pair<float, float>>& vertices
-);
-
-// Minimum distance from a point to the polygon boundary (nearest edge segment)
-float distToPolygonBoundary(
-    float px, float py,
-    const std::vector<std::pair<float, float>>& vertices
-);
-
 // Cache for rasterized polygon masks — avoids re-rasterization when
 // vertices, feather, and output resolution haven't changed.
 class PolyMaskCache {
