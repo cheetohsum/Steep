@@ -4158,7 +4158,7 @@ TP_LENSBLUR_LENS_TOOLTIP;The lens the blur is drawn by: the shape of its out-of-
 Custom uses the shape and cat eye below.
 TP_LENSBLUR_AMOUNT_TOOLTIP;Overall size of the blur. Around 50 is what the chosen lens gives a head-and-shoulders portrait.
 TP_LENSBLUR_APERTURE;Aperture (f/)
-TP_LENSBLUR_APERTURE_TOOLTIP;Stopping down shrinks the discs, lets the blades show and opens the cat eye, as on the lens. A lens cannot open wider than its own maximum.
+TP_LENSBLUR_APERTURE_TOOLTIP;Stopping down keeps more in focus, shrinks the discs, lets the blades show and opens the cat eye, as on the lens. A lens cannot open wider than its own maximum.
 TP_LENSBLUR_PICKFOCUS;Pick focus
 TP_LENSBLUR_PICKFOCUS_TOOLTIP;Click or drag to place focus. In Tilted plane mode, drag either end handle to rotate around the focus point.
 TP_LENSBLUR_CLEARFOCUS;Clear

@@ -167,6 +167,7 @@ struct Traits {
     // Disc size against a 50mm f/1.4 wide open at the same framing: the
     // blur of a far background goes with focal length over f-number.
     float discScale = 1.f;
+    float fNumber = 1.4f;   // the aperture in effect
 };
 
 constexpr float kReferenceFocal = 50.f;
@@ -195,6 +196,7 @@ inline Traits traitsOf(const Character& lens, double aperture)
     // stop down most of the veil is gone.
     t.glow = lens.glow * std::exp(-1.4f * stops);
     t.discScale = (lens.focal / n) / (kReferenceFocal / kReferenceAperture);
+    t.fNumber = n;
     return t;
 }
 
@@ -206,7 +208,8 @@ inline Traits genericTraits(int blades, double catEye, double aperture, double g
     t.blades = blades;
     t.roundness = blades >= 3 ? 0.f : 1.f;
     t.catEye = static_cast<float>(std::min(1.0, std::max(0.0, catEye)));
-    t.discScale = kReferenceAperture / std::max(kReferenceAperture, static_cast<float>(aperture));
+    t.fNumber = std::max(kReferenceAperture, static_cast<float>(aperture));
+    t.discScale = kReferenceAperture / t.fNumber;
     t.glow = static_cast<float>(std::min(1.0, std::max(0.0, glow)));
     return t;
 }
@@ -268,6 +271,17 @@ inline float toleranceOf(int range)
     if (t <= .30f) return t * (.08f + .4f * t);
     const float wide = (t - .30f) / .70f;
     return .06f + wide * (.224f + .716f * wide);
+}
+
+// Stopping down deepens what is in focus, on top of shrinking the discs. On a
+// lens the depth goes with the f-number. Here the discs' own shrinking already
+// gives part of that, so the sharp stretch grows with its square root, and by
+// a little even where the slider asks for none. From f/1.4: faster lenses keep
+// the slider's own depth.
+inline float toleranceAt(int range, float fNumber)
+{
+    const float growth = std::sqrt(std::max(1.f, fNumber / kReferenceAperture));
+    return std::min(1.f, toleranceOf(range) * growth + .02f * (growth - 1.f));
 }
 
 } // namespace lenscharacter

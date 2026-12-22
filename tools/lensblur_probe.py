@@ -20,6 +20,7 @@ the depth model promises:
  14. fine details crossing defocused surfaces do not become a sharp third layer.
  15. changes in depth slope and background brightness do not leave thin lines or colour fringes.
  16. a blurred background keeps the photo's own noise, and a clean one stays clean.
+ 17. stopping down deepens what is in focus.
 
 Run after ANY change to rtengine/iplensblur.cc, rtengine/lenscharacter.h or
 the pp3 load/save of [Lens Blur].
@@ -893,6 +894,28 @@ check("glow: a halo beside a light in focus", g_on[cy, cx + 7] > g_plain[cy, cx 
       "7 px from the light: %.5f, without %.5f" % (g_on[cy, cx + 7], g_plain[cy, cx + 7]))
 check("...that keeps the light's core", g_on[cy, cx] > 0.6 * g_plain[cy, cx])
 check("...and its energy", abs(g_on.sum() / g_plain.sum() - 1.0) < 0.03, "ratio %.4f" % (g_on.sum() / g_plain.sum()))
+
+# --- 17: stopping down deepens the focus --------------------------------------
+# Stripes a little behind the focus distance: soft wide open, untouched at f/8,
+# where shrinking the discs alone would still soften them.
+stripes = np.zeros((H, W, 3))
+stripes[...] = np.where((np.arange(W) // 3) % 2, 170., 60.)[None, :, None]
+stripes_png = write_png("stripes17.png", stripes)
+behind = np.full((H, W), .15)
+behind[:20] = 0.
+behind[-20:] = 1.
+behind_map = write_pgm("behind17.pgm", behind)
+sharp17 = render(OFF, stripes_png, "dof_off")[H // 2, 60:-60]
+
+
+def left_sharp(aperture, rng):
+    img = render(blur_pp3("dof%g_%d.pp3" % (aperture, rng), amount=100, aperture=aperture, rng=rng),
+                 stripes_png, "dof%g_%d" % (aperture, rng), behind_map)
+    return np.array_equal(img[H // 2, 60:-60], sharp17)
+
+
+check("a nearby distance is soft wide open and sharp at f/8", not left_sharp(1.4, 30) and left_sharp(8., 30))
+check("...but not when the slider asks for a thin focus", not left_sharp(2., 0))
 
 # --- 16: noise ----------------------------------------------------------------
 # A flat grey wall, wholly out of focus, with and without noise.

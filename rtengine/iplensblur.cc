@@ -2671,11 +2671,13 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
     if (field && !reuse) {
         field->resize(size_t(W) * H);
     }
-    const float tolerance = lenscharacter::toleranceOf(params.range);
+    const float tolerance = lenscharacter::toleranceAt(params.range, traits.fNumber);
     if (!plane && !reuse) {
         const float span = std::max(1e-6f, 1.f - depth->farRatio);
+        // The band at full aperture: the field is kept while the aperture changes.
+        const float band = lenscharacter::toleranceOf(params.range);
         reader.reset(new DepthReader(*depth, *src, fullW, fullH, originX, originY, s, white, !noRefine,
-                                     (1.f - uFocus - tolerance) / span, (1.f - uFocus + tolerance) / span));
+                                     (1.f - uFocus - band) / span, (1.f - uFocus + band) / span));
     }
 
     std::vector<float> coc(static_cast<size_t>(W) * H);
@@ -2700,16 +2702,15 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
                     ((originX + x * s - lineX) * planeSin - (originY + y * s - lineY) * planeCos) * planeScale);
                 c = maxRadius * lenscharacter::signedBlur(-offset, 0.f, tolerance);
             } else if (reuse) {
-                c = maxRadius * (*field)[size_t(y) * W + x];
+                c = maxRadius * lenscharacter::signedBlur(0.f, (*field)[size_t(y) * W + x], tolerance);
             } else {
                 const float d = reader->at(x, y, r[x], g[x], b[x]);
                 // What the estimator could not see stays as it is.
-                const float defocus = d < 0.f ? 0.f
-                    : lenscharacter::signedBlur(lenscharacter::inverseDistance(d, depth->farRatio), uFocus, tolerance);
+                const float offset = d < 0.f ? 0.f : uFocus - lenscharacter::inverseDistance(d, depth->farRatio);
                 if (field) {
-                    (*field)[size_t(y) * W + x] = defocus;
+                    (*field)[size_t(y) * W + x] = offset;
                 }
-                c = maxRadius * defocus;
+                c = maxRadius * lenscharacter::signedBlur(0.f, offset, tolerance);
             }
 
             row[x] = c;

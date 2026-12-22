@@ -1222,8 +1222,9 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             if (cacheField) {
                 auto focus = params.lensBlur;
                 // The signed depth field depends on focus, not on
-                // the pupil shape. The rendered crop key includes both.
+                // the pupil's shape or size. The rendered crop key includes both.
                 focus.amount = 1;
+                focus.aperture = 1.4;
                 focus.shape.clear();
                 const auto fieldKey = ImProcFunctions::lensBlurSceneKey(focus, 0.);
                 if (sourceChanged || fieldKey != lensFieldKey_) {
