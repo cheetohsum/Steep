@@ -380,6 +380,7 @@ DirCleanupWindow::DirCleanupWindow ()
     bottom->pack_start(*thumbScroll_, Gtk::PACK_EXPAND_WIDGET);
 
     auto* paned = Gtk::manage(new Gtk::Paned(Gtk::ORIENTATION_VERTICAL));
+    stack_->set_size_request(-1, 130);   // a comparison must not squeeze the list to a row
     paned->pack1(*stack_, true, false);
     paned->pack2(*bottom, false, false);
     paned->set_position(300);

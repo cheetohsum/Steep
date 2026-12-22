@@ -1738,7 +1738,7 @@ void extendBackground(const LayerFrame& f, float radius)
     // The pixels right along the outline hold some of the foreground's own
     // light, and often a sharpening rim. They are not background either.
     constexpr float kSolid = -3.f;
-    const int rim = rtengine::LIM(int(std::lround(.0018 * std::hypot(f.fullW, f.fullH) / f.scale)),
+    const int rim = rtengine::LIM(int(std::lround(.003 * std::hypot(f.fullW, f.fullH) / f.scale)),
                                   1, std::max(1, int(.2f * radius)));
     std::vector<unsigned char> hidden(size_t(W) * H);   // 1: under the foreground, 2: along its outline
     {
@@ -2798,6 +2798,201 @@ private:
     bool any_[3] = {};
 };
 
+// Where the outline of something solid is near: a rail or a branch narrower
+// than its own blur is all outline, and is better left as the depth map has it.
+std::vector<int> solidShapes(const std::vector<float>& coc, int W, int H, float maxRadius, int reach)
+{
+    const float solid = -std::max(2.f, .15f * maxRadius);
+    const int thick = std::max(3, int(std::ceil(.45f * maxRadius)));
+    const auto clear = nearestSource(W, H, thick, [&](size_t i) { return coc[i] >= solid; });
+    return nearestSource(W, H, reach + 2 * thick, [&](size_t i) { return coc[i] < solid && clear[i] < 0; });
+}
+
+// The depth map is coarser than the picture, so what lies just outside a
+// near subject reads a little nearer than it is. Next to a sharp street that
+// is enough to count a strip of it, tens of pixels wide, as foreground: signs
+// the photo shows were blurred and redrawn from a guess, and the subject got
+// a milky band of even width. Such pixels take the depth found further out.
+void releaseBackground(std::vector<float>& coc, const std::vector<int>& shapes, int W, int H, float maxRadius, float mapPixel)
+{
+    const float solid = -std::max(2.f, .15f * maxRadius);
+    const int reach = rtengine::LIM(int(std::lround(10.f * mapPixel)), 2, 160);
+    const auto front = nearestSource(W, H, reach, [&](size_t i) { return coc[i] < solid; });
+    const auto clear = nearestSource(W, H, 2 * reach, [&](size_t i) { return front[i] < 0; });
+    const auto distance = [W](int x, int y, int q) {
+        return std::hypot(float(q % W - x), float(q / W - y));
+    };
+    std::vector<float> lifted(coc);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = size_t(y) * W + x;
+            const int q = front[i], b = clear[i];
+            // Only beside a real step: a floor running into focus crosses
+            // the threshold gently and keeps its slope.
+            if (q < 0 || b < 0 || shapes[i] < 0 || coc[i] < solid || coc[b] <= coc[i]) {
+                continue;
+            }
+            const float d = std::max(1.f, distance(x, y, q));
+            const int ix = rtengine::LIM(int(std::lround(q % W + (q % W - x) * 3.f / d)), 0, W - 1);
+            const int iy = rtengine::LIM(int(std::lround(q / W + (q / W - y) * 3.f / d)), 0, H - 1);
+            if (std::min(coc[q], coc[size_t(iy) * W + ix]) > 1.5f * solid) {
+                continue;
+            }
+            const float t = rtengine::LIM01((reach - d) / (.4f * reach));
+            lifted[i] += t * t * (3.f - 2.f * t) * (coc[b] - coc[i]);
+        }
+    }
+    coc.swap(lifted);
+}
+
+// Moves the outline of a near subject to where the picture shows it. Left
+// some pixels inside the subject, its edge stays behind as background: a thin
+// dark line that is neither blurred with the subject nor part of the street,
+// and that the blur behind it spreads further. Each pixel beside the outline
+// goes to the side its colour belongs to, working away from the outline, so
+// that a dark sign further off is never taken for the subject.
+void snapOutline(const Imagefloat& src, std::vector<float>& coc, const std::vector<int>& shapes, int W, int H, float maxRadius, float diagonal)
+{
+    const float solid = -std::max(2.f, .15f * maxRadius);
+    const int band = std::min(rtengine::LIM(int(std::lround(.0035f * diagonal)), 2, 40),
+                              std::max(2, int(.3f * maxRadius)));
+    const auto near = nearestSource(W, H, 3 * band, [&](size_t i) { return coc[i] < solid; });
+    const auto clear = nearestSource(W, H, 3 * band, [&](size_t i) { return coc[i] >= solid; });
+    const auto distance = [W](size_t i, int q) {
+        const float dx = int(i % W) - q % W, dy = int(i / W) - q / W;
+        return std::sqrt(dx * dx + dy * dy);
+    };
+
+    // The two sides' own colours, from a little way off the outline.
+    struct Side { EdgeRGB sum[2]; float n[2], square; };
+    const int pitch = std::max(2, band / 2);
+    const int gw = (W + pitch - 1) / pitch, gh = (H + pitch - 1) / pitch;
+    std::vector<Side> grid(size_t(gw) * gh, Side{});
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 4)
+#endif
+    for (int j = 0; j < gh; ++j) {
+        for (int y = j * pitch; y < std::min(H, (j + 1) * pitch); ++y) {
+            for (int x = 0; x < W; ++x) {
+                const size_t i = size_t(y) * W + x;
+                const bool front = coc[i] < solid;
+                const int q = front ? clear[i] : near[i];
+                if (q < 0 || distance(i, q) <= band) continue;
+                Side& cell = grid[size_t(j) * gw + x / pitch];
+                EdgeRGB& sum = cell.sum[front];
+                sum = {sum.r + src.r(y)[x], sum.g + src.g(y)[x], sum.b + src.b(y)[x]};
+                ++cell.n[front];
+                if (!front) cell.square += EdgeRGB{src.r(y)[x], src.g(y)[x], src.b(y)[x]}.norm2();
+            }
+        }
+    }
+    {
+        std::vector<Side> pass(grid.size());
+        const auto spread = [&](const std::vector<Side>& from, std::vector<Side>& to, int di, int dj) {
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (int j = 0; j < gh; ++j) {
+                for (int i = 0; i < gw; ++i) {
+                    Side total{};
+                    for (int t = -5; t <= 5; ++t) {
+                        const int u = i + t * di, v = j + t * dj;
+                        if (u < 0 || v < 0 || u >= gw || v >= gh) continue;
+                        const Side& cell = from[size_t(v) * gw + u];
+                        for (int k = 0; k < 2; ++k) {
+                            total.sum[k] = {total.sum[k].r + cell.sum[k].r, total.sum[k].g + cell.sum[k].g, total.sum[k].b + cell.sum[k].b};
+                            total.n[k] += cell.n[k];
+                        }
+                        total.square += cell.square;
+                    }
+                    to[size_t(j) * gw + i] = total;
+                }
+            }
+        };
+        spread(grid, pass, 1, 0);
+        spread(pass, grid, 0, 1);
+    }
+
+    // Pixels beside the outline whose colour says they are on the wrong side.
+    std::vector<unsigned char> front(size_t(W) * H);
+    std::vector<std::vector<int>> rows(H);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const size_t i = size_t(y) * W + x;
+            front[i] = coc[i] < solid;
+            const int q = front[i] ? clear[i] : near[i];
+            if (q < 0 || shapes[i] < 0 || distance(i, q) > band) continue;
+            const Side& cell = grid[size_t(y / pitch) * gw + x / pitch];
+            if (cell.n[0] < 4.f || cell.n[1] < 4.f) continue;
+            const EdgeRGB back{cell.sum[0].r / cell.n[0], cell.sum[0].g / cell.n[0], cell.sum[0].b / cell.n[0]};
+            const EdgeRGB own{cell.sum[1].r / cell.n[1], cell.sum[1].g / cell.n[1], cell.sum[1].b / cell.n[1]};
+            const auto delta = own - back;
+            const float contrast = delta.norm2();
+            // Signs, windows and leaves have the subject's colour in places.
+            // Beside those the depth map knows better.
+            const float varied = cell.square / cell.n[0] - back.norm2();
+            if (contrast < .4f * (own.norm2() + back.norm2()) || varied > .08f * contrast) continue;
+            const auto colour = EdgeRGB{src.r(y)[x], src.g(y)[x], src.b(y)[x]} - back;
+            const float cover = colour.dot(delta) / contrast;
+            const auto off = colour - EdgeRGB{cover * delta.r, cover * delta.g, cover * delta.b};
+            if (off.norm2() > .1f * contrast) continue;
+            if (front[i] ? cover < .3f : cover >= .3f) rows[y].push_back(int(i));
+        }
+    }
+    std::vector<int> waiting;
+    for (const auto& row : rows) waiting.insert(waiting.end(), row.begin(), row.end());
+
+    std::vector<int> moved, left;
+    for (int step = 0; step < band && !waiting.empty(); ++step) {
+        moved.clear();
+        left.clear();
+        for (const int i : waiting) {
+            const int x = i % W, y = i / W;
+            const bool touches = (x > 0 && front[i-1] != front[i]) || (x < W-1 && front[i+1] != front[i])
+                || (y > 0 && front[i-W] != front[i]) || (y < H-1 && front[i+W] != front[i]);
+            (touches ? moved : left).push_back(i);
+        }
+        if (moved.empty()) break;
+        for (const int i : moved) front[i] = !front[i];
+        waiting.swap(left);
+    }
+    // Lone pixels of either side along the outline would each blur on their own.
+    const int around = std::max(1, band / 4);
+    const std::vector<unsigned char> labels(front);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (int y = around; y < H - around; ++y) {
+        for (int x = around; x < W - around; ++x) {
+            const size_t i = size_t(y) * W + x;
+            const int q = coc[i] < solid ? clear[i] : near[i];
+            if (q < 0 || shapes[i] < 0 || distance(i, q) > band) continue;
+            int count = 0;
+            for (int v = -around; v <= around; ++v) {
+                for (int u = -around; u <= around; ++u) count += labels[i + v * W + u];
+            }
+            front[i] = 2 * count > (2 * around + 1) * (2 * around + 1);
+        }
+    }
+    std::vector<float> snapped(coc);
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+#endif
+    for (int y = 0; y < H; ++y) {
+        for (size_t i = size_t(y) * W; i < size_t(y + 1) * W; ++i) {
+            const bool was = coc[i] < solid;
+            if (bool(front[i]) != was) snapped[i] = coc[was ? clear[i] : near[i]];
+        }
+    }
+    coc.swap(snapped);
+}
+
 bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams &params, double expcomp,
                    int fw, int fh, int originX, int originY, double scale, const PartnerDepth *depth,
                    bool& provisional, const std::function<bool()>& superseded,
@@ -2924,6 +3119,15 @@ bool depthLensBlur(const Imagefloat *src, Imagefloat *dst, const LensBlurParams 
             nearest = std::min(nearest, c);
             farthest = std::max(farthest, c);
         }
+    }
+
+    if (!plane && !noRefine && nearest < -std::max(3.f, .22f * maxRadius)) {
+        const auto shapes = solidShapes(coc, W, H, maxRadius, 40);
+        if (superseded && superseded()) return false;
+        releaseBackground(coc, shapes, W, H, maxRadius, float(fullW / (s * depth->width)));
+        if (superseded && superseded()) return false;
+        snapOutline(*src, coc, shapes, W, H, maxRadius, float(std::hypot(fullW, fullH) / s));
+        if (superseded && superseded()) return false;
     }
 
     // Geometry is independent of amount. Keep the cached field intact
