@@ -148,7 +148,7 @@ void addGradeSwatches(Gtk::ComboBoxText& combo)
 {
     struct Chip { std::vector<std::array<double, 3>> colours; };
     static const std::vector<Chip> chips = []() {
-        std::vector<Chip> all(int(Style::Count));
+        std::vector<Chip> all(static_cast<size_t>(Style::Count));
         for (int i = 1; i < int(Style::Count); ++i) {
             const auto grade = gradeOfStyle(static_cast<Style>(i));
             for (int zone = 0; zone < 3; ++zone) {

@@ -56,6 +56,7 @@
 #include "mcp/mcpserver.h"
 #include "mcp/mcpdialog.h"
 #include "steepperflog.h"
+#include "toolpanelcoord.h"
 #include "widgets/basic/adjuster.h"
 
 #include <atomic>
@@ -65,7 +66,6 @@
 
 #ifdef _WIN32
 #include "rtengine/leanwindows.h"
-#include "toolpanelcoord.h"
 #endif
 
 // A fallback deadline, never a minimum wait for a responsive workspace.
