@@ -51,8 +51,8 @@ SmartMaskBar::SmartMaskBar() :
     // raw "background stuff" class, which stays reachable per-spot.
     // Same order, labels and icons as the mask panel's class menu
     // (controlspotpanel.cc): the composed classes first, then what the model
-    // detects. "Everything but the subject" is spelled out so "Background"
-    // only ever means the model's own background class.
+    // detects. "Background" is everything but the subject; the model's own
+    // leftover class, floors and roads and water, is "Ground and water".
     // aimaskclasses::menu(): the same list, in the same order, as the class
     // picker on a mask that already exists.
     for (const aimaskclasses::Entry& entry : aimaskclasses::menu()) {

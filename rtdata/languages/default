@@ -4717,7 +4717,7 @@ TP_LOCALLAB_AIMASK_DEPTH_NEAR_TOOLTIP;Where the mask begins, going away from the
 TP_LOCALLAB_AIMASK_DEPTHRANGE_TOOLTIP;Which part of the scene the mask takes, by distance: the nearest thing in the photo on the left, the farthest on the right, in equal steps of distance ratio. The filled curve is how much of the photo sits at each depth, the line is the mask's strength there. Set the band with the sliders below; the mask is shown over the photo while you do.
 TP_LOCALLAB_AIMASK_TOOLNAME;AI auto mask
 TP_LOCALLAB_AIMASK_CLASS;Class
-TP_LOCALLAB_AIMASK_CLASS_BACKGROUND;Background
+TP_LOCALLAB_AIMASK_CLASS_BACKGROUND;Ground and water
 TP_LOCALLAB_AIMASK_CLASS_FAR;Far (by depth)
 TP_LOCALLAB_AIMASK_CLASS_NEAR;Near (by depth)
 TP_LOCALLAB_AIMASK_CLASS_PERSON;Person
@@ -4786,7 +4786,7 @@ TP_LOCALLAB_MASK_NAME_ANIMAL;Animal mask
 TP_LOCALLAB_MASK_NAME_FOREGROUND;Foreground mask
 TP_LOCALLAB_MASK_NAME_SUBJECT;Subject mask
 TP_LOCALLAB_AIMASK_CLASS_SUBJECT;Subject
-TP_LOCALLAB_AIMASK_CLASS_NOTSUBJECT;Everything but the subject
+TP_LOCALLAB_AIMASK_CLASS_NOTSUBJECT;Background
 TP_LOCALLAB_AIMASK_SHAPEOP;Shape combine
 TP_LOCALLAB_AIMASK_SHAPEOP_BLEND;Blend
 TP_LOCALLAB_AIMASK_SHAPEOP_ADD;Shape adds to mask
