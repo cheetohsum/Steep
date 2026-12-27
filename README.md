@@ -124,16 +124,22 @@ Steep runs a built-in MCP (Model Context Protocol) server, which lets AI assista
 | Tool | What it does |
 |------|--------------|
 | `get_image_info` | Image metadata and EXIF |
-| `get_params` / `set_params` | Read and write processing settings across 20+ sections |
+| `get_params` | Read processing settings, optionally filtered by section |
+| `set_params` | Update processing settings by section and reprocess the photo |
+| `auto_level` | Straighten the current photo using the horizon or structural lines |
+| `auto_edit` | Generate an initial edit from a file path. Set `output` to save a separate PP3. Set `apply` to true to write the photo's own sidecar. |
 | `set_tool_enabled` | Turn an individual tool on or off |
 | `list_tools` | List every tool and its current state |
 | `adjust_exposure` | Quick exposure change |
 | `adjust_white_balance` | Quick white balance change |
-| `load_profile` / `save_profile` | Read and write PP3 profile files |
+| `load_profile` | Apply a PP3 file to the current photo |
+| `save_profile` | Write the current edit to a PP3 file |
 | `list_volumes` | Connected drives and mount points |
 | `get_mount_events` | Notifications when drives come and go |
 | `scan_photos` | Read EXIF across a folder |
-| `import_photos` | Import and file photos by date |
+| `import_photos` | Copy or move photos into dated folders |
+
+Use MCP's `tools/list` to check which commands and inputs your running build supports. Steep's `list_tools` reports the processing controls in the editor. See the [Steep MCP guide](https://www.repuccico.com/steep/mcp) for connection instructions, arguments and file effects.
 
 **Finding the port.** Steep picks a port at random between 39000 and 39999 each time it starts, so there is no fixed address to hard-code. Open **MCP Server...** in the app to see the current one, along with connection and request activity.
 
