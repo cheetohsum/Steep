@@ -74,6 +74,33 @@ int main()
     changes.record("file.temp");
     visited = 0;
     if (!changes.affectsTree(dirs, key) || visited != 0) return 15;
+    // A rapid reversal must suppress the redundant RAW decode as well
+    // as a forward scrub. A slow actual load, non-RAW or ordinary pause
+    // resets the hint; comparison rendering itself remains independent.
+    using Ms = std::chrono::milliseconds;
+    const auto t = std::chrono::steady_clock::time_point{} + Ms(1000);
+    RawSelectionBurst burst;
+    if (burst.active(t)) return 16;
+    burst.record(true, t); // A
+    if (burst.active(t)) return 17;
+    burst.record(true, t + Ms(250)); // B
+    if (!burst.active(t + Ms(300))) return 18;
+    burst.record(true, t + Ms(500)); // A again
+    if (!burst.active(t + Ms(550)) || burst.active(t + Ms(1001))) return 19;
+    burst.record(true, t + Ms(1100));
+    if (burst.active(t + Ms(1150))) return 20;
+    burst.record(false, t + Ms(1175));
+    burst.record(true, t + Ms(1225));
+    if (burst.active(t + Ms(1300))) return 21;
+
+    // Prioritize only selected visible photos. Preserve both groups'
+    // order and leave the selection itself intact for history.
+    const std::vector<Tile*> original{entries[4], entries[3], entries[2], entries[1]};
+    auto work = original;
+    visibleFirst(work, std::vector<Tile*>{entries[1], entries[3], entries[5]});
+    if (work != std::vector<Tile*>{entries[3], entries[1], entries[4], entries[2]}) return 22;
+    if (original.front() != entries[4] || original.back() != entries[1]) return 23;
+
     std::cout << "10,000 tiles, max sweep slice " << peak
-              << ", selection, viewport and directory changes passed\n";
+              << ", selection, viewport, directory changes and RAW bursts passed\n";
 }

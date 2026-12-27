@@ -91,6 +91,12 @@ void Image16::setScanline(int row, const unsigned char* buffer, int bps, unsigne
                 for (int i = 0; i < width; ++i) {
                     r(row, i) = g(row, i) = b(row, i) = static_cast<unsigned short>(buffer[ix++]) * 257;
                 }
+            } else if (numSamples == 4) {
+                for (int x = 0; x < width; ++x, buffer += 4) {
+                    r(row, x) = buffer[0] * 257;
+                    g(row, x) = buffer[1] * 257;
+                    b(row, x) = buffer[2] * 257;
+                }
             } else {
                 for (int i = 0; i < width; ++i) {
                     r(row, i) = static_cast<unsigned short>(buffer[ix++]) * 257;
@@ -103,13 +109,26 @@ void Image16::setScanline(int row, const unsigned char* buffer, int bps, unsigne
         }
 
         case (IIOSF_UNSIGNED_SHORT): {
-            const unsigned short* sbuffer = (const unsigned short*) buffer;
-            int ix = 0;
-
-            for (int i = 0; i < width; ++i) {
-                r(row, i) = sbuffer[ix++];
-                g(row, i) = sbuffer[ix++];
-                b(row, i) = sbuffer[ix++];
+            const auto* src = reinterpret_cast<const unsigned short*>(buffer);
+            auto* red = r(row);
+            auto* green = g(row);
+            auto* blue = b(row);
+            if (numSamples == 1) {
+                for (int x = 0; x < width; ++x) {
+                    red[x] = green[x] = blue[x] = src[x];
+                }
+            } else if (numSamples == 4) {
+                for (int x = 0; x < width; ++x, src += 4) {
+                    red[x] = src[0];
+                    green[x] = src[1];
+                    blue[x] = src[2];
+                }
+            } else {
+                for (int x = 0; x < width; ++x, src += 3) {
+                    red[x] = src[0];
+                    green[x] = src[1];
+                    blue[x] = src[2];
+                }
             }
 
             break;

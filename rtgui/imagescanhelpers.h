@@ -35,12 +35,18 @@ std::vector<Glib::ustring> listImageFiles(const Glib::ustring& dirPath);
 // levels (0 = just dirPath). Hidden directories are skipped.
 std::vector<Glib::ustring> listImageFilesRecursive(const Glib::ustring& dirPath, int maxDepth);
 
+struct FolderSidecars;
+
+// A zero time means that the directory cannot be verified.
+std::uint64_t folderWriteTime(const Glib::ustring& path);
+
 // One listing of a folder: its photos, its visible subfolders, and a
 // signature over every photo and .pp3/.xmp sidecar (name, size, write time).
 // The signature changes whenever a file appears, goes, or is rewritten.
 // Never 0 on success; false when the folder can't be read.
 bool listImageFilesStamped(const Glib::ustring& dirPath, std::vector<Glib::ustring>& files,
-                           std::vector<Glib::ustring>& subdirs, std::uint64_t& signature);
+                           std::vector<Glib::ustring>& subdirs, std::uint64_t& signature,
+                           FolderSidecars* sidecars = nullptr);
 
 // Load CacheImageData from the data cache without creating a Thumbnail.
 bool loadCacheDataForFile(const Glib::ustring& fpath, CacheImageData& cid);

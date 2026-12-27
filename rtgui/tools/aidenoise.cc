@@ -131,6 +131,9 @@ AIDenoise::AIDenoise () : FoldableToolPanel(this, TOOL_NAME, M("TP_AIDENOISE_LAB
             blend->setValue(savedBlend_);
             onDenoiseClicked();
         } else {
+            if (activeRequest_) {
+                onCancelClicked();
+            }
             // Save current blend and zero it out
             savedBlend_ = blend->getValue();
             blend->setValue(0);
@@ -179,29 +182,7 @@ AIDenoise::AIDenoise () : FoldableToolPanel(this, TOOL_NAME, M("TP_AIDENOISE_LAB
 
     cancelBtn->signal_clicked().connect(sigc::mem_fun(*this, &AIDenoise::onCancelClicked));
 
-    // Register callback so the status label updates when detection finishes
     auto& aidm = rtengine::AIDenoiseManager::getInstance();
-    aidm.setDetectDoneCallback([this](bool success) {
-        Glib::signal_idle().connect_once([this, success]() {
-            const bool fromClick = detectFromClick_;
-            detectFromClick_ = false;
-            // A synchronous check already continued in onDenoiseClicked.
-            // Its queued callback must not replace the active ring or a failure.
-            if (fromClick || activeRequest_) {
-                return;
-            }
-            if (success) {
-                updateStatus(M("TP_AIDENOISE_STATUS_READY"));
-                // A click that ran the check carries on by itself.
-                if (activateCheck_->get_active() && !imagePath_.empty()) {
-                    onDenoiseClicked();
-                }
-            } else {
-                updateStatus(M("TP_AIDENOISE_STATUS_NOT_AVAILABLE"));
-            }
-        });
-    });
-
     // Show initial status based on current detection state
     if (aidm.isAvailable()) {
         statusLabel->set_text(M("TP_AIDENOISE_STATUS_READY"));
@@ -321,13 +302,32 @@ void AIDenoise::trimValues (rtengine::procparams::ProcParams* pp)
     blend->trimValue(pp->aiDenoise.blend);
 }
 
+AIDenoise::~AIDenoise()
+{
+    retireRequest();
+}
+
+void AIDenoise::retireRequest()
+{
+    if (activeRequest_) {
+        activeRequest_->cancelled = true;
+        activeRequest_.reset();
+    }
+}
+
 void AIDenoise::setImagePath (const Glib::ustring& path)
 {
+    if (activeRequest_ && path != imagePath_) {
+        onCancelClicked();
+    }
     imagePath_ = path;
 }
 
 void AIDenoise::setImProcCoordinator (rtengine::StagedImageProcessor* ipc)
 {
+    if (activeRequest_ && ipc != ipc_) {
+        onCancelClicked();
+    }
     ipc_ = ipc;
 }
 
@@ -353,7 +353,6 @@ void AIDenoise::onDenoiseClicked ()
     if (!aidm.isAvailable()) {
         // detect() is now a quick file check that returns at once: go on with
         // this click instead of making the user press Denoise twice.
-        detectFromClick_ = true;
         aidm.detect();
         if (!aidm.isAvailable()) {
             updateStatus(M("TP_AIDENOISE_STATUS_NOT_AVAILABLE"));
@@ -376,14 +375,6 @@ void AIDenoise::onDenoiseClicked ()
         return;
     }
 
-    std::unique_ptr<rtengine::Imagefloat> inputImage =
-        ipc_->createDemosaicedImage();
-    if (!inputImage) {
-        updateStatus(M("TP_AIDENOISE_STATUS_PREPAREFAILED"));
-        cancelBtn->set_sensitive(false);
-        return;
-    }
-
     // Read current params from the UI
     rtengine::procparams::AIDenoiseParams params;
     params.enabled = getEnabled();
@@ -391,22 +382,11 @@ void AIDenoise::onDenoiseClicked ()
     params.blend = blend->getValue();
     params.useGpu = useGpu->get_active();
 
-    // Get actual ISO from image metadata
-    int actualIso = 0;
-    if (ipc_) {
-        const auto* md = ipc_->getInitialImage()->getMetaData();
-        if (md) {
-            actualIso = md->getISOSpeed();
-        }
-    }
-    fprintf(stderr, "AI Denoise: actual ISO from EXIF = %d\n", actualIso);
-
-    activeRequest_ = std::make_shared<const Glib::ustring>(imagePath_);
-    const std::weak_ptr<const Glib::ustring> request = activeRequest_;
-    aidm.startDenoising(
-        imagePath_,
-        params,
-        std::move(inputImage),
+    activeRequest_ = std::make_shared<rtengine::AIDenoiseRequest>();
+    activeRequest_->path = imagePath_;
+    activeRequest_->params = params;
+    const std::weak_ptr<rtengine::AIDenoiseRequest> request = activeRequest_;
+    activeRequest_->progress =
         // The engine reports completed tile batches on a 0..100 scale.
         [this, request, lastStep = 0](double progress) mutable {
             if (request.expired() || !std::isfinite(progress)) {
@@ -420,28 +400,34 @@ void AIDenoise::onDenoiseClicked ()
             }
             lastStep = step;
             Glib::signal_idle().connect_once([this, request, fraction]() {
-                if (!request.expired()) {
+                const auto token = request.lock();
+                if (token && !token->cancelled && activeRequest_ == token) {
                     progress_->set_fraction(fraction);
                     progress_->queue_draw();
                 }
             });
-        },
+        };
+    activeRequest_->done =
         [this, request](bool success, const Glib::ustring& message) {
             Glib::signal_idle().connect_once([this, request, success, message]() {
                 // Cancellation, a retry or closing the panel retires the token.
-                const auto imagePath = request.lock();
-                if (!imagePath) {
+                const auto token = request.lock();
+                if (!token || token->cancelled || activeRequest_ != token) {
                     return;
                 }
-                activeRequest_.reset();
+                // A queued progress callback may outlive both completion
+                // and this panel while the executor still owns its task.
+                retireRequest();
                 cancelBtn->set_sensitive(false);
                 if (success) {
                     updateStatus(M("TP_AIDENOISE_STATUS_COMPLETE"));
-                    if (imagePath_ == *imagePath && listener && getEnabled()) {
+                    if (imagePath_ == token->path && listener && getEnabled()) {
                         listener->panelChanged(EvAIDNBlend,
                             Glib::ustring::format(std::setw(2), std::fixed,
                                 std::setprecision(1), blend->getValue()));
                     }
+                } else if (message.empty()) {
+                    updateStatus(M("TP_AIDENOISE_STATUS_PREPAREFAILED"));
                 } else {
                     // Extract a clean error message from stderr output
                     Glib::ustring cleanMsg = message;
@@ -469,15 +455,13 @@ void AIDenoise::onDenoiseClicked ()
                     updateStatus(cleanMsg);
                 }
             });
-        },
-        actualIso
-    );
+        };
+    rtengine::requestAIDenoise(ipc_, activeRequest_);
 }
 
 void AIDenoise::onCancelClicked ()
 {
-    activeRequest_.reset();
-    rtengine::AIDenoiseManager::getInstance().cancel();
+    retireRequest();
     updateStatus(M("TP_AIDENOISE_STATUS_CANCELLED"));
     cancelBtn->set_sensitive(false);
 }

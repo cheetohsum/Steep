@@ -40,6 +40,19 @@ class Image8;
 
 class RawImage: public DCraw
 {
+    friend class RawImageSource;
+    void getPreprocessCoefficients(float* pre, float* scale, bool automatic);
+
+    struct PreprocessWB {
+        const float* pixels = nullptr;
+        int width = 0, height = 0;
+        unsigned filters = 0;
+        int pattern[6][6];
+        int white[4];
+        float black[4], fallback[4];
+        float pre[4], scale[4];
+    } preprocessWB_;
+
 public:
 
     explicit RawImage(const Glib::ustring &name);

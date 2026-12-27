@@ -18,6 +18,8 @@
  */
 #include "previewwindow.h"
 
+#include <algorithm>
+
 #include "cursormanager.h"
 #include "guiutils.h"
 #include "hidpi.h"
@@ -27,8 +29,8 @@
 
 #include "rtengine/procparams.h"
 
-PreviewWindow::PreviewWindow () : previewHandler(nullptr), mainCropWin(nullptr), imageArea(nullptr), imgW(0), imgH(0),
-    zoom(0.0), press_x(0), press_y(0), isMoving(false), needsUpdate(false), cursor_type(CSUndefined)
+PreviewWindow::PreviewWindow () : previewHandler(nullptr), mainCropWin(nullptr), imageArea(nullptr),
+    press_x(0), press_y(0), isMoving(false), cursor_type(CSUndefined)
 
 {
     set_name("PreviewWindow");
@@ -50,46 +52,75 @@ void PreviewWindow::getObservedFrameArea (int& x, int& y, int& w, int& h)
         int cropX, cropY, cropW, cropH;
         mainCropWin->getCropRectangle (cropX, cropY, cropW, cropH);
         // translate it to screen coordinates
-        x = round(cropX * zoom);
-        y = round(cropY * zoom);
-        w = round(cropW * zoom);
-        h = round(cropH * zoom);
+        x = round(cropX * geometry.zoom);
+        y = round(cropY * geometry.zoom);
+        w = round(cropW * geometry.zoom);
+        h = round(cropH * geometry.zoom);
     }
 }
 
-void PreviewWindow::updatePreviewImage ()
+void PreviewWindow::requestDraw()
 {
-    Glib::RefPtr<Gdk::Window> wind = get_window();
-
-    if( ! wind ) {
-        needsUpdate = true;
-        return;
+    // A hidden popup retains its GdkWindow. GTK coalesces draws while
+    // mapped, and will paint the latest revision on the next map.
+    if (get_mapped()) {
+        queue_draw();
     }
+}
 
+void PreviewWindow::clearPreview()
+{
     backBuffer.clear();
-    if (!previewHandler) {
-        needsUpdate = true;
-        return;
+    geometry = {};
+    // A transiently missing preview must not swallow the button release
+    // that ends an active remote pan in the main crop window.
+}
+
+bool PreviewWindow::updatePreviewImage()
+{
+    const auto logical = hidpi::LogicalSize::forWidget(this);
+    const int scale = RTScalable::getScaleForWidget(this);
+    steep::preview::NavigatorRequest request{logical.width, logical.height, scale};
+    if (!previewHandler || logical.width <= 0 || logical.height <= 0 || scale <= 0
+        || previewHandler->getFitLogicalZoom(logical, request.revision) <= 0) {
+        clearPreview();
+        return false;
     }
 
-    int scale = RTScalable::getScaleForWidget(this);
-    auto logical = hidpi::LogicalSize::forWidget(this);
-
-    hidpi::DevicePixbuf result = previewHandler->getRoughImage(logical, scale, zoom);
-    if (!result.pixbuf()) {
-        needsUpdate = true;
-        return;
+    auto crop = previewHandler->getCropParams();
+    if (crop.enabled) {
+        const auto& options = App::get().options();
+        switch (options.cropGuides) {
+        case Options::CROP_GUIDE_NONE:
+            crop.guide = rtengine::procparams::CropParams::Guide::NONE;
+            break;
+        case Options::CROP_GUIDE_FRAME:
+            crop.guide = rtengine::procparams::CropParams::Guide::FRAME;
+            break;
+        default:
+            break;
+        }
+        request.cropped = true;
+        request.crop = {crop.x, crop.y, crop.w, crop.h};
+        request.guide = static_cast<int>(crop.guide);
+        std::copy_n(options.cutOverlayBrush.begin(), request.overlay.size(), request.overlay.begin());
     }
-    
-    hidpi::ScaledDeviceSize device = result.size();
-    imgW = device.width;
-    imgH = device.height;
+    if (backBuffer && geometry.request == request) {
+        return true;
+    }
 
-    backBuffer = Cairo::RefPtr<BackBuffer> ( new BackBuffer(
-        device.width, device.height, Cairo::FORMAT_ARGB32) );
+    double zoom = 0.0;
+    const auto result = previewHandler->getRoughImage(logical, scale, zoom);
+    if (!result.pixbuf() || zoom <= 0) {
+        clearPreview();
+        return false;
+    }
+
+    const auto device = result.size();
+    backBuffer = Cairo::RefPtr<BackBuffer>(new BackBuffer(device.width, device.height, Cairo::FORMAT_ARGB32));
     if (!backBuffer->surfaceCreated()) {
-        needsUpdate = true;
-        return;
+        clearPreview();
+        return false;
     }
     Cairo::RefPtr<Cairo::ImageSurface> surface = backBuffer->getSurface();
     hidpi::setDeviceScale(surface, device.device_scale);
@@ -108,88 +139,61 @@ void PreviewWindow::updatePreviewImage ()
     cc->rectangle(0, 0, device.width, device.height);
     cc->fill();
 
-    if (previewHandler->getCropParams().enabled) {
-        rtengine::procparams::CropParams cparams = previewHandler->getCropParams();
-        switch (App::get().options().cropGuides) {
-        case Options::CROP_GUIDE_NONE:
-            cparams.guide = rtengine::procparams::CropParams::Guide::NONE;
-            break;
-        case Options::CROP_GUIDE_FRAME:
-            cparams.guide = rtengine::procparams::CropParams::Guide::FRAME;
-            break;
-        default:
-            break;
-        }
-        drawCrop (cc, 0, 0, imgW, imgH, imgW, imgH, 0, 0, zoom, cparams, true, false);
+    geometry = steep::preview::NavigatorGeometry::fit(request, device.width, device.height, zoom);
+    if (crop.enabled) {
+        drawCrop(cc, 0, 0, geometry.width, geometry.height, geometry.width, geometry.height,
+                 0, 0, zoom, crop, true, false);
     }
+    return true;
 }
 
-void PreviewWindow::setPreviewHandler (PreviewHandler* ph)
+void PreviewWindow::setPreviewHandler(PreviewHandler* ph)
 {
-
+    if (previewHandler == ph) {
+        return;
+    }
+    // Different handlers can have identical revision numbers.
+    clearPreview();
     previewHandler = ph;
-
     if (previewHandler) {
-        previewHandler->addPreviewImageListener (this);
+        previewHandler->addPreviewImageListener(this);
     }
+    requestDraw();
 }
 
-void PreviewWindow::on_resized (Gtk::Allocation& req)
+void PreviewWindow::on_resized(Gtk::Allocation&)
 {
-
-    updatePreviewImage ();
-    queue_draw ();
+    requestDraw();
 }
 
-bool PreviewWindow::on_draw(const ::Cairo::RefPtr< Cairo::Context> &cr)
+bool PreviewWindow::on_draw(const ::Cairo::RefPtr<Cairo::Context>& cr)
 {
-    if (!backBuffer) return true;
-
-    const Glib::RefPtr<Gtk::StyleContext> style = get_style_context();
+    if (!get_mapped()) {
+        return true;
+    }
+    const auto style = get_style_context();
     style->render_background(cr, 0, 0, get_width(), get_height());
 
-    int bufferW, bufferH;
-    bufferW = backBuffer->getWidth();
-    bufferH = backBuffer->getHeight();
-
-    if (!mainCropWin && imageArea) {
-        mainCropWin = imageArea->getMainCropWindow ();
-
-        if (mainCropWin) {
-            mainCropWin->addCropWindowListener (this);
-        }
-    }
-
-    auto deviceSize = hidpi::ScaledDeviceSize::forWidget(this);
-    const int scale = deviceSize.device_scale;
-
-    if ((deviceSize.width != bufferW && deviceSize.height != bufferH) || needsUpdate) {
-        needsUpdate = false;
-        updatePreviewImage ();
-    }
-    // updatePreviewImage may clear the buffer
-    if (!backBuffer || !backBuffer->surfaceCreated()) {
-        needsUpdate = true;
+    if (!updatePreviewImage()) {
         return true;
+    }
+    if (!mainCropWin && imageArea) {
+        setImageArea(imageArea);
     }
 
     cr->save();
-
-    int x_offset = static_cast<double>(deviceSize.width - bufferW) / scale / 2;
-    int y_offset = static_cast<double>(deviceSize.height - bufferH) / scale / 2;
-    cr->translate(x_offset, y_offset);
-
+    cr->translate(geometry.offsetX, geometry.offsetY);
     backBuffer->copySurface(cr, nullptr);
 
-    if (mainCropWin && zoom > 0.0) {
+    if (mainCropWin) {
         int x, y, w, h;
-        getObservedFrameArea (x, y, w, h);
-        if (x>0 || y>0 || w < imgW || h < imgH) {
-            const double s = scale;
-            double rectX = x + 0.5 * s;
-            double rectY = y + 0.5 * s;
-            double rectW = std::min(w, (int)(imgW - x)) - 1 * s;
-            double rectH = std::min(h, (int)(imgH - y)) - 1 * s;
+        getObservedFrameArea(x, y, w, h);
+        if (geometry.frameVisible(x, y, w, h)) {
+            const double s = geometry.request.scale;
+            const double rectX = x + 0.5 * s;
+            const double rectY = y + 0.5 * s;
+            const double rectW = std::min(double(w), geometry.width - x) - s;
+            const double rectH = std::min(double(h), geometry.height - y) - s;
 
             // draw a black "shadow" line
             cr->set_source_rgba (0.0, 0.0, 0.0, 0.65);
@@ -213,37 +217,40 @@ bool PreviewWindow::on_draw(const ::Cairo::RefPtr< Cairo::Context> &cr)
     return true;
 }
 
-void PreviewWindow::previewImageChanged ()
+void PreviewWindow::previewImageChanged()
 {
-
-    updatePreviewImage ();
-    queue_draw ();
+    requestDraw();
 }
 
-void PreviewWindow::setImageArea (ImageArea* ia)
+void PreviewWindow::setImageArea(ImageArea* ia)
 {
-
     imageArea = ia;
-    mainCropWin = ia->getMainCropWindow ();
-
+    auto* window = ia ? ia->getMainCropWindow() : nullptr;
+    if (mainCropWin == window) {
+        return;
+    }
     if (mainCropWin) {
-        mainCropWin->addCropWindowListener (this);
+        mainCropWin->delCropWindowListener(this);
+    }
+    mainCropWin = window;
+    if (mainCropWin) {
+        mainCropWin->addCropWindowListener(this);
     }
 }
 
 void PreviewWindow::cropPositionChanged(CropWindow* w)
 {
-    queue_draw ();
+    requestDraw();
 }
 
 void PreviewWindow::cropWindowSizeChanged(CropWindow* w)
 {
-    queue_draw ();
+    requestDraw();
 }
 
 void PreviewWindow::cropZoomChanged(CropWindow* w)
 {
-    queue_draw ();
+    requestDraw();
 }
 
 void PreviewWindow::initialImageArrived()
@@ -253,19 +260,19 @@ void PreviewWindow::initialImageArrived()
 bool PreviewWindow::on_motion_notify_event (GdkEventMotion* event)
 {
 
-    if (!mainCropWin) {
+    if (!mainCropWin || !backBuffer) {
         return true;
     }
 
     int x, y, w, h;
     getObservedFrameArea (x, y, w, h);
-    if (x>0 || y>0 || w < imgW || h < imgH) {
-        bool inside =     event->x > x - 6 && event->x < x + w - 1 + 6 && event->y > y - 6 && event->y < y + h - 1 + 6;
+    if (geometry.frameVisible(x, y, w, h)) {
+        const bool inside = geometry.overFrame(event->x, event->y, x, y, w, h);
 
         CursorShape newType;
 
         if (isMoving) {
-            mainCropWin->remoteMove ((event->x - press_x) / zoom, (event->y - press_y) / zoom);
+            mainCropWin->remoteMove ((event->x - press_x) / geometry.zoom, (event->y - press_y) / geometry.zoom);
             press_x = event->x;
             press_y = event->y;
             newType = CSHandClosed;
@@ -287,13 +294,13 @@ bool PreviewWindow::on_motion_notify_event (GdkEventMotion* event)
 bool PreviewWindow::on_button_press_event (GdkEventButton* event)
 {
 
-    if (!mainCropWin) {
+    if (!mainCropWin || !backBuffer) {
         return true;
     }
 
     int x, y, w, h;
     getObservedFrameArea (x, y, w, h);
-    if (x>0 || y>0 || w < imgW || h < imgH) {
+    if (geometry.frameVisible(x, y, w, h)) {
 
         if (!isMoving) {
             isMoving = true;

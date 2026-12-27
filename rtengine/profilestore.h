@@ -154,18 +154,10 @@ private:
     /** whereas we have to load all profile at init time or one by one upon request */
     bool loadAll;
 
-    /** @brief Method to recursively parse a profile folder with a level depth arbitrarily limited to 3
-      *
-      * @param realPath       current full path of the scanned directory ; e.g.:  ~/MyProfiles/
-      * @param virtualPath    current full path that will be saved in "options" ; must start with either ${U} or ${G},
-      *                       standing for User's and Global's (RT) profile folder, respectively
-      * @param currDir        name of the directory to scan; it's the last element of the virtualPath
-      * @param parentId       path entry of the parent folder
-      * @param level          current level of the directory tree
-      * @param displayLevel0  if true, level 0 is created in order to have a User's and Bundled profiles separation (i.e. 2 root directories are expected)
-      *                       if false, only one root directory is expected
-      */
-    bool parseDir (Glib::ustring& realPath, Glib::ustring& virtualPath, Glib::ustring& currDir, unsigned int parentId, unsigned char level, bool displayLevel0);
+    struct ProfileBatch;
+    // Returns true if this folder or any descendant contains a usable profile.
+    bool parseDir(ProfileBatch& batch, const Glib::ustring& realPath, const Glib::ustring& virtualPath,
+                  Glib::ustring currDir, unsigned parentId, unsigned level, bool displayLevel0);
     /** @brief Will parse the profiles's dir only once. Subsequent call to this function will be ignored unless the profile list has been cleared
      */
     void parseProfilesOnce ();

@@ -70,6 +70,10 @@ std::unique_ptr<Imagefloat> buildAIMaskInput(ImageSource* source,
 bool ensureAIMasks(ImageSource* source, const procparams::ProcParams& params,
                    const ColorTemp& wb, bool multiThread, bool needDepth = false);
 
+// Restore compatible editor maps without reading any pixels. As with
+// buildAIMaskInput the caller must hold the pipeline lock.
+bool restoreArchivedAIMasks(ImageSource* source, const procparams::ProcParams& params, std::uint64_t key);
+
 // Whether any local adjustment masks by depth (FOREGROUND/BACKGROUND_DEPTH),
 // the only thing that pays for a depth estimate in the AI mask paths.
 bool aiMasksNeedDepth(const procparams::ProcParams& params);

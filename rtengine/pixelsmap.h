@@ -19,6 +19,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
 */
 
+#include <cassert>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -73,6 +74,15 @@ public:
     void set(int x, int y)
     {
         pm[y * w + x / (base_t_size * 8)] |= (base_t)1 << (x % (base_t_size * 8)) ;
+    }
+
+    // A group starting at a multiple of 16 never crosses a bitmap word.
+    void setAligned16(int x, int y, uint16_t bits)
+    {
+        constexpr int wordBits = base_t_size * 8;
+        static_assert(wordBits % 16 == 0, "Bitmap words must contain whole groups");
+        assert(x % 16 == 0);
+        pm[y * w + x / wordBits] |= static_cast<base_t>(bits) << (x % wordBits);
     }
 
     // set pixels from a list

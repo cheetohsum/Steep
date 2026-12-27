@@ -84,6 +84,12 @@ class RTWindow;
 // Batch actions in the browser (paste, Auto Edit, auto-level) wrote each file
 // from the GUI thread, which froze the window while a sleeping disk woke up.
 void queueThumbnailParamsFlush (Thumbnail* thm);
+// Prioritise the affected photo before copying its sidecar or changing its path.
+void waitForThumbnailSaves (Thumbnail* thm, bool changingName);
+bool thumbnailSavesPending ();
+// Background deletion brackets unlinking so queued retries cannot recreate a PP3.
+void prepareThumbnailDeletion (const std::vector<Glib::ustring>& files);
+void finishThumbnailDeletion (const Glib::ustring& file, bool removed);
 
 class EditorPanel final :
     public Gtk::Box,
@@ -723,7 +729,9 @@ private:
     Glib::ustring queuedProcessingFile_;
 
     rtengine::HistogramObservable* histogram_observable;
-    Options::ScopeType histogram_scope_type;
+    std::atomic<Options::ScopeType> histogram_scope_type;
+    std::atomic<bool> histogramAttached_{false};
+    std::mutex histogramDeliveryMutex_;
     Glib::ustring lastSyncedEditorDir_;  // prevent redundant dir browser scroll resets
     Glib::ustring pendingEditorDirSyncDir_;
     std::chrono::steady_clock::time_point pendingEditorDirSyncDue_;

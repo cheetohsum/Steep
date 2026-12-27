@@ -1,4 +1,11 @@
 #include "gradingpresets.h"
+#include "lab_resize_tests.h"
+#include "preview_conversion_tests.h"
+#include "repair_color_tests.h"
+#include "repair_delta_tests.h"
+#include "detail_processing_tests.h"
+#include "denoise_overlap_tests.h"
+#include "filmnegative_inversion_tests.h"
 #include "paramsedited.h"
 #include "rtengine/imagefloat.h"
 #include "rtengine/improcfun.h"
@@ -40,8 +47,18 @@ int main(int argc, char** argv)
 {
     try {
         Gio::init();
+        checkPreviewConversionCache();
+        checkSubjectUsage();
+        checkRepairColor();
+        checkWorkingDeltas();
+        checkLabCropResize();
+        checkDetailProcessing();
+        checkDenoiseOverlap();
+        checkDenoiseDct();
+        checkFilmNegativeInversion();
         require(argc == 2, "usage: steep-grading-tests <empty scratch directory>");
         const Glib::ustring directory(argv[1]);
+        checkBulkReads(directory);
         auto presets = bundled();
         require(presets.size() == 24, "twenty-four bundled grades");
         std::set<std::string> ids;

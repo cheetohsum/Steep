@@ -26,6 +26,7 @@ namespace rtengine
 {
 
 class ImageIO;
+class PreviewColorCache;
 
 namespace procparams
 {
@@ -112,7 +113,9 @@ public:
     }
 
     void        convertColorSpace(Imagefloat* image, const procparams::ColorManagementParams &cmp, const ColorTemp &wb) override;// RAWParams raw will not be used for non-raw files (see imagesource.h)
-    static void colorSpaceConversion (Imagefloat* im, const procparams::ColorManagementParams &cmp, cmsHPROFILE embedded, IIOSampleFormat sampleFormat);
+    void convertPreviewColorSpace(Imagefloat* image, const procparams::ColorManagementParams& cmp, PreviewColorCache& cache);
+    static void colorSpaceConversion(Imagefloat* im, const procparams::ColorManagementParams& cmp,
+                                     cmsHPROFILE embedded, IIOSampleFormat sampleFormat, PreviewColorCache* cache = nullptr);
 
     bool        isRGBSourceModified() const override
     {

@@ -1116,6 +1116,8 @@ BENCHFUN
    
     rgbSourceModified = false;
     opposedBackup_.valid = false;
+    previewBoxes_.reset();
+    syncMemAccount();
 }
 
 // To call Capture Sharpening from Improcoordinator for Selective Editing

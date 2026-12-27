@@ -104,6 +104,13 @@ protected:
     void keepDetailWindowsInView_();
     // Photo switch: the previous photo's last frame fades out over the new
     // photo's first frame, which is painted at once underneath it.
+    struct FitPreview {
+        Cairo::RefPtr<Cairo::Surface> surface;
+        std::uint64_t revision = 0;
+        int targetWidth = 0, targetHeight = 0, deviceScale = 0;
+        int width = 0, height = 0;
+    };
+    FitPreview fitPreview_;
     CropWindow::PaintedFrame switchFadeFrame_;
     double switchFadeAlpha_ = 0.0;
     steep::motion::Handle switchFade_;

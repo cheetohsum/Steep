@@ -26,12 +26,42 @@
 
 #include <glibmm/ustring.h>
 
+#include "colortemp.h"
 #include "imagefloat.h"
 #include "procparams.h"
 #include "rtgui/threadutils.h"
 
 namespace rtengine
 {
+
+class StagedImageProcessor;
+// The processor is the sole long-lived owner. Inference and the cache
+// keep weak references so they cannot revive a superseded input.
+struct AIDenoiseSource {
+    ColorTemp wb;
+    procparams::CoarseTransformParams coarse;
+    procparams::ToneCurveParams tone;
+    procparams::RAWParams raw;
+    procparams::LensProfParams lens;
+    procparams::CaptureSharpeningParams sharpen;
+    procparams::RetinexParams retinex;
+    Glib::ustring workingProfile;
+
+    AIDenoiseSource(const ColorTemp& current, const procparams::ProcParams& params);
+    bool matches(const ColorTemp& current, const procparams::ProcParams& params) const;
+};
+
+// One cancellable request spans the source-preparation task and inference.
+// Callbacks use weak references so a closed editor cannot be kept alive.
+struct AIDenoiseRequest {
+    Glib::ustring path;
+    procparams::AIDenoiseParams params;
+    std::atomic<bool> cancelled{false};
+    std::function<void(double)> progress;
+    std::function<void(bool, const Glib::ustring&)> done;
+};
+
+void requestAIDenoise(StagedImageProcessor* processor, const std::shared_ptr<AIDenoiseRequest>& request);
 
 // AIDenoiseManager runs RawRefinery's TreeNet denoise model natively via
 // ONNX Runtime (with DirectML acceleration on Windows). There is no Python
@@ -57,15 +87,10 @@ public:
     void detect();
     void setDetectDoneCallback(std::function<void(bool)> cb) { detectDoneCb_ = cb; }
 
-    void startDenoising(
-        const Glib::ustring& rawPath,
-        const procparams::AIDenoiseParams& params,
-        std::unique_ptr<Imagefloat> inputImage,
-        std::function<void(double)> progressCb,
-        std::function<void(bool, const Glib::ustring&)> doneCb,
-        int iso = 0
-    );
-    void cancel();
+    void startDenoising(const std::shared_ptr<AIDenoiseRequest>& request,
+                        const std::shared_ptr<const AIDenoiseSource>& source,
+                        std::unique_ptr<Imagefloat> inputImage, int iso);
+    bool canReuse(const AIDenoiseRequest& request, const std::shared_ptr<const AIDenoiseSource>& source) const;
 
     // Runs the same denoise on the calling thread and hands the result back
     // without touching the cache, so an export of a photo the cache does not
@@ -76,10 +101,12 @@ public:
         int iso,
         Glib::ustring* error = nullptr);
 
-    bool isCacheValid(const Glib::ustring& rawPath, double iso) const;
+    // Validate and acquire the same immutable image in one critical section.
+    std::shared_ptr<const Imagefloat> getCachedResult(const Glib::ustring& rawPath,
+        const procparams::ProcParams& params, const ColorTemp& wb) const;
+    // Identity probe for the edit benchmark only. Never use for rendering.
     std::shared_ptr<const Imagefloat> getCachedResult() const;
-    void setCachedResult(std::unique_ptr<Imagefloat> result,
-                         const Glib::ustring& rawPath, double iso);
+
     void clearCache();
     // The result is a full-resolution float image (~300 MB at 26 MP) that
     // nothing else frees. Dropped when its photo is closed...
@@ -115,7 +142,7 @@ private:
     std::atomic<bool> available_;
     std::atomic<bool> detecting_;
     std::atomic<bool> running_;
-    std::atomic<bool> cancelled_;
+
     std::function<void(bool)> detectDoneCb_;
 
     // Result cache
@@ -123,6 +150,10 @@ private:
     std::shared_ptr<Imagefloat> cachedResult_;
     Glib::ustring cachedRawPath_;
     double cachedIso_;
+    bool cachedGpu_ = false;
+    std::weak_ptr<const AIDenoiseSource> cachedSource_;
+    bool setCachedResult(std::unique_ptr<Imagefloat> result, const AIDenoiseRequest& request,
+                         const std::weak_ptr<const AIDenoiseSource>& source);
 };
 
 } // namespace rtengine

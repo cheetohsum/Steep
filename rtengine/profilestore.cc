@@ -20,8 +20,8 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -29,6 +29,7 @@
 #include <glibmm/miscutils.h>
 
 #include "profilestore.h"
+#include "profilefolders.h"
 
 #include "dynamicprofile.h"
 #include "procparams.h"
@@ -122,70 +123,27 @@ void ProfileStore::parseProfiles ()
     parseProfilesOnce ();
 }
 
-namespace
-{
+struct ProfileStore::ProfileBatch {
+    struct Loaded {
+        std::unique_ptr<AutoPartialProfile> profile;
+        int result = 1;
+    };
 
-// Every profile file under the profile roots, loaded ahead of the walk by a
-// few threads: the bundled library is a few hundred pp3s and loading them one
-// by one was ~180 ms of every launch (and of every steep-cli run). parseDir
-// takes each from here in its own order, so the store comes out the same.
-struct PreloadedProfile {
-    rtengine::procparams::AutoPartialProfile* profile = nullptr;
-    int result = 1;
+    rtengine::detail::ProfileFolders scan{App::PARAM_FILE_EXTENSION};
+    std::vector<Loaded> loaded;
+
+    void preload();
 };
 
-std::unordered_map<std::string, PreloadedProfile>* preloadedProfiles = nullptr;
-
-bool isProfileFile(const Glib::ustring& name)
+void ProfileStore::ProfileBatch::preload()
 {
-    const size_t lastdot = name.find_last_of('.');
-    return lastdot != Glib::ustring::npos && lastdot == name.length() - 4
-        && name.substr(lastdot).casefold() == App::PARAM_FILE_EXTENSION;
-}
-
-void collectProfileFiles(const Glib::ustring& dirPath, std::vector<Glib::ustring>& out, int depth)
-{
-    if (depth > 16 || dirPath.empty() || !Glib::file_test(dirPath, Glib::FILE_TEST_IS_DIR)) {
-        return;
-    }
-
-    try {
-        Glib::Dir dir(dirPath);
-
-        for (Glib::DirIterator i = dir.begin(); i != dir.end(); ++i) {
-            const Glib::ustring name = *i;
-
-            if (name == "." || name == "..") {
-                continue;
-            }
-
-            const Glib::ustring path = Glib::build_filename(dirPath, name);
-
-            if (Glib::file_test(path, Glib::FILE_TEST_IS_DIR)) {
-                collectProfileFiles(path, out, depth + 1);
-            } else if (isProfileFile(name)) {
-                out.push_back(path);
-            }
-        }
-    } catch (const Glib::Exception&) {
-    }
-}
-
-void preloadProfiles(const std::vector<Glib::ustring>& roots, std::unordered_map<std::string, PreloadedProfile>& into)
-{
-    std::vector<Glib::ustring> files;
-
-    for (const auto& root : roots) {
-        collectProfileFiles(root, files, 0);
-    }
-
-    std::vector<PreloadedProfile> loaded(files.size());
+    const auto& files = scan.files;
+    loaded.resize(files.size());
     std::atomic<size_t> next(0);
     const auto work = [&]() {
         for (size_t k = next++; k < files.size(); k = next++) {
-            auto* profile = new rtengine::procparams::AutoPartialProfile();
-            loaded[k].result = profile->load(files[k]);
-            loaded[k].profile = profile;
+            loaded[k].profile = std::make_unique<AutoPartialProfile>();
+            loaded[k].result = loaded[k].profile->load(files[k]);
         }
     };
 
@@ -202,15 +160,7 @@ void preloadProfiles(const std::vector<Glib::ustring>& roots, std::unordered_map
     for (auto& thread : threads) {
         thread.join();
     }
-
-    for (size_t k = 0; k < files.size(); ++k) {
-        auto& slot = into[files[k].raw()];
-        delete slot.profile;   // the same file twice (a root inside the other): keep one
-        slot = loaded[k];
-    }
 }
-
-} // namespace
 
 void ProfileStore::_parseProfiles ()
 {
@@ -227,35 +177,20 @@ void ProfileStore::_parseProfiles ()
     Glib::ustring p2 = options.getGlobalProfilePath();
     bool displayLevel0 = options.useBundledProfiles && !p1.empty() && !p2.empty() && p1 != p2;
 
-    std::unordered_map<std::string, PreloadedProfile> preloaded;
-    {
-        std::vector<Glib::ustring> roots;
-        if (!p1.empty()) {
-            roots.push_back(p1);
-        }
-        if (p1.empty() || displayLevel0) {
-            roots.push_back(p2);
-        }
-        preloadProfiles(roots, preloaded);
-    }
-    preloadedProfiles = &preloaded;
-
-    Glib::ustring virtualPath;
-    Glib::ustring currDir;
+    ProfileBatch batch;
     if (!p1.empty()) {
-        virtualPath = "${U}";
-        currDir = "${U}";
-        parseDir (p1, virtualPath, currDir, 0, 0, displayLevel0);
+        batch.scan.collect(p1);
     }
     if (p1.empty() || displayLevel0) {
-        virtualPath = "${G}";
-        currDir = "${G}";
-        parseDir (p2, virtualPath, currDir, 0, 0, displayLevel0);
+        batch.scan.collect(p2);
     }
+    batch.preload();
 
-    preloadedProfiles = nullptr;
-    for (auto& entry : preloaded) {
-        delete entry.second.profile;   // files the walk did not take
+    if (!p1.empty()) {
+        parseDir(batch, p1, "${U}", "${U}", 0, 0, displayLevel0);
+    }
+    if (p1.empty() || displayLevel0) {
+        parseDir(batch, p2, "${G}", "${G}", 0, 0, displayLevel0);
     }
 
     // Keep personal profiles ahead of bundled profiles at the root. Both
@@ -317,106 +252,69 @@ void ProfileStore::_parseProfiles ()
     }
 }
 
-/// @return Returns true if some files has been found (directories are ignored)
-bool ProfileStore::parseDir (Glib::ustring& realPath, Glib::ustring& virtualPath, Glib::ustring& currDir, unsigned int parentId, unsigned char level, bool displayLevel0)
+bool ProfileStore::parseDir(ProfileBatch& batch, const Glib::ustring& realPath, const Glib::ustring& virtualPath,
+                            Glib::ustring currDir, unsigned parentId, unsigned level, bool displayLevel0)
 {
+    const auto* listing = batch.scan.read(realPath, level);
+    if (!listing) {
+        return false;
+    }
+
+    const auto folder = static_cast<unsigned>(folders.size());
+    folders.push_back(virtualPath);
+    if (level > 0 || displayLevel0) {
+        if (currDir == "${U}") {
+            currDir = M ("PROFILEPANEL_MYPROFILES");
+        } else if (currDir == "${G}") {
+            currDir = M ("PROFILEPANEL_GLOBALPROFILES");
+        }
+        entries.push_back(new ProfileStoreEntry(currDir, PSET_FOLDER, parentId, folder));
+    }
+
     bool fileFound = false;
-
-    // reload the available profiles from the profile dir
-    if (!realPath.empty() && Glib::file_test (realPath, Glib::FILE_TEST_EXISTS) && Glib::file_test (realPath, Glib::FILE_TEST_IS_DIR)) {
-        unsigned int folder = 0; // folder's own Id
-
-        // add this entry to the folder list
-        folders.push_back (virtualPath);
-        folder = (unsigned int) (folders.size()) - 1;
-
-        if (level > 0 || displayLevel0) {
-            // replace the virtual folder name by a localized text
-            if (currDir == "${U}") {
-                currDir = M ("PROFILEPANEL_MYPROFILES");
-            } else if (currDir == "${G}") {
-                currDir = M ("PROFILEPANEL_GLOBALPROFILES");
+    for (const auto& item : *listing) {
+        if (item.directory) {
+            const auto child = Glib::build_filename(virtualPath, item.name);
+            if (parseDir(batch, item.path, child, item.name, folder, level + 1, false)) {
+                fileFound = true;
             }
-
-            // add this localized text to the file list
-            entries.push_back ( new ProfileStoreEntry (currDir, PSET_FOLDER, parentId, folder) );
+            continue;
         }
 
-        // walking through the directory
-        Glib::Dir* dir = new Glib::Dir (realPath);
-
-        for (Glib::DirIterator i = dir->begin(); i != dir->end(); ++i) {
-            currDir = *i;
-
-            if (currDir == "." || currDir == "..") {
-                continue;
-            }
-
-            Glib::ustring fname = Glib::build_filename (realPath, currDir);
-
-            if (Glib::file_test (fname, Glib::FILE_TEST_IS_DIR)) {
-                Glib::ustring vp (Glib::build_filename (virtualPath, currDir));
-                Glib::ustring rp (Glib::build_filename (realPath,    currDir));
-                fileFound = parseDir (rp, vp, currDir, folder, level + 1, 0);
-            } else {
-                size_t lastdot = currDir.find_last_of ('.');
-
-                if (lastdot != Glib::ustring::npos && lastdot == currDir.length() - 4 && currDir.substr (lastdot).casefold() == App::PARAM_FILE_EXTENSION) {
-                    // file found
-                    if (settings->verbose) {
-                        printf ("Processing file %s...", fname.c_str());
-                    }
-
-                    Glib::ustring name = currDir.substr (0, lastdot);
-
-                    // create the partial profile
-                    AutoPartialProfile *pProf = nullptr;
-                    int res = 1;
-                    if (preloadedProfiles) {
-                        const auto preloadedIt = preloadedProfiles->find(fname.raw());
-                        if (preloadedIt != preloadedProfiles->end() && preloadedIt->second.profile) {
-                            pProf = preloadedIt->second.profile;
-                            res = preloadedIt->second.result;
-                            preloadedIt->second.profile = nullptr;
-                        }
-                    }
-                    if (!pProf) {
-                        pProf = new AutoPartialProfile();
-                        res = pProf->load (fname);
-                    }
-
-                    if (!res && pProf->pparams->ppVersion >= 220) {
-                        fileFound = true;
-
-                        if (settings->verbose) {
-                            printf ("OK\n");
-                        }
-
-                        // adding this file to the list
-                        ProfileStoreEntry* filePSE = new ProfileStoreEntry (name, PSET_FILE, folder, 0);
-                        entries.push_back (filePSE);
-
-                        // map the partial profile
-                        partProfiles[filePSE] = pProf;
-                        //partProfiles.insert( std::pair<ProfileStoreEntry*, rtengine::procparams::AutoPartialProfile*> (filePSE, pProf) );
-                    } else if (settings->verbose) {
-                        printf ("failed!\n");
-                    }
-                }
-            }
+        if (settings->verbose) {
+            printf("Processing file %s...", item.path.c_str());
         }
 
-        delete dir;
+        // A changed directory, a deep tree, or another root containing
+        // the same path may not have a preloaded profile available.
+        ProfileBatch::Loaded file;
+        if (item.slot < batch.loaded.size()) {
+            file = std::move(batch.loaded[item.slot]);
+        }
+        if (!file.profile) {
+            file.profile = std::make_unique<AutoPartialProfile>();
+            file.result = file.profile->load(item.path);
+        }
+
+        if (!file.result && file.profile->pparams->ppVersion >= 220) {
+            fileFound = true;
+            if (settings->verbose) {
+                printf("OK\n");
+            }
+            const auto name = item.name.substr(0, item.name.find_last_of('.'));
+            auto* entry = new ProfileStoreEntry(name, PSET_FILE, folder, 0);
+            entries.push_back(entry);
+            partProfiles[entry] = file.profile.release();
+        } else if (settings->verbose) {
+            printf("failed!\n");
+        }
     }
 
     if (!fileFound && (level > 0 || displayLevel0)) {
-        // no files found in this level, we delete the subdirectory entry
         folders.pop_back();
-
         delete entries.back();
         entries.pop_back();
     }
-
     return fileFound;
 }
 

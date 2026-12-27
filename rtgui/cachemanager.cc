@@ -230,22 +230,15 @@ void CacheManager::deleteEntry (const Glib::ustring& fname)
 
     MyMutex::MyLock lock (mutex);
 
-    // check if it is opened
-    auto iterator = openEntries.find (fnameKey);
-
-    if (iterator == openEntries.end ()) {
-        deleteFiles (fname, getMD5 (fname), true, true);
-        return;
+    // openEntries is a non-owning index. The browser has already released
+    // its references; editor, writer and undo holders release their own.
+    const auto it = openEntries.find(fnameKey);
+    const std::string md5 = it != openEntries.end() ? it->second->getMD5() : getMD5(fname);
+    if (it != openEntries.end()) {
+        openEntries.erase(it);
     }
-
-    auto thumbnail = iterator->second;
-
-    if (thumbnail->decreaseRefCacheMgr () == 0) {
-        // If the ref count is not zero, it is open in the editor and the thumbnail can not be deleted.
-        openEntries.erase (iterator);
-        deleteFiles (fname, thumbnail->getMD5 (), true, true);
-        delete thumbnail;
-    }
+    deleteFiles(fname, md5, true, true);
+    invalidateMD5(fname);
 }
 
 void CacheManager::clearFromCache (const Glib::ustring& fname, bool purge) const
@@ -312,11 +305,18 @@ void CacheManager::renameEntry (const std::string& oldfilename, const std::strin
 
 void CacheManager::closeThumbnail (Thumbnail* thumbnail)
 {
-    const std::string fnameKey = thumbnail->getFileName().raw();
-
     {
         MyMutex::MyLock lock (mutex);
-        openEntries.erase (fnameKey);
+        // getEntry may have acquired another reference while the releaser
+        // was waiting. Commit the last decrement and unlink atomically with
+        // respect to both lookup paths. A deleted file can have a new owner.
+        if (thumbnail->decreaseRefCacheMgr() != 0) {
+            return;
+        }
+        const auto it = openEntries.find(thumbnail->getFileName().raw());
+        if (it != openEntries.end() && it->second == thumbnail) {
+            openEntries.erase(it);
+        }
     }
     // Delete outside the lock — destructor may do work and we don't want
     // to block getEntry() calls from the preview loader thread pool.

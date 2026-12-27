@@ -16,14 +16,13 @@
  */
 #include "imagescanhelpers.h"
 
-#include <algorithm>
+#include "sidecarscan.h"
+
 #ifdef _WIN32
 #include "rtengine/leanwindows.h"
 #endif
 
 #include <algorithm>
-#include <climits>
-#include <cstring>
 #include <memory>
 
 #include <giomm.h>
@@ -37,79 +36,10 @@
 
 #include "../rtengine/rtengine.h"
 
-namespace
-{
-
-// Minimal line scanner over a keyfile's [General] section: reads integer and
-// boolean values without constructing a Glib::KeyFile. Returns false if the
-// section is absent. Stops at the next section header.
-struct GeneralValues {
-    long rank = -1;
-    long rating = -1;
-    long colorLabel = -1;
-    long pickLabel = LONG_MIN;
-    int supported = -1; // -1 unknown, 0 false, 1 true
-};
-
-bool scanGeneralSection(const char* data, size_t length, GeneralValues& values)
-{
-    const char* pos = data;
-    const char* const end = data + length;
-    bool inGeneral = false;
-    bool sawGeneral = false;
-
-    const auto lineValue = [](const char* line, const char* lineEnd, const char* key, size_t keyLen) -> const char* {
-        if (static_cast<size_t>(lineEnd - line) <= keyLen || strncmp(line, key, keyLen) != 0 || line[keyLen] != '=') {
-            return nullptr;
-        }
-
-        return line + keyLen + 1;
-    };
-
-    while (pos < end) {
-        const char* lineEnd = pos;
-
-        while (lineEnd < end && *lineEnd != '\n' && *lineEnd != '\r') {
-            ++lineEnd;
-        }
-
-        if (pos < lineEnd) {
-            if (*pos == '[') {
-                if (inGeneral) {
-                    break; // [General] ended
-                }
-
-                inGeneral = strncmp(pos, "[General]", 9) == 0;
-                sawGeneral = sawGeneral || inGeneral;
-            } else if (inGeneral) {
-                if (const char* v = lineValue(pos, lineEnd, "Rank", 4)) {
-                    values.rank = strtol(v, nullptr, 10);
-                } else if (const char* v2 = lineValue(pos, lineEnd, "Rating", 6)) {
-                    values.rating = strtol(v2, nullptr, 10);
-                } else if (const char* v3 = lineValue(pos, lineEnd, "ColorLabel", 10)) {
-                    values.colorLabel = strtol(v3, nullptr, 10);
-                } else if (const char* v4 = lineValue(pos, lineEnd, "PickLabel", 9)) {
-                    values.pickLabel = strtol(v4, nullptr, 10);
-                } else if (const char* v5 = lineValue(pos, lineEnd, "Supported", 9)) {
-                    values.supported = strncmp(v5, "true", 4) == 0 ? 1 : 0;
-                }
-            }
-        }
-
-        while (lineEnd < end && (*lineEnd == '\n' || *lineEnd == '\r')) {
-            ++lineEnd;
-        }
-
-        pos = lineEnd;
-    }
-
-    return sawGeneral;
-}
-
-} // namespace
-
 namespace imagescan
 {
+
+using detail::GeneralValues;
 
 std::vector<Glib::ustring> listImageFiles(const Glib::ustring& dirPath)
 {
@@ -184,9 +114,28 @@ std::vector<Glib::ustring> listImageFilesRecursive(const Glib::ustring& dirPath,
     return result;
 }
 
-bool listImageFilesStamped(const Glib::ustring& dirPath, std::vector<Glib::ustring>& files,
-                           std::vector<Glib::ustring>& subdirs, std::uint64_t& signature)
+std::uint64_t folderWriteTime(const Glib::ustring& path)
 {
+    try {
+        const auto info = Gio::File::create_for_path(path)->query_info("time::modified,time::modified-usec");
+        if (!info->has_attribute(G_FILE_ATTRIBUTE_TIME_MODIFIED)) {
+            return 0;
+        }
+        return info->get_attribute_uint64(G_FILE_ATTRIBUTE_TIME_MODIFIED) * 1000000
+             + info->get_attribute_uint32(G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC);
+    } catch (const Glib::Error&) {
+        return 0;
+    }
+}
+
+bool listImageFilesStamped(const Glib::ustring& dirPath, std::vector<Glib::ustring>& files,
+                           std::vector<Glib::ustring>& subdirs, std::uint64_t& signature,
+                           FolderSidecars* sidecars)
+{
+    if (sidecars) {
+        sidecars->photos.clear();
+        sidecars->stamp = folderWriteTime(dirPath);
+    }
     const auto& exts = App::get().options().parsedExtensionsSet;
     struct Item {
         std::string name;
@@ -205,6 +154,9 @@ bool listImageFilesStamped(const Glib::ustring& dirPath, std::vector<Glib::ustri
         const bool photo = exts.count(ext) > 0;
         if (photo) {
             files.push_back(Glib::build_filename(dirPath, name));
+        }
+        if (sidecars && ext == "pp3") {
+            sidecars->add(name);
         }
         if (photo || ext == "pp3" || ext == "xmp") {
             items.push_back({name.casefold().raw(), size, mtime});
@@ -228,6 +180,7 @@ bool listImageFilesStamped(const Glib::ustring& dirPath, std::vector<Glib::ustri
     do {
         gchar* utf8 = g_utf16_to_utf8(reinterpret_cast<const gunichar2*>(fd.cFileName), -1, nullptr, nullptr, nullptr);
         if (!utf8) {
+            if (sidecars) sidecars->stamp = 0;
             continue;
         }
         const Glib::ustring name(utf8);
@@ -246,7 +199,11 @@ bool listImageFilesStamped(const Glib::ustring& dirPath, std::vector<Glib::ustri
                                   | fd.ftLastWriteTime.dwLowDateTime;
         consider(name, size, mtime);
     } while (FindNextFileW(h, &fd));
+    const DWORD error = GetLastError();
     FindClose(h);
+    if (error != ERROR_NO_MORE_FILES) {
+        return false; // Do not certify or cache a partial directory scan.
+    }
 #else
     try {
         auto dir = Gio::File::create_for_path(dirPath);
@@ -402,18 +359,8 @@ bool loadCacheDataFast(const Glib::ustring& fpath, CacheImageData& cid)
 
     const Glib::ustring cacheName = cacheMgr->getCacheFileName("data", fpath, ".txt", md5);
 
-    gchar* raw = nullptr;
-    gsize length = 0;
-
-    if (!g_file_get_contents(cacheName.c_str(), &raw, &length, nullptr)) {
-        return false;
-    }
-
     GeneralValues values;
-    const bool ok = scanGeneralSection(raw, length, values);
-    g_free(raw);
-
-    if (!ok) {
+    if (!detail::readGeneral(cacheName, values)) {
         return false;
     }
 
@@ -438,18 +385,8 @@ bool loadCacheDataFast(const Glib::ustring& fpath, CacheImageData& cid)
 
 bool loadPP3OverlaysFast(const Glib::ustring& fpath, CacheImageData& cid)
 {
-    gchar* raw = nullptr;
-    gsize length = 0;
-
-    if (!g_file_get_contents((fpath + ".pp3").c_str(), &raw, &length, nullptr)) {
-        return false;
-    }
-
     GeneralValues values;
-    const bool ok = scanGeneralSection(raw, length, values);
-    g_free(raw);
-
-    if (!ok) {
+    if (!detail::readGeneral(fpath + ".pp3", values)) {
         return false;
     }
 

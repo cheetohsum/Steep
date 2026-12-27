@@ -15,6 +15,9 @@
 
 #include <libraw/libraw.h>
 
+#include <algorithm>
+#include <cstring>
+
 #include "image8.h"
 #include "rawimage.h"
 #include "memguard.h"
@@ -238,6 +241,58 @@ eSensorType RawImage::getSensorType() const
     }
 
     return ST_NONE;
+}
+
+// Only the preprocessing pipeline owns immutable decoded frames. Keep
+// get_colorsCoeff uncached for callers with mutable pixels, including
+// dark/flat frame construction. A frame owns its own result, so selecting
+// another frame or adopting a precomputed image cannot reuse its pixels.
+void RawImage::getPreprocessCoefficients(float* pre, float* scale, bool automatic)
+{
+    float blackLevels[4] = {}; // Keep the caller's c_black intact (issue #5676).
+    if (!automatic || !data || !filters || colors != 3 || settings->verbose) {
+        get_colorsCoeff(pre, scale, blackLevels, automatic);
+        return;
+    }
+
+    // This statistic is measured before dark, flat and user corrections.
+    // FC depends on filters, which can change after pixel compression.
+    // Include the effective levels and fallback multipliers for channels
+    // with no accepted sample blocks.
+    auto& wb = preprocessWB_;
+    if (wb.pixels == data[0] && wb.width == get_width() && wb.height == get_height()
+            && wb.filters == filters && (!isXtrans() || !std::memcmp(wb.pattern, xtrans, sizeof(xtrans)))) {
+        get_colorsCoeff(nullptr, nullptr, blackLevels, false);
+        bool same = true;
+        for (int c = 0; c < 4; ++c) {
+            if (wb.black[c] != blackLevels[c] || wb.white[c] != get_white(c)
+                    || wb.fallback[c] != get_pre_mul(c)) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            std::copy_n(wb.pre, 4, pre);
+            std::copy_n(wb.scale, 4, scale);
+            return;
+        }
+    }
+
+    get_colorsCoeff(pre, scale, blackLevels, true);
+    wb.width = get_width();
+    wb.height = get_height();
+    wb.filters = filters;
+    if (isXtrans()) {
+        std::memcpy(wb.pattern, xtrans, sizeof(xtrans));
+    }
+    for (int c = 0; c < 4; ++c) {
+        wb.black[c] = blackLevels[c];
+        wb.white[c] = get_white(c);
+        wb.fallback[c] = get_pre_mul(c);
+        wb.pre[c] = pre[c];
+        wb.scale[c] = scale[c];
+    }
+    wb.pixels = data[0];
 }
 
 /* Similar to dcraw scale_colors for coeff. calculation, but without actual pixels scaling.
@@ -599,6 +654,7 @@ skip_block:
 
 int RawImage::loadRaw(bool loadData, unsigned int imageNum, bool closeFile, ProgressListener *plistener, double progressRange, bool thumbnailOnly)
 {
+    preprocessWB_.pixels = nullptr;
     ifname = filename.c_str();
     verbose = settings->verbose;
     oprof = nullptr;
@@ -1338,6 +1394,8 @@ float** RawImage::compress_image(unsigned int frameNum, bool freeImage)
         return nullptr;
     }
 
+    // Recompression can overwrite the same allocation in place.
+    preprocessWB_.pixels = nullptr;
     if (isBayer() || isXtrans()) {
         if (!allocation) {
             // shift the beginning of all frames but the first by 32 floats to avoid cache miss conflicts on CPUs which have <= 4-way associative L1-Cache

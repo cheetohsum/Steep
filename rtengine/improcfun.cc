@@ -17,6 +17,8 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <array>
+#include <atomic>
+#include <cassert>
 #include <cmath>
 
 #include <glib.h>
@@ -43,6 +45,7 @@
 #include "improcfun.h"
 #include "perceptualbw.h"
 #include "labimage.h"
+#include "labregion.h"
 #include "pipettebuffer.h"
 #include "procparams.h"
 #include "rt_math.h"
@@ -2901,7 +2904,13 @@ void ImProcFunctions::rgbProc(Imagefloat* working, LabImage* lab, PipetteBuffer 
                                     float dh = h - w.centerH;
                                     if (dh > 0.5f) dh -= 1.f;
                                     if (dh < -0.5f) dh += 1.f;
-                                    float weight = expf(-(dh * dh) * w.invTwoSigmaSq);
+                                    const float exponent = -(dh * dh) * w.invTwoSigmaSq;
+                                    // exp(-7) < 0.001. Keep the original cutoff near the
+                                    // boundary, and re-evaluate hue after every target.
+                                    if (exponent < -7.f) {
+                                        continue;
+                                    }
+                                    const float weight = expf(exponent);
 
                                     if (weight > 0.001f) {
                                         float hShift = w.hueShiftScale * weight;
@@ -5969,7 +5978,8 @@ double ImProcFunctions::getAutoDistor(const Glib::ustring &fname, int thumb_size
     }
 }
 
-void ImProcFunctions::rgb2lab(const Imagefloat &src, LabImage &dst, const Glib::ustring &workingSpace)
+static void rgbToLabWindow(const Imagefloat& src, LabImage& dst, int x, int y,
+                           int W, int H, const Glib::ustring& workingSpace)
 {
     TMatrix wprof = ICCStore::getInstance()->workingSpaceMatrix(workingSpace);
     const float wp[3][3] = {
@@ -5978,9 +5988,6 @@ void ImProcFunctions::rgb2lab(const Imagefloat &src, LabImage &dst, const Glib::
         {static_cast<float>(wprof[2][0]), static_cast<float>(wprof[2][1]), static_cast<float>(wprof[2][2])}
     };
 
-    const int W = src.getWidth();
-    const int H = src.getHeight();
-
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic,16)
 #endif
@@ -5988,11 +5995,22 @@ void ImProcFunctions::rgb2lab(const Imagefloat &src, LabImage &dst, const Glib::
     for (int i = 0; i < H; i++) {
         for (int j = 0; j < W; j++) {
             float X, Y, Z;
-            Color::rgbxyz(src.r(i, j), src.g(i, j), src.b(i, j), X, Y, Z, wp);
+            Color::rgbxyz(src.r(i + y, j + x), src.g(i + y, j + x), src.b(i + y, j + x), X, Y, Z, wp);
             //convert Lab
             Color::XYZ2Lab(X, Y, Z, dst.L[i][j], dst.a[i][j], dst.b[i][j]);
         }
     }
+}
+
+void ImProcFunctions::rgb2lab(const Imagefloat &src, LabImage &dst, const Glib::ustring &workingSpace)
+{
+    rgbToLabWindow(src, dst, 0, 0, src.getWidth(), src.getHeight(), workingSpace);
+}
+
+void rgbToLabRegion(const Imagefloat& src, LabImage& dst, int x, int y, const Glib::ustring& workingSpace)
+{
+    assert(x >= 0 && y >= 0 && dst.W <= src.getWidth() - x && dst.H <= src.getHeight() - y);
+    rgbToLabWindow(src, dst, x, y, dst.W, dst.H, workingSpace);
 }
 
 void ImProcFunctions::rgb2lab(const Image8 &src, int x, int y, int w, int h, float L[], float a[], float b[], const procparams::ColorManagementParams &icm, bool consider_histogram_settings) const
@@ -6128,7 +6146,9 @@ void ImProcFunctions::rgb2lab(std::uint8_t red, std::uint8_t green, std::uint8_t
     b = b_channel[0];
 }
 
-void ImProcFunctions::lab2rgb(const LabImage &src, Imagefloat &dst, const Glib::ustring &workingSpace)
+template<bool cropped>
+static void labToRgbWindow(const LabImage& src, Imagefloat& dst, int x, int y,
+                           const Glib::ustring& workingSpace)
 {
     TMatrix wiprof = ICCStore::getInstance()->workingSpaceInverseMatrix(workingSpace);
     const float wip[3][3] = {
@@ -6137,45 +6157,70 @@ void ImProcFunctions::lab2rgb(const LabImage &src, Imagefloat &dst, const Glib::
         {static_cast<float>(wiprof[2][0]), static_cast<float>(wiprof[2][1]), static_cast<float>(wiprof[2][2])}
     };
 
-    const int W = dst.getWidth();
+    const int right = x + dst.getWidth();
     const int H = dst.getHeight();
 #if defined(__SSE2__) || defined(RT_SIMDE)
     vfloat wipv[3][3];
-
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) {
             wipv[i][j] = F2V(wiprof[i][j]);
         }
     }
 
+    // Scalar and SIMD conversion can round differently. Match the original
+    // full-width groups of four and use scalar math only at the source tail.
+    const int vectorEnd = cropped ? std::min(src.W - 3, right) : right - 3;
 #endif
 
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic,16)
 #endif
-
-    for (int i = 0; i < H; i++) {
-        int j = 0;
+    for (int i = 0; i < H; ++i) {
+        const int row = i + y;
+        int j = x;
 #if defined(__SSE2__) || defined(RT_SIMDE)
-
-        for (; j < W - 3; j += 4) {
+        for (j = x / 4 * 4; j < vectorEnd; j += 4) {
             vfloat X, Y, Z;
             vfloat R, G, B;
-            Color::Lab2XYZ(LVFU(src.L[i][j]), LVFU(src.a[i][j]), LVFU(src.b[i][j]), X, Y, Z);
+            Color::Lab2XYZ(LVFU(src.L[row][j]), LVFU(src.a[row][j]), LVFU(src.b[row][j]), X, Y, Z);
             Color::xyz2rgb(X, Y, Z, R, G, B, wipv);
-            STVFU(dst.r(i, j), R);
-            STVFU(dst.g(i, j), G);
-            STVFU(dst.b(i, j), B);
+            if (cropped && (j < x || j + 4 > right)) {
+                // Only partial groups at the edges need temporary storage.
+                float red[4], green[4], blue[4];
+                STVFU(red[0], R);
+                STVFU(green[0], G);
+                STVFU(blue[0], B);
+                for (int k = std::max(j, x); k < std::min(j + 4, right); ++k) {
+                    dst.r(i, k - x) = red[k - j];
+                    dst.g(i, k - x) = green[k - j];
+                    dst.b(i, k - x) = blue[k - j];
+                }
+            } else {
+                STVFU(dst.r(i, j - x), R);
+                STVFU(dst.g(i, j - x), G);
+                STVFU(dst.b(i, j - x), B);
+            }
         }
-
+        // A narrow crop can start entirely inside the source scalar tail.
+        j = std::max(j, x);
 #endif
-
-        for (; j < W; j++) {
+        for (; j < right; ++j) {
             float X, Y, Z;
-            Color::Lab2XYZ(src.L[i][j], src.a[i][j], src.b[i][j], X, Y, Z);
-            Color::xyz2rgb(X, Y, Z, dst.r(i, j), dst.g(i, j), dst.b(i, j), wip);
+            Color::Lab2XYZ(src.L[row][j], src.a[row][j], src.b[row][j], X, Y, Z);
+            Color::xyz2rgb(X, Y, Z, dst.r(i, j - x), dst.g(i, j - x), dst.b(i, j - x), wip);
         }
     }
+}
+
+void ImProcFunctions::lab2rgb(const LabImage &src, Imagefloat &dst, const Glib::ustring &workingSpace)
+{
+    labToRgbWindow<false>(src, dst, 0, 0, workingSpace);
+}
+
+void labToRgbRegion(const LabImage& src, Imagefloat& dst, int x, int y, const Glib::ustring& workingSpace)
+{
+    assert(x >= 0 && y >= 0 && dst.getWidth() <= src.W - x && dst.getHeight() <= src.H - y);
+    labToRgbWindow<true>(src, dst, x, y, workingSpace);
 }
 
 //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -6263,7 +6308,17 @@ void ImProcFunctions::colorGrading(LabImage *lab, int xstart, int xend, int ysta
     };
 
 #ifdef _OPENMP
-    #pragma omp parallel for if (MultiThread)
+    // Leave room for other photos. A concurrent grade proceeds serially
+    // instead of waiting or starting another team. Keep thumbnails serial.
+    static std::atomic_flag gradingTeam = ATOMIC_FLAG_INIT;
+    const auto pixels = static_cast<long long>(xend - xstart) * (yend - ystart);
+    const int threads = std::min(4, omp_get_max_threads());
+    const bool parallelGrade = MultiThread && multiThread && pixels >= 512 * 512
+        && threads > 1 && !omp_in_parallel()
+        && !gradingTeam.test_and_set(std::memory_order_relaxed);
+    #pragma omp parallel for schedule(static) if (parallelGrade) num_threads(threads)
+#else
+    (void)MultiThread;
 #endif
     for (int y = ystart; y < yend; ++y) {
         for (int x = xstart; x < xend; ++x) {
@@ -6285,6 +6340,11 @@ void ImProcFunctions::colorGrading(LabImage *lab, int xstart, int xend, int ysta
             lab->L[y][x] += static_cast<float>(dL * 327.68); // scale -100..100 to Lab L units
         }
     }
+#ifdef _OPENMP
+    if (parallelGrade) {
+        gradingTeam.clear(std::memory_order_relaxed);
+    }
+#endif
 }
 
 void ImProcFunctions::blendAIDenoise(Imagefloat* orig, const Imagefloat* dn, double blend,

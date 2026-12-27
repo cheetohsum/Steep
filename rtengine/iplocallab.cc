@@ -2486,6 +2486,50 @@ static bool evaluateOverlay(const local_params& lp, array2D<float>& hoverMask, i
     return true;
 }
 
+// Overlay and local rendering must use the same scaled polygon. The caller
+// keeps the snapshot alive while lp borrows its immutable row pointers.
+static PolyMaskCache::Snapshot preparePolygon(local_params& lp, const LocallabParams::LocallabSpot& spot,
+                                              int fw, int fh, int oW, int oH)
+{
+    const auto& pts = spot.polyMaskPoints;
+    if (lp.shapmet != 3 || pts.size() < 6 || oW <= 0 || oH <= 0) {
+        return {};
+    }
+    const float scaleX = fw > 0 ? static_cast<float>(oW) / static_cast<float>(fw) : 1.f;
+    const float scaleY = fh > 0 ? static_cast<float>(oH) / static_cast<float>(fh) : 1.f;
+    const float feather = static_cast<float>(spot.polyMaskFeather) * std::min(scaleX, scaleY);
+    auto mask = PolyMaskCache::getInstance().getOrCreate(pts, feather, scaleX, scaleY, oW, oH);
+    lp.polyMask = *mask;
+    lp.polyMaskW = oW;
+    lp.polyMaskH = oH;
+
+    // Override bounding box with polygon bounds + feather.
+    // For polygon masks the center point may be outside the polygon,
+    // so we must ensure the bbox fully covers the polygon regardless
+    // of center position.
+    float minPx = static_cast<float>(oW), minPy = static_cast<float>(oH);
+    float maxPx = 0.f, maxPy = 0.f;
+    for (size_t i = 0; i + 1 < pts.size(); i += 2) {
+        const float vx = static_cast<float>(pts[i]) * scaleX;
+        const float vy = static_cast<float>(pts[i + 1]) * scaleY;
+        minPx = std::min(minPx, vx);
+        minPy = std::min(minPy, vy);
+        maxPx = std::max(maxPx, vx);
+        maxPy = std::max(maxPy, vy);
+    }
+    // Compute absolute bounds with feather margin, clamped to image
+    const float bx0 = std::max(minPx - feather, 0.f);
+    const float by0 = std::max(minPy - feather, 0.f);
+    const float bx1 = std::min(maxPx + feather, static_cast<float>(oW));
+    const float by1 = std::min(maxPy + feather, static_cast<float>(oH));
+    // Express as distances from center (what lp.lx/ly/lxL/lyT represent)
+    lp.lxL = std::max(lp.xc - bx0, 1.f);
+    lp.lx  = std::max(bx1 - lp.xc, 1.f);
+    lp.lyT = std::max(lp.yc - by0, 1.f);
+    lp.ly  = std::max(by1 - lp.yc, 1.f);
+    return mask;
+}
+
 bool MaskFrame::render(std::vector<unsigned char>& alpha) const
 {
     if (local.spots.empty() || fw < 1 || fh < 1 || skip < 1) return false;
@@ -2493,56 +2537,7 @@ bool MaskFrame::render(std::vector<unsigned char>& alpha) const
     local_params lp{};
     LocwavCurve curve;
     calcLocalParams(0, oW, oH, local, lp, false, true, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, curve, false);
-    array2D<float> polyMaskBuf;
-    if (lp.shapmet == 3) {
-        const auto& pts = local.spots.at(sp).polyMaskPoints;
-        if (pts.size() >= 6) { // need at least 3 vertices (6 ints)
-            const float scaleX = (fw > 0) ? static_cast<float>(oW) / static_cast<float>(fw) : 1.f;
-            const float scaleY = (fh > 0) ? static_cast<float>(oH) / static_cast<float>(fh) : 1.f;
-            const float feather = static_cast<float>(local.spots.at(sp).polyMaskFeather)
-                                * std::min(scaleX, scaleY);
-
-            {
-                std::vector<std::pair<float, float>> vertices;
-                vertices.reserve(pts.size() / 2);
-                for (size_t i = 0; i + 1 < pts.size(); i += 2) {
-                    vertices.emplace_back(static_cast<float>(pts[i]) * scaleX,
-                                          static_cast<float>(pts[i + 1]) * scaleY);
-                }
-                rasterizePolygonMask(vertices, oW, oH, feather, polyMaskBuf);
-
-            }
-            lp.polyMask = polyMaskBuf;
-            lp.polyMaskW = oW;
-            lp.polyMaskH = oH;
-
-            // Override bounding box with polygon bounds + feather.
-            // For polygon masks the center point may be outside the polygon,
-            // so we must ensure the bbox fully covers the polygon regardless
-            // of center position.
-            float minPx = static_cast<float>(oW), minPy = static_cast<float>(oH);
-            float maxPx = 0.f, maxPy = 0.f;
-            for (size_t i = 0; i + 1 < pts.size(); i += 2) {
-                const float vx = static_cast<float>(pts[i]) * scaleX;
-                const float vy = static_cast<float>(pts[i + 1]) * scaleY;
-                minPx = std::min(minPx, vx);
-                minPy = std::min(minPy, vy);
-                maxPx = std::max(maxPx, vx);
-                maxPy = std::max(maxPy, vy);
-            }
-            // Compute absolute bounds with feather margin, clamped to image
-            const float bx0 = std::max(minPx - feather, 0.f);
-            const float by0 = std::max(minPy - feather, 0.f);
-            const float bx1 = std::min(maxPx + feather, static_cast<float>(oW));
-            const float by1 = std::min(maxPy + feather, static_cast<float>(oH));
-            // Express as distances from center (what lp.lx/ly/lxL/lyT represent)
-            lp.lxL = std::max(lp.xc - bx0, 1.f);
-            lp.lx  = std::max(bx1 - lp.xc, 1.f);
-            lp.lyT = std::max(lp.yc - by0, 1.f);
-            lp.ly  = std::max(by1 - lp.yc, 1.f);
-        }
-    }
-
+    const auto polygon = preparePolygon(lp, local.spots.at(sp), fw, fh, oW, oH);
 
     int x0 = std::max(int(lp.xc - lp.lxL), 0), y0 = std::max(int(lp.yc - lp.lyT), 0);
     int x1 = std::min(int(lp.xc + lp.lx), oW), y1 = std::min(int(lp.yc + lp.ly), oH);
@@ -5708,19 +5703,31 @@ void ImProcFunctions::softprocess(const LabImage* bufcolorig, array2D<float> &bu
 namespace {
 // The standard exposure path smooths the pre-exposure lightness before
 // applying its curves, even at zero Laplacian. Preserve that rendering.
-// One large and two small immutable entries. Even a fit crop can be
-// small for a local spot. Keep the previous small entry so the alternating
-// navigator and crop can both hit. At most 4200000 * 3 floats retained.
+// Compare exact inputs before generating delta-E weights. Keep one large
+// and two small entries for alternating crops and navigator previews.
+// The three Lab planes and smoothed L occupy at most 4,200,000 * 4 floats.
 struct ExposureBase {
     int width, height, threads;
-    float threshold;
-    std::unique_ptr<float[]> light, weights, smoothed;
+    float threshold, scope, hue, chroma, luma;
+    std::unique_ptr<float[]> input, smoothed;
 
-    bool matches(int w, int h, int team, float lap, const float* input, const float* delta) const {
-        const auto bytes = size_t(w) * h * sizeof(float);
-        return w == width && h == height && team == threads && lap == threshold
-            && !std::memcmp(light.get(), input, bytes)
-            && !std::memcmp(weights.get(), delta, bytes);
+    bool matches(int w, int h, int team, float lap, float diff, float hueRef,
+                 float chromaRef, float lumaRef, const LabImage& lab) const
+    {
+        if (w != width || h != height || team != threads || lap != threshold || diff != scope
+                || hueRef != hue || chromaRef != chroma || lumaRef != luma) {
+            return false;
+        }
+        const auto pixels = std::size_t(w) * h;
+        const auto bytes = std::size_t(w) * sizeof(float);
+        for (int y = 0; y < h; ++y) {
+            const auto* row = input.get() + std::size_t(y) * w;
+            if (std::memcmp(row, lab.L[y], bytes) || std::memcmp(row + pixels, lab.a[y], bytes)
+                    || std::memcmp(row + 2 * pixels, lab.b[y], bytes)) {
+                return false;
+            }
+        }
+        return true;
     }
 };
 }
@@ -5760,11 +5767,8 @@ void ImProcFunctions::exlabLocal(local_params& lp, float strlap, int bfh, int bf
 
             //Laplacian PDE before exposure to smooth L, algorithm exposure leads to increase L differences
             const size_t pixels = size_t(bfwr) * bfhr;
-            std::unique_ptr<float[]> datain(new float[pixels]);
+            const auto start = edittrace::enabled() ? edittrace::nowUs() : 0;
             std::unique_ptr<float[]> dataout;
-            std::unique_ptr<float[]> dE(new float[pixels]);
-
-            deltaEforLaplace(dE.get(), diffde, bfwr, bfhr, bufexporig, hueref, chromaref, lumaref);
 
             float alap = strlap * 600.f;
             float blap = strlap * 100.f;
@@ -5779,16 +5783,6 @@ void ImProcFunctions::exlabLocal(local_params& lp, float strlap, int bfh, int bf
                 lap = blap;
             } else {
                 lap = aa * diffde + bb;
-            }
-
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic,16) if (multiThread)
-#endif
-
-            for (int y = 0; y < bfhr; y++) {
-                for (int x = 0; x < bfwr; x++) {
-                    datain[y * bfwr + x] = bufexporig->L[y][x];
-                }
             }
 
             static std::shared_ptr<const ExposureBase> slots[3];
@@ -5807,16 +5801,32 @@ void ImProcFunctions::exlabLocal(local_params& lp, float strlap, int bfh, int bf
 #endif
             auto base = remember ? std::atomic_load(&slot) : nullptr;
             const auto matches = [&](const std::shared_ptr<const ExposureBase>& entry) {
-                return entry && entry->matches(bfwr, bfhr, team, lap, datain.get(), dE.get());
+                return entry && entry->matches(bfwr, bfhr, team, lap, diffde, hueref, chromaref,
+                                               lumaref, *bufexporig);
             };
             bool hit = matches(base);
             if (remember && small && !hit) {
                 base = std::atomic_load(&slots[1]);
                 hit = matches(base);
             }
-            const auto start = edittrace::enabled() ? edittrace::nowUs() : 0;
             if (!hit) {
                 base.reset();
+                std::unique_ptr<float[]> dE(new float[pixels]);
+                deltaEforLaplace(dE.get(), diffde, bfwr, bfhr, bufexporig, hueref, chromaref, lumaref);
+                // The solver reads the first plane. Retain a and b only
+                // when publishing a reusable preview entry.
+                std::unique_ptr<float[]> datain(new float[pixels * (remember ? 3 : 1)]);
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic,16) if (multiThread)
+#endif
+                for (int y = 0; y < bfhr; ++y) {
+                    auto* row = datain.get() + std::size_t(y) * bfwr;
+                    std::copy_n(bufexporig->L[y], bfwr, row);
+                    if (remember) {
+                        std::copy_n(bufexporig->a[y], bfwr, row + pixels);
+                        std::copy_n(bufexporig->b[y], bfwr, row + 2 * pixels);
+                    }
+                }
                 dataout.reset(new float[pixels]);
                 {
                     MyMutex::MyLock lock(*fftwMutex);
@@ -5824,7 +5834,7 @@ void ImProcFunctions::exlabLocal(local_params& lp, float strlap, int bfh, int bf
                 }
                 if (remember) {
                     base = std::make_shared<ExposureBase>(ExposureBase{bfwr, bfhr, team, lap,
-                        std::move(datain), std::move(dE), std::move(dataout)});
+                        diffde, hueref, chromaref, lumaref, std::move(datain), std::move(dataout)});
                     if (small) {
                         std::atomic_store(&slots[1], std::atomic_exchange(&slot, base));
                     } else {
@@ -5840,7 +5850,7 @@ void ImProcFunctions::exlabLocal(local_params& lp, float strlap, int bfh, int bf
                 std::copy_n(smoothed + size_t(y) * bfwr, bfwr, bufexporig->L[y]);
             }
             if (edittrace::enabled()) {
-                edittrace::logf("[exposureBase] size=%dx%d hit=%d solveAndCopy=%.2fms",
+                edittrace::logf("[exposureBase] size=%dx%d hit=%d lookupSolveAndCopy=%.2fms",
                     bfwr, bfhr, int(hit), (edittrace::nowUs()-start)/1000.);
             }
         }
@@ -10233,8 +10243,13 @@ void ImProcFunctions::transit_shapedetect2(int sp, float meantm, float stdtm, in
         radius = (2.f + 0.2f * lp.blurSH) / sk;
     }
 
-    const std::unique_ptr<LabImage> origblur(new LabImage(bfw, bfh));
-    std::unique_ptr<LabImage> origblurmask;
+    // This guide is only read by color-similarity weighting. Global,
+    // gradient and open-scope edits still evaluate shape, masks and edges.
+    const bool useScope = !lp.scopeopen && lp.fullim != 3 && lp.shapmet != 2 && varsens != 100.f;
+    std::unique_ptr<LabImage> guide;
+    if (useScope) {
+        guide.reset(new LabImage(bfw, bfh));
+    }
 
     //balance deltaE
     float kL = lp.balance / SQR(327.68f);
@@ -10270,20 +10285,17 @@ void ImProcFunctions::transit_shapedetect2(int sp, float meantm, float stdtm, in
     const bool usemaskall = usemask && (usemaskexp || usemaskvib || usemaskcol || usemaskSH || usemasktm || usemasklc || usemasklog || usemaskcie || usemaskmas);
 
     //blur a little mask
-    if (usemaskall) {
-        origblurmask.reset(new LabImage(bfw, bfh));
+    if (useScope && usemaskall) {
 
 #ifdef _OPENMP
         #pragma omp parallel if (multiThread)
 #endif
         {
-            gaussianBlur(originalmask->L, origblurmask->L, bfw, bfh, radius);
-            gaussianBlur(originalmask->a, origblurmask->a, bfw, bfh, radius);
-            gaussianBlur(originalmask->b, origblurmask->b, bfw, bfh, radius);
+            gaussianBlur(originalmask->L, guide->L, bfw, bfh, radius);
+            gaussianBlur(originalmask->a, guide->a, bfw, bfh, radius);
+            gaussianBlur(originalmask->b, guide->b, bfw, bfh, radius);
         }
     }
-
-
 
     if (lp.equtm && senstype == 8) { //normalize luminance for Tone mapping , at this place we can use for others senstype!
         float *datain = new float[bfh * bfw];
@@ -10344,31 +10356,29 @@ void ImProcFunctions::transit_shapedetect2(int sp, float meantm, float stdtm, in
     }
 
 
+    if (useScope && !usemaskall) {
 #ifdef _OPENMP
-    #pragma omp parallel if (multiThread)
+        #pragma omp parallel if (multiThread)
 #endif
-    {
+        {
 #ifdef _OPENMP
-        #pragma omp for schedule(dynamic,16)
+            #pragma omp for schedule(dynamic,16)
 #endif
 
-        for (int y = 0; y < bfh; y++) {
-            for (int x = 0; x < bfw; x++) {
-                origblur->L[y][x] = original->L[y + ystart][x + xstart];
-                origblur->a[y][x] = original->a[y + ystart][x + xstart];
-                origblur->b[y][x] = original->b[y + ystart][x + xstart];
+            for (int y = 0; y < bfh; y++) {
+                for (int x = 0; x < bfw; x++) {
+                    guide->L[y][x] = original->L[y + ystart][x + xstart];
+                    guide->a[y][x] = original->a[y + ystart][x + xstart];
+                    guide->b[y][x] = original->b[y + ystart][x + xstart];
+                }
             }
+
+            gaussianBlur(guide->L, guide->L, bfw, bfh, radius);
+            gaussianBlur(guide->a, guide->a, bfw, bfh, radius);
+            gaussianBlur(guide->b, guide->b, bfw, bfh, radius);
+
         }
-
-        gaussianBlur(origblur->L, origblur->L, bfw, bfh, radius);
-        gaussianBlur(origblur->a, origblur->a, bfw, bfh, radius);
-        gaussianBlur(origblur->b, origblur->b, bfw, bfh, radius);
-
     }
-
-
-    //choice between original and mask
-    const LabImage *maskptr = usemaskall ? origblurmask.get() : origblur.get();
 
     //parameters deltaE
     int limvarsens = 50;//begin change calculation reduction deltaE
@@ -10424,10 +10434,6 @@ void ImProcFunctions::transit_shapedetect2(int sp, float meantm, float stdtm, in
     #pragma omp parallel if (multiThread)
 #endif
     {
-#if defined(__SSE2__) || defined(RT_SIMDE)
-//        float atan2Buffer[transformed->W] ALIGNED16;//keep in case of
-#endif
-
 #ifdef _OPENMP
         #pragma omp for schedule(dynamic,16)
 #endif
@@ -10435,22 +10441,6 @@ void ImProcFunctions::transit_shapedetect2(int sp, float meantm, float stdtm, in
         for (int y = 0; y < bfh; y++) {
 
             const int loy = y + ystart + cy;
-#if defined(__SSE2__) || defined(RT_SIMDE)
-            /* //keep in case of
-                        int i = 0;
-
-                        for (; i < bfw - 3; i += 4) {
-                            vfloat av = LVFU(maskptr->a[y][i]);
-                            vfloat bv = LVFU(maskptr->b[y][i]);
-                            STVFU(atan2Buffer[i], xatan2f(bv, av));
-                        }
-
-                        for (; i < bfw; i++) {
-                            atan2Buffer[i] = xatan2f(maskptr->b[y][i], maskptr->a[y][i]);
-                        }
-            */
-#endif
-
             for (int x = 0; x < bfw; x++) {
                 const int lox = x + xstart + cx;
                 int zone;
@@ -10497,45 +10487,36 @@ void ImProcFunctions::transit_shapedetect2(int sp, float meantm, float stdtm, in
                 }
 #endif
 
-//                float hueh = 0;
-#if defined(__SSE2__) || defined(RT_SIMDE)
-//                hueh = atan2Buffer[x];
-#else
-//                hueh = xatan2f(maskptr->b[y][x], maskptr->a[y][x]);
-#endif
+                float reducdE = 1.f;
+                if (useScope) {
+                    float rsob = 0.f;
 
-                float rsob = 0.f;
+                    //calculate additive sobel to deltaE
+                    if (blend2 && ((senstype == 1 && lp.struexp > 0.f) || ((senstype == 0) && lp.struco > 0.f))) {
+                        const float csob = xlogf(1.f + rtengine::min(blend2[y][x] / 100.f, 60.f) + 0.001f);
 
-                //calculate additive sobel to deltaE
-                if (blend2 && ((senstype == 1 && lp.struexp > 0.f) || ((senstype == 0) && lp.struco > 0.f))) {
-                    const float csob = xlogf(1.f + rtengine::min(blend2[y][x] / 100.f, 60.f) + 0.001f);
+                        float rs;
 
-                    float rs;
+                        if (k) {
+                            rs = sobelref / csob;
+                        } else {
+                            rs = csob / sobelref;
+                        }
 
-                    if (k) {
-                        rs = sobelref / csob;
-                    } else {
-                        rs = csob / sobelref;
+                        if (rs > 0.f && senstype == 1) {
+                            rsob =  1.1f * lp.struexp * rs;
+                        } else if (rs > 0.f && (senstype == 0)) {
+                            rsob =  1.1f * lp.struco * rs;
+                        }
                     }
 
-                    if (rs > 0.f && senstype == 1) {
-                        rsob =  1.1f * lp.struexp * rs;
-                    } else if (rs > 0.f && (senstype == 0)) {
-                        rsob =  1.1f * lp.struco * rs;
-                    }
-                }
+                    //deltaE
+                    float abdelta2 = SQR(refa - guide->a[y][x]) + SQR(refb - guide->b[y][x]);
+                    float chrodelta2 = SQR(std::sqrt(SQR(guide->a[y][x]) + SQR(guide->b[y][x])) - (chromaref * 327.68f));
+                    float huedelta2 = abdelta2 - chrodelta2;
 
-
-                //deltaE
-                float abdelta2 = SQR(refa - maskptr->a[y][x]) + SQR(refb - maskptr->b[y][x]);
-                float chrodelta2 = SQR(std::sqrt(SQR(maskptr->a[y][x]) + SQR(maskptr->b[y][x])) - (chromaref * 327.68f));
-                float huedelta2 = abdelta2 - chrodelta2;
-
-                const float dE = rsob + std::sqrt(kab * (kch * chrodelta2 + kH * huedelta2) + kL * SQR(refL - maskptr->L[y][x]));
-                //reduction action with deltaE
-                float reducdE = (lp.scopeopen ? 1.f : calcreducdE(dE, maxdE, mindE, maxdElim, mindElim, lp.iterat, limscope, varsens));
-                if(lp.fullim == 3 || lp.shapmet == 2) {//disable scope for Global mode and gradient shape
-                    reducdE = 1.f;
+                    const float dE = rsob + std::sqrt(kab * (kch * chrodelta2 + kH * huedelta2) + kL * SQR(refL - guide->L[y][x]));
+                    reducdE = calcreducdE(dE, maxdE, mindE, maxdElim, mindElim, lp.iterat, limscope, varsens);
                 }
                 if ((senstype == 11 || ( senstype == 31 && lp.islogcie)) && (varsens >= limvarsens)) {
                     int maxvarsens = 90;//arbitrary value to get maximum incidence  
@@ -16110,6 +16091,26 @@ void SymRgb(const float * DataList, const int datalen)
 
 
 
+static void applyLocalStrength(const LabImage& original, LabImage& adjusted, double strength, bool multiThread)
+{
+    // Overall strength defaults to 100%. Avoid an identity read/write pass
+    // over the three planes, retaining the original arithmetic otherwise.
+    const float repart = 1.0 - 0.01 * strength;
+    if (repart == 0.f) {
+        return;
+    }
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic,16) if (multiThread)
+#endif
+    for (int y = 0; y < original.H; ++y) {
+        for (int x = 0; x < original.W; ++x) {
+            adjusted.L[y][x] = intp(repart, original.L[y][x], adjusted.L[y][x]);
+            adjusted.a[y][x] = intp(repart, original.a[y][x], adjusted.a[y][x]);
+            adjusted.b[y][x] = intp(repart, original.b[y][x], adjusted.b[y][x]);
+        }
+    }
+}
+
 void ImProcFunctions::Lab_Local(
     int call, int sp, float** shbuffer, LabImage * original, LabImage * transformed, LabImage * reserved, LabImage * savenormtm, LabImage * savenormreti, LabImage * lastorig, int fw, int fh, int cx, int cy, int oW, int oH, int tX, int tY, int tW, int tH, int sk,
     const LocretigainCurve& locRETgainCcurve, const LocretitransCurve& locRETtransCcurve,
@@ -16210,60 +16211,7 @@ void ImProcFunctions::Lab_Local(
         maskBlendBase.reset(new LabImage(*transformed, true));
     }
 
-    // Pre-rasterize polygon mask if shape is POLY
-    // Polygon vertices are stored in full image coordinates, but processing
-    // may happen at reduced resolution (preview). Scale vertices to match.
-    array2D<float> polyMaskBuf;
-    if (lp.shapmet == 3) {
-        const auto& pts = params->locallab.spots.at(sp).polyMaskPoints;
-        if (pts.size() >= 6) { // need at least 3 vertices (6 ints)
-            const float scaleX = (fw > 0) ? static_cast<float>(oW) / static_cast<float>(fw) : 1.f;
-            const float scaleY = (fh > 0) ? static_cast<float>(oH) / static_cast<float>(fh) : 1.f;
-            const float feather = static_cast<float>(params->locallab.spots.at(sp).polyMaskFeather)
-                                * std::min(scaleX, scaleY);
-
-            // Check cache first to avoid expensive re-rasterization
-            auto& polyCache = PolyMaskCache::getInstance();
-            if (!polyCache.getCached(sp, pts, feather, oW, oH, polyMaskBuf)) {
-                std::vector<std::pair<float, float>> vertices;
-                vertices.reserve(pts.size() / 2);
-                for (size_t i = 0; i + 1 < pts.size(); i += 2) {
-                    vertices.emplace_back(static_cast<float>(pts[i]) * scaleX,
-                                          static_cast<float>(pts[i + 1]) * scaleY);
-                }
-                rasterizePolygonMask(vertices, oW, oH, feather, polyMaskBuf);
-                polyCache.store(sp, pts, feather, oW, oH, polyMaskBuf);
-            }
-            lp.polyMask = polyMaskBuf;
-            lp.polyMaskW = oW;
-            lp.polyMaskH = oH;
-
-            // Override bounding box with polygon bounds + feather.
-            // For polygon masks the center point may be outside the polygon,
-            // so we must ensure the bbox fully covers the polygon regardless
-            // of center position.
-            float minPx = static_cast<float>(oW), minPy = static_cast<float>(oH);
-            float maxPx = 0.f, maxPy = 0.f;
-            for (size_t i = 0; i + 1 < pts.size(); i += 2) {
-                const float vx = static_cast<float>(pts[i]) * scaleX;
-                const float vy = static_cast<float>(pts[i + 1]) * scaleY;
-                minPx = std::min(minPx, vx);
-                minPy = std::min(minPy, vy);
-                maxPx = std::max(maxPx, vx);
-                maxPy = std::max(maxPy, vy);
-            }
-            // Compute absolute bounds with feather margin, clamped to image
-            const float bx0 = std::max(minPx - feather, 0.f);
-            const float by0 = std::max(minPy - feather, 0.f);
-            const float bx1 = std::min(maxPx + feather, static_cast<float>(oW));
-            const float by1 = std::min(maxPy + feather, static_cast<float>(oH));
-            // Express as distances from center (what lp.lx/ly/lxL/lyT represent)
-            lp.lxL = std::max(lp.xc - bx0, 1.f);
-            lp.lx  = std::max(bx1 - lp.xc, 1.f);
-            lp.lyT = std::max(lp.yc - by0, 1.f);
-            lp.ly  = std::max(by1 - lp.yc, 1.f);
-        }
-    }
+    const auto polygon = preparePolygon(lp, params->locallab.spots.at(sp), fw, fh, oW, oH);
 
 #ifdef RT_AI_MASKING
     // AI edits use the prepared mask's cached bounds. This avoids running every
@@ -20248,21 +20196,7 @@ void ImProcFunctions::Lab_Local(
                 maskrecov(bufexpfin.get(), original, bufmaskorigSH.get(), bfh, bfw, ystart, xstart, hig, low, recoth, decay, invmask, sk, multiThread);
             }
 
-            const float repart = 1.0 - 0.01 * params->locallab.spots.at(sp).reparsh;
-            int bw = bufexporig->W;
-            int bh = bufexporig->H;
-
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic,16) if(multiThread)
-#endif
-
-            for (int x = 0; x < bh; x++) {
-                for (int y = 0; y < bw; y++) {
-                    bufexpfin->L[x][y] = intp(repart, bufexporig->L[x][y], bufexpfin->L[x][y]);
-                    bufexpfin->a[x][y] = intp(repart, bufexporig->a[x][y], bufexpfin->a[x][y]);
-                    bufexpfin->b[x][y] = intp(repart, bufexporig->b[x][y], bufexpfin->b[x][y]);
-                }
-            }
+            applyLocalStrength(*bufexporig, *bufexpfin, params->locallab.spots.at(sp).reparsh, multiThread);
 
             if (lp.recothrs >= 1.f) {
                 if(call == ca1 || call == ca2 || call == ca3) {//call == 2 to run in mode plain image
@@ -20989,21 +20923,7 @@ void ImProcFunctions::Lab_Local(
                     maskrecov(tmp1.get(), original, bufmaskoriglc.get(), bfh, bfw, ystart, xstart, hig, low, recoth, decay, invmask, sk, multiThread);
                 }
 
-                const float repart = 1.0 - 0.01 * params->locallab.spots.at(sp).reparw;
-                int bw = bufgb->W;
-                int bh = bufgb->H;
-
-#ifdef _OPENMP
-                #pragma omp parallel for schedule(dynamic,16) if(multiThread)
-#endif
-
-                for (int x = 0; x < bh; x++) {
-                    for (int y = 0; y < bw; y++) {
-                        tmp1->L[x][y] = intp(repart, bufgb->L[x][y], tmp1->L[x][y]);
-                        tmp1->a[x][y] = intp(repart, bufgb->a[x][y], tmp1->a[x][y]);
-                        tmp1->b[x][y] = intp(repart, bufgb->b[x][y], tmp1->b[x][y]);
-                    }
-                }
+                applyLocalStrength(*bufgb, *tmp1, params->locallab.spots.at(sp).reparw, multiThread);
 
                 if (lp.recothrw >= 1.f) {
                     transit_shapedetect2(sp, 0.f, 0.f, call, 10, bufgb.get(), tmp1.get(), originalmasklc.get(), hueref, chromaref, lumaref, sobelref, 0.f, nullptr, lp, original, transformed, nullptr, LocalLabGradientMode::STANDARD, cx, cy, sk);
@@ -21857,21 +21777,7 @@ void ImProcFunctions::Lab_Local(
 
                     float meansob = 0.f;
 
-                    const float repart = 1.0 - 0.01 * params->locallab.spots.at(sp).reparexp;
-                    int bw = bufexporig->W;
-                    int bh = bufexporig->H;
-
-#ifdef _OPENMP
-                    #pragma omp parallel for schedule(dynamic,16) if(multiThread)
-#endif
-
-                    for (int x = 0; x < bh; x++) {
-                        for (int y = 0; y < bw; y++) {
-                            bufexpfin->L[x][y] = intp(repart, bufexporig->L[x][y], bufexpfin->L[x][y]);
-                            bufexpfin->a[x][y] = intp(repart, bufexporig->a[x][y], bufexpfin->a[x][y]);
-                            bufexpfin->b[x][y] = intp(repart, bufexporig->b[x][y], bufexpfin->b[x][y]);
-                        }
-                    }
+                    applyLocalStrength(*bufexporig, *bufexpfin, params->locallab.spots.at(sp).reparexp, multiThread);
 
                     if (lp.recothre >= 1.f) {
                         transit_shapedetect2(sp, 0.f, 0.f, call, 1, bufexporig.get(), bufexpfin.get(), originalmaskexp.get(), hueref, chromaref, lumaref, sobelref, meansob, blend2, lp, original, transformed, nullptr, LocalLabGradientMode::STANDARD, cx, cy, sk);
@@ -23057,21 +22963,7 @@ void ImProcFunctions::Lab_Local(
                         }
 
                         float meansob = 0.f;
-                        const float repart = 1.0 - 0.01 * params->locallab.spots.at(sp).reparcol;
-                        int bw = bufcolreserv->W;
-                        int bh = bufcolreserv->H;
-
-#ifdef _OPENMP
-                        #pragma omp parallel for schedule(dynamic,16) if(multiThread)
-#endif
-
-                        for (int x = 0; x < bh; x++) {
-                            for (int y = 0; y < bw; y++) {
-                                bufcolfin->L[x][y] = intp(repart, bufcolreserv->L[x][y], bufcolfin->L[x][y]);
-                                bufcolfin->a[x][y] = intp(repart, bufcolreserv->a[x][y], bufcolfin->a[x][y]);
-                                bufcolfin->b[x][y] = intp(repart, bufcolreserv->b[x][y], bufcolfin->b[x][y]);
-                            }
-                        }
+                        applyLocalStrength(*bufcolreserv, *bufcolfin, params->locallab.spots.at(sp).reparcol, multiThread);
 
                         transit_shapedetect2(sp, 0.f, 0.f, call, 0, bufcolreserv.get(), bufcolfin.get(), originalmaskcol.get(), hueref, chromaref, lumaref, sobelref, meansob, blend2, lp, original, transformed, nullptr, LocalLabGradientMode::STANDARD, cx, cy, sk);
                     }
@@ -23196,21 +23088,7 @@ void ImProcFunctions::Lab_Local(
                             maskrecov(bufcolfin.get(), original, bufmaskblurcol.get(), bfh, bfw, ystart, xstart, hig, low, recoth, decay, invmask, sk, multiThread);
                         }
 
-                        const float repart = 1.0 - 0.01 * params->locallab.spots.at(sp).reparcol;
-                        int bw = bufcolorig->W;
-                        int bh = bufcolorig->H;
-
-#ifdef _OPENMP
-                        #pragma omp parallel for schedule(dynamic,16) if(multiThread)
-#endif
-
-                        for (int x = 0; x < bh; x++) {
-                            for (int y = 0; y < bw; y++) {
-                                bufcolfin->L[x][y] = intp(repart, bufcolorig->L[x][y], bufcolfin->L[x][y]);
-                                bufcolfin->a[x][y] = intp(repart, bufcolorig->a[x][y], bufcolfin->a[x][y]);
-                                bufcolfin->b[x][y] = intp(repart, bufcolorig->b[x][y], bufcolfin->b[x][y]);
-                            }
-                        }
+                        applyLocalStrength(*bufcolorig, *bufcolfin, params->locallab.spots.at(sp).reparcol, multiThread);
 
                         float meansob = 0.f;
 
@@ -24338,21 +24216,7 @@ void ImProcFunctions::Lab_Local(
             }
             
 
-            const float repart = 1.0 - 0.01 * params->locallab.spots.at(sp).reparcie;
-            int bw = bufexporig->W;
-            int bh = bufexporig->H;
-
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic,16) if(multiThread)
-#endif
-
-            for (int x = 0; x < bh; x++) {
-                for (int y = 0; y < bw; y++) {
-                    bufexpfin->L[x][y] = intp(repart, bufexporig->L[x][y], bufexpfin->L[x][y]);
-                    bufexpfin->a[x][y] = intp(repart, bufexporig->a[x][y], bufexpfin->a[x][y]);
-                    bufexpfin->b[x][y] = intp(repart, bufexporig->b[x][y], bufexpfin->b[x][y]);
-                }
-            }
+            applyLocalStrength(*bufexporig, *bufexpfin, params->locallab.spots.at(sp).reparcie, multiThread);
 
             if (lp.recothrcie >= 1.f) {
                 transit_shapedetect2(sp, 0.f, 0.f, call, 31, bufexporig.get(), bufexpfin.get(), originalmaskcie.get(), hueref, chromaref, lumaref, sobelref, 0.f, nullptr, lp, original, transformed, nullptr, LocalLabGradientMode::STANDARD, cx, cy, sk);

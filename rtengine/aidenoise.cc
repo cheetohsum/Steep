@@ -74,7 +74,6 @@ AIDenoiseManager::AIDenoiseManager()
     , available_(false)
     , detecting_(false)
     , running_(false)
-    , cancelled_(false)
     , cachedIso_(0)
 {
 }
@@ -609,69 +608,51 @@ void AIDenoiseManager::startDenoising(
 #endif
 
 void AIDenoiseManager::startDenoising(
-    const Glib::ustring& rawPath,
-    const procparams::AIDenoiseParams& params,
-    std::unique_ptr<Imagefloat> inputImage,
-    std::function<void(double)> progressCb,
-    std::function<void(bool, const Glib::ustring&)> doneCb,
-    int iso)
+    const std::shared_ptr<AIDenoiseRequest>& request,
+    const std::shared_ptr<const AIDenoiseSource>& source,
+    std::unique_ptr<Imagefloat> inputImage, int iso)
 {
 #ifndef RT_AI_DENOISE
-    if (doneCb) {
-        doneCb(false, "AI Denoise not compiled in (ONNX Runtime missing).");
-    }
+    request->done(false, "AI Denoise not compiled in (ONNX Runtime missing).");
 #else
     if (!available_ || running_.exchange(true)) {
-        if (doneCb) {
-            doneCb(false, "AI Denoise not available or already running.");
-        }
+        request->done(false, "AI Denoise not available or already running.");
         return;
     }
 
-    if (!inputImage || inputImage->getWidth() <= 0 || inputImage->getHeight() <= 0) {
-        running_ = false;
-        if (doneCb) {
-            doneCb(false, "Could not prepare the image for AI Denoise.");
-        }
-        return;
-    }
+    try {
+        std::thread([this, request, source = std::weak_ptr<const AIDenoiseSource>(source),
+                     inputImage = std::move(inputImage), iso]() mutable {
+            Glib::ustring error;
+            bool success = false;
+            try {
+                if (!request->cancelled && !source.expired()) {
+                    auto result = runInference(request->params, *inputImage, iso, request->progress,
+                                               &request->cancelled, error);
+                    inputImage.reset();
+                    if (result && !request->cancelled) {
+                        request->progress(98);
+                        success = setCachedResult(std::move(result), *request, source);
+                    }
+                }
+            } catch (const std::exception& e) {
+                error = e.what();
+            } catch (...) {
+                error = "AI Denoise failed.";
+            }
 
-    cancelled_ = false;
-
-    std::thread([this, rawPath, params, inputImage = std::move(inputImage),
-                 progressCb, doneCb, iso]() mutable {
-        auto fail = [&](const Glib::ustring& message) {
             running_ = false;
-            if (doneCb) {
-                doneCb(false, message);
+            if (!request->cancelled) {
+                if (success) {
+                    request->progress(100);
+                }
+                request->done(success, error);
             }
-        };
-        auto progress = [&](double value) {
-            if (progressCb) {
-                progressCb(value);
-            }
-        };
-
-        Glib::ustring error;
-        std::unique_ptr<Imagefloat> result =
-            runInference(params, *inputImage, iso, progress, &cancelled_, error);
-
-        if (!result) {
-            return fail(error);
-        }
-
-        progress(98);
-        setCachedResult(
-            std::move(result),
-            rawPath,
-            params.isoConditioning);
-        progress(100);
-
+        }).detach();
+    } catch (...) {
         running_ = false;
-        if (doneCb) {
-            doneCb(true, "");
-        }
-    }).detach();
+        throw;
+    }
 #endif
 }
 
@@ -1109,15 +1090,47 @@ std::unique_ptr<Imagefloat> AIDenoiseManager::denoiseNow(
     return nullptr;
 }
 
-void AIDenoiseManager::cancel()
+AIDenoiseSource::AIDenoiseSource(const ColorTemp& current, const procparams::ProcParams& p)
+    : wb(current), coarse(p.coarse), tone(p.toneCurve), raw(p.raw), lens(p.lensProf),
+      sharpen(p.pdsharpening), retinex(p.retinex), workingProfile(p.icm.workingProfile)
 {
-    cancelled_ = true;
 }
 
-bool AIDenoiseManager::isCacheValid(const Glib::ustring& rawPath, double iso) const
+bool AIDenoiseSource::matches(const ColorTemp& current, const procparams::ProcParams& p) const
+{
+    // getImage uses highlight recovery and clipping, but the ordinary tone
+    // curves, exposure compensation and grading are all applied downstream.
+    const auto& t = p.toneCurve;
+    return wb.getTemp() == current.getTemp() && wb.getGreen() == current.getGreen()
+        && wb.getEqual() == current.getEqual() && wb.getObserver() == current.getObserver()
+        && wb.getMethod() == current.getMethod() && coarse == p.coarse
+        && tone.hrenabled == t.hrenabled
+        && (t.hrenabled ? (tone.method == t.method && tone.hlbl == t.hlbl && tone.hlth == t.hlth)
+                        : tone.clampOOG == t.clampOOG)
+        && raw == p.raw && lens == p.lensProf
+        && sharpen.enabled == p.pdsharpening.enabled && (!sharpen.enabled || sharpen == p.pdsharpening)
+        && retinex.enabled == p.retinex.enabled
+        && (!retinex.enabled || (retinex == p.retinex && workingProfile == p.icm.workingProfile));
+}
+
+bool AIDenoiseManager::canReuse(const AIDenoiseRequest& request,
+                                const std::shared_ptr<const AIDenoiseSource>& source) const
 {
     MyMutex::MyLock lock(cacheMutex_);
-    return cachedResult_ != nullptr && cachedRawPath_ == rawPath && cachedIso_ == iso;
+    return source && cachedResult_ && cachedSource_.lock() == source && cachedRawPath_ == request.path
+        && cachedIso_ == request.params.isoConditioning && cachedGpu_ == request.params.useGpu;
+}
+
+std::shared_ptr<const Imagefloat> AIDenoiseManager::getCachedResult(
+    const Glib::ustring& rawPath, const procparams::ProcParams& params, const ColorTemp& wb) const
+{
+    MyMutex::MyLock lock(cacheMutex_);
+    if (!cachedResult_ || cachedRawPath_ != rawPath || cachedIso_ != params.aiDenoise.isoConditioning
+            || cachedGpu_ != params.aiDenoise.useGpu) {
+        return {};
+    }
+    const auto source = cachedSource_.lock();
+    return source && source->matches(wb, params) ? cachedResult_ : nullptr;
 }
 
 std::shared_ptr<const Imagefloat> AIDenoiseManager::getCachedResult() const
@@ -1126,16 +1139,22 @@ std::shared_ptr<const Imagefloat> AIDenoiseManager::getCachedResult() const
     return cachedResult_;
 }
 
-void AIDenoiseManager::setCachedResult(std::unique_ptr<Imagefloat> result,
-                                       const Glib::ustring& rawPath, double iso)
+bool AIDenoiseManager::setCachedResult(std::unique_ptr<Imagefloat> result, const AIDenoiseRequest& request,
+                                       const std::weak_ptr<const AIDenoiseSource>& source)
 {
     MyMutex::MyLock lock(cacheMutex_);
+    if (request.cancelled || source.expired()) {
+        return false;
+    }
     cachedResult_ = std::shared_ptr<Imagefloat>(std::move(result));
-    cachedRawPath_ = rawPath;
-    cachedIso_ = iso;
+    cachedRawPath_ = request.path;
+    cachedIso_ = request.params.isoConditioning;
+    cachedGpu_ = request.params.useGpu;
+    cachedSource_ = source;
     MemGuard::setGauge("aiDenoiseCache", cachedResult_
         ? static_cast<long long>(cachedResult_->getWidth()) * cachedResult_->getHeight() * 3 * sizeof(float)
         : 0);
+    return true;
 }
 
 void AIDenoiseManager::clearCache()

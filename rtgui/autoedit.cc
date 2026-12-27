@@ -3357,9 +3357,9 @@ AutoGradeFeatures buildSteepAutoEditParamsFeatures(
     Thumbnail& thumbnail,
     SteepAutoEditMode mode,
     const rtengine::procparams::ProcParams& source,
-    rtengine::procparams::ProcParams& result, SteepAutoLook look)
+    rtengine::procparams::ProcParams& result, SteepAutoLook look, SteepAutoPreview* preview)
 {
-    return buildSteepAutoEditParamsInternal(thumbnail, mode, source, result, look, nullptr);
+    return buildSteepAutoEditParamsInternal(thumbnail, mode, source, result, look, preview);
 }
 
 void buildSteepAutoEditParams(

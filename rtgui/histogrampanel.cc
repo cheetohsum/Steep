@@ -619,12 +619,6 @@ void HistogramPanel::type_selected(Gtk::RadioButton* button)
     histogramArea->updateFromOptions();
     // Set pointer invalid for histogramArea
     histogramArea->updatePointer(-1, -1, -1);
-    // Update drawing area
-    // Note: No need to call queue_draw as an update of histogram data
-    // is requested in the type_changed function: queue_draw call will
-    // be performed in update function when updated histogram data are
-    // provided
-    // histogramArea->queue_draw();
 }
 
 void HistogramPanel::type_changed()
@@ -1230,8 +1224,32 @@ void HistogramArea::updateFromOptions ()
     needLuma = options.histogramLuma;
     needChroma = options.histogramChroma;
     drawMode = options.histogramDrawMode;
-    scopeType = options.histogramScopeType;
     needPointer = options.histogramBar;
+
+    if (scopeType != options.histogramScopeType) {
+        scopeType = options.histogramScopeType;
+        if (scopeType != ScopeType::HISTOGRAM && scopeType != ScopeType::HISTOGRAM_RAW) {
+            stopHistogramMorph();
+        }
+        // Switching between already up-to-date scopes (notably waveform
+        // and parade) may not trigger an engine notification. In that case
+        // repaint the cached data once, even with a stationary pointer.
+        bool pending;
+        {
+            std::lock_guard<std::mutex> lock(histogramUpdateMutex_);
+            pending = histogramUpdateIdlePending_;
+        }
+        if (!pending) {
+            queue_draw();
+        }
+    }
+}
+
+void HistogramArea::stopHistogramMorph()
+{
+    morphAnim_.stop();
+    animating = false;
+    anim_t_ = 1.0;
 }
 
 bool HistogramArea::pointerButtonHeld()
@@ -1280,7 +1298,7 @@ void HistogramArea::update(
     // queuing the GTK idle; the source processor can be closed before idle runs.
     const unsigned generation =
         histogramUpdateGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    auto snapshot = std::make_shared<HistogramUpdateSnapshot>(
+    auto snapshot = std::make_unique<HistogramUpdateSnapshot>(
         generation,
         histRed,
         histGreen,
@@ -1302,7 +1320,12 @@ void HistogramArea::update(
     bool scheduleIdle = false;
     {
         std::lock_guard<std::mutex> lock(histogramUpdateMutex_);
-        pendingHistogramUpdate_ = std::move(snapshot);
+        // A slower producer must not replace a newer, already queued frame.
+        if (generation != histogramUpdateGeneration_.load(std::memory_order_acquire)) {
+            return;
+        }
+        // Release a superseded frame outside the lock.
+        pendingHistogramUpdate_.swap(snapshot);
         if (!histogramUpdateIdlePending_) {
             histogramUpdateIdlePending_ = true;
             scheduleIdle = true;
@@ -1315,11 +1338,10 @@ void HistogramArea::update(
 
     idle_register.add(
         [this]() -> bool {
-        std::shared_ptr<const HistogramUpdateSnapshot> snapshot;
+        std::unique_ptr<HistogramUpdateSnapshot> snapshot;
         {
             std::lock_guard<std::mutex> lock(histogramUpdateMutex_);
             snapshot = std::move(pendingHistogramUpdate_);
-            pendingHistogramUpdate_.reset();
             histogramUpdateIdlePending_ = false;
         }
 
@@ -1335,8 +1357,10 @@ void HistogramArea::update(
         }
 
         if (snapshot->histRed) {
-            // Save previous histogram data for animation
-            if (LUT_valid) {
+            // Only the two histogram views interpolate between frames.
+            const bool morph = (scopeType == ScopeType::HISTOGRAM || scopeType == ScopeType::HISTOGRAM_RAW)
+                && !pointerButtonHeld();
+            if (LUT_valid && morph) {
                 prev_rhist = rhist;
                 prev_ghist = ghist;
                 prev_bhist = bhist;
@@ -1361,22 +1385,24 @@ void HistogramArea::update(
                 case ScopeType::PARADE:
                 case ScopeType::WAVEFORM: {
                     MYWRITERLOCK(wave_lock, wave_mutex)
+                    // The idle exclusively owns this frame. Take its row
+                    // storage instead of copying four full planes on GTK.
                     waveform_scale = snapshot->waveformScale;
-                    rwave = snapshot->waveformRed;
-                    gwave = snapshot->waveformGreen;
-                    bwave = snapshot->waveformBlue;
-                    lwave = snapshot->waveformLuma;
+                    rwave.swap(snapshot->waveformRed);
+                    gwave.swap(snapshot->waveformGreen);
+                    bwave.swap(snapshot->waveformBlue);
+                    lwave.swap(snapshot->waveformLuma);
                     parade_buffer_r_dirty = parade_buffer_g_dirty = parade_buffer_b_dirty = wave_buffer_dirty = wave_buffer_luma_dirty = true;
                     break;
                 }
                 case ScopeType::VECTORSCOPE_HS:
                     vectorscope_scale = snapshot->vectorscopeScale;
-                    vect_hs = snapshot->vectorscopeHS;
+                    vect_hs.swap(snapshot->vectorscopeHS);
                     vect_hs_buffer_dirty = true;
                     break;
                 case ScopeType::VECTORSCOPE_HC:
                     vectorscope_scale = snapshot->vectorscopeScale;
-                    vect_hc = snapshot->vectorscopeHC;
+                    vect_hc.swap(snapshot->vectorscopeHC);
                     vect_hc_buffer_dirty = true;
                     break;
                 case ScopeType::NONE:
@@ -1390,10 +1416,8 @@ void HistogramArea::update(
             // Morph from the previous histogram to the new one - but never
             // while dragging: a morph chasing a stream of updates only makes
             // the scope lag behind the slider.
-            if (pointerButtonHeld()) {
-                morphAnim_.stop();
-                animating = false;
-                anim_t_ = 1.0;
+            if (!morph) {
+                stopHistogramMorph();
             } else {
                 animating = true;
                 anim_t_ = 0.0;

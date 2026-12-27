@@ -81,12 +81,16 @@ void hankelRings(const std::vector<double>& edges, const std::vector<const std::
                     rj[j] = edges[j] * besselJ1(2.0 * kPi * nu * edges[j]);
                 }
             }
+            // All kernels share the same ring integrals. The left edge
+            // is dead once its ring is formed, so reuse its slot.
+            for (int i = 0; i < rings; ++i) {
+                rj[i] = s == 0 ? kPi * (edges[i + 1] * edges[i + 1] - edges[i] * edges[i]) : (rj[i + 1] - rj[i]) / nu;
+            }
             for (size_t f = 0; f < values.size(); ++f) {
                 const std::vector<double>& v = *values[f];
                 double acc = 0.0;
                 for (int i = 0; i < rings; ++i) {
-                    const double ring = s == 0 ? kPi * (edges[i + 1] * edges[i + 1] - edges[i] * edges[i]) : (rj[i + 1] - rj[i]) / nu;
-                    acc += v[i] * ring;
+                    acc += v[i] * rj[i];
                 }
                 (*out[f])[s] = static_cast<float>(acc);
             }

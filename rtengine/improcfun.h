@@ -83,6 +83,7 @@ class CieImage;
 class Image8;
 class Imagefloat;
 class LabImage;
+class DetailCache;
 class wavelet_decomposition;
 class ImageSource;
 class ColorTemp;
@@ -323,7 +324,7 @@ enum class BlurType {
     void softprocess(const LabImage* bufcolorig, array2D<float> &buflight, /* float ** bufchro, float ** buf_a, float ** buf_b, */ float rad, int bfh, int bfw, double epsilmax, double epsilmin,  float thres, int sk, bool multiThread);
     void softproc(const LabImage* bufcolorig, const LabImage* bufcolfin, float rad, int bfh, int bfw, float epsilmax, float epsilmin, float thres, int sk, bool multiThread, int flag);
 //    void colorCurve       (LabImage* lold, LabImage* lnew);
-    void sharpening(LabImage* lab, const procparams::SharpeningParams &sharpenParam, bool showMask = false);
+    void sharpening(LabImage* lab, const procparams::SharpeningParams &sharpenParam, bool showMask = false, DetailCache* cache = nullptr);
 
     static void blendAIDenoise(Imagefloat* original, const Imagefloat* denoised, double blend,
                                int srcX = 0, int srcY = 0, int skip = 1);
@@ -373,7 +374,7 @@ enum class BlurType {
     Imagefloat* drawFrame(Imagefloat* rgb, const procparams::FramingParams& params,
                           const FramingData& dims) const;
 
-    void deconvsharpening(float** luminance, float** buffer, const float* const * blend, int W, int H, const procparams::SharpeningParams &sharpenParam, double Scale);
+    void deconvsharpening(float** luminance, float** buffer, const float* const * blend, int W, int H, const procparams::SharpeningParams &sharpenParam, double Scale, DetailCache* cache = nullptr);
     void deconvsharpeningloc(float** luminance, float** buffer, int W, int H, float** loctemp, int damp, double radi, int ite, int amo, int contrast, double blurrad, int sk);
 
     void MLsharpen(LabImage* lab); // Manuel's clarity / sharpening
@@ -700,9 +701,9 @@ enum class BlurType {
     void dehazeloc(Imagefloat *rgb, const procparams::DehazeParams &dehazeParams, int sk, int sp);
     void doubleExposure(Imagefloat *rgb, const procparams::DoubleExposureParams &deParams, const Glib::ustring &workingProfile, int fullW, int fullH, int offX, int offY, float skip, bool fullResPartners);
     void ToneMapFattal02(Imagefloat *rgb, const procparams::FattalToneMappingParams &fatParams, int detail_level, int Lalone, float **Lum, int WW, int HH, int algo, bool sat);
-    void localContrast(LabImage *lab, float **destination, const procparams::LocalContrastParams &localContrastParams, bool fftwlc, double scale);
-    void textureContrast(LabImage *lab, const procparams::TextureParams &params, double scale);
-    void clarityContrast(LabImage *lab, const procparams::ClarityParams &params, double scale);
+    void localContrast(LabImage *lab, float **destination, const procparams::LocalContrastParams &localContrastParams, bool fftwlc, double scale, DetailCache* cache = nullptr);
+    void textureContrast(LabImage *lab, const procparams::TextureParams &params, double scale, DetailCache* cache = nullptr);
+    void clarityContrast(LabImage *lab, const procparams::ClarityParams &params, double scale, DetailCache* cache = nullptr);
     // film, when given, lends the grain its emulsion's character (see
     // graincharacter.h); Film Lab must be enabled for it to take effect.
     void grainEffect(LabImage *lab, const procparams::GrainParams &params, int fw, int fh,

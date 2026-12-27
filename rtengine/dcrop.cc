@@ -37,13 +37,19 @@
 #include "lenspreview.h"
 #include "edittrace.h"
 #include "filmlaboptics.h"
+#include "graincharacter.h"
+#include "grainpreview.h"
+#include "previewrefresh.h"
+#include "panpreview.h"
 #include "guidedfilter.h"
 #include "image8.h"
 #include "imagefloat.h"
 #include "improccoordinator.h"
 #include "labimage.h"
+#include "localpreview.h"
 #include "mytime.h"
 #include "procparams.h"
+#include "rawpipeline.h"
 #include "refreshmap.h"
 #include "rt_math.h"
 #include "utils.h"
@@ -75,6 +81,16 @@ constexpr T skips(T a, T b)
 namespace rtengine
 {
 using rtengine::TMatrix;
+
+struct Crop::PanFrame {
+    int x = 0, y = 0;
+    bool monochrome = false, working = false;
+    Glib::ustring monitor;
+    RenderingIntent intent{};
+    ColorManagementParams icm;
+    std::unique_ptr<LabImage> input;
+    std::unique_ptr<Image8> analysis;
+};
 
 Crop::Crop(ImProcCoordinator* parent, EditDataProvider *editDataProvider, bool isDetailWindow)
     : PipetteBuffer(editDataProvider), origCrop(nullptr), spotCrop(nullptr), laboCrop(nullptr), labnCrop(nullptr), filmLabTapCrop(nullptr),
@@ -200,13 +216,17 @@ bool neverCacheTransform()
 
 }
 
-void Crop::update(int todo, const std::function<bool()>& superseded)
+void Crop::update(int todo, const std::function<bool()>& superseded, bool progressiveRaw)
 {
     // A repair must start from source pixels; see updatePreviewImage.
     if ((todo & M_SPOT) && !(todo & (M_INIT | M_LINDENOISE | M_HDR))) {
         todo |= M_INIT;
     }
     MyMutex::MyLock cropLock(cropMutex);
+    // Any partial, cancelled or unrelated update invalidates the prior
+    // monitor pixels. Re-arm the cache only after both conversions succeed.
+    auto previousPan = std::move(panFrame_);
+    const bool panRequest = todo == ALL && !progressiveRaw;
     ProcParams& params = *parent->params;
 
     // Latency instrumentation: the detail crop is what actually paints the
@@ -275,7 +295,8 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
     const bool wantTrueImage = settledPass || neverSkipTrueImage || listenerNeedsTrue;
 
     // Coordinator passes this crop sat out still have to reach it.
-    todo |= skippedTodo.exchange(0);
+    // A skipped upstream Lab edit invalidates downstream-only replay.
+    todo = mergePreviewRefresh(todo, skippedTodo.exchange(0));
 
     // it something has been reallocated, all processing steps have to be performed
     if (needsinitupdate) {
@@ -308,6 +329,8 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
     // Tells to the ImProcFunctions' tool what is the preview scale, which may lead to some simplifications
     parent->ipf.setScale(skip);
 
+    // Keep a single immutable snapshot for both the crop and its HDR frame.
+    std::shared_ptr<const Imagefloat> denoiseResult;
     Imagefloat* baseCrop = origCrop;
     int widIm = parent->fw;//full image
     int heiIm = parent->fh;
@@ -332,6 +355,10 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
         float autoNRmax = (float) settings->nrautomax;//
 
         params.dirpyrDenoise.getCurves(noiseLCurve, noiseCCurve);
+        // An edit can enable denoise without rerunning RAW preprocessing.
+        // Resolve before the parallel tile loop and only at full resolution.
+        const double denoiseExposure = skip == 1 && params.dirpyrDenoise.enabled
+            ? RawPipeline::denoiseExposure(*parent->imgsrc) : 0.;
 
         const int tilesize = settings->leveldnti == 0 ? 1024 : 768;
         const int overlap = settings->leveldnti == 0 ? 128 : 96;
@@ -493,7 +520,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
                 LUTf gamcurve(65536, 0);
                 float gam, gamthresh, gamslope;
                 parent->ipf.RGB_denoise_infoGamCurve(params.dirpyrDenoise, parent->imgsrc->isRAW(), gamcurve, gam, gamthresh, gamslope);
-                parent->ipf.RGB_denoise_info(origCrop, provicalc, parent->imgsrc->isRAW(), gamcurve, gam, gamthresh, gamslope, params.dirpyrDenoise, parent->imgsrc->getDirPyrDenoiseExpComp(), chaut, Nb, redaut, blueaut, maxredaut, maxblueaut, minredaut, minblueaut, chromina, sigma, lumema, sigma_L, redyel, skinc, nsknc, true);
+                parent->ipf.RGB_denoise_info(origCrop, provicalc, parent->imgsrc->isRAW(), gamcurve, gam, gamthresh, gamslope, params.dirpyrDenoise, denoiseExposure, chaut, Nb, redaut, blueaut, maxredaut, maxblueaut, minredaut, minblueaut, chromina, sigma, lumema, sigma_L, redyel, skinc, nsknc, true);
 //                  printf("redy=%f skin=%f pcskin=%f\n",redyel, skinc,nsknc);
 //                  printf("DCROP skip=%d cha=%4.0f Nb=%d red=%4.0f bl=%4.0f redM=%4.0f bluM=%4.0f  L=%4.0f sigL=%4.0f Ch=%4.0f Si=%4.0f\n",skip, chaut,Nb, redaut,blueaut, maxredaut, maxblueaut, lumema, sigma_L, chromina, sigma);
                 float multip = 1.f;
@@ -612,7 +639,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
                         float pondcorrec = 1.0f;
                         float chaut = 0.f, redaut = 0.f, blueaut = 0.f, maxredaut = 0.f, maxblueaut = 0.f, minredaut = 0.f, minblueaut = 0.f, chromina = 0.f, sigma = 0.f, lumema = 0.f, sigma_L = 0.f, redyel = 0.f, skinc = 0.f, nsknc = 0.f;
                         int nb = 0;
-                        parent->ipf.RGB_denoise_info(origCropPart, provicalc, parent->imgsrc->isRAW(), gamcurve, gam, gamthresh, gamslope, params.dirpyrDenoise, parent->imgsrc->getDirPyrDenoiseExpComp(), chaut, nb, redaut, blueaut, maxredaut, maxblueaut, minredaut, minblueaut, chromina, sigma, lumema, sigma_L, redyel, skinc, nsknc);
+                        parent->ipf.RGB_denoise_info(origCropPart, provicalc, parent->imgsrc->isRAW(), gamcurve, gam, gamthresh, gamslope, params.dirpyrDenoise, denoiseExposure, chaut, nb, redaut, blueaut, maxredaut, maxblueaut, minredaut, minblueaut, chromina, sigma, lumema, sigma_L, redyel, skinc, nsknc);
 
                         //printf("DCROP skip=%d cha=%f red=%f bl=%f redM=%f bluM=%f chrom=%f sigm=%f lum=%f\n",skip, chaut,redaut,blueaut, maxredaut, maxblueaut, chromina, sigma, lumema);
                         Nb[hcr * 3 + wcr] = nb;
@@ -761,15 +788,12 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             parent->imgsrc->getImage(parent->currWB, tr, origCrop, pp, params.toneCurve, params.raw);
         }
 
-        // AI Denoise blending (uses cached result from subprocess)
         if (params.aiDenoise.enabled && params.aiDenoise.blend > 0) {
-            auto& aidm = AIDenoiseManager::getInstance();
-            if (aidm.isCacheValid(parent->imgsrc->getFileName(), params.aiDenoise.isoConditioning)) {
-                const auto dn = aidm.getCachedResult();
-                if (dn) {
-                    ImProcFunctions::blendAIDenoise(origCrop, dn.get(),
-                        params.aiDenoise.blend / 100.0, trafx, trafy, skip);
-                }
+            denoiseResult = AIDenoiseManager::getInstance().getCachedResult(
+                parent->imgsrc->getFileName(), params, parent->currWB);
+            if (denoiseResult) {
+                ImProcFunctions::blendAIDenoise(origCrop, denoiseResult.get(),
+                    params.aiDenoise.blend / 100.0, trafx, trafy, skip);
             }
         }
 
@@ -832,7 +856,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             if (skip == 1 && denoiseParams.enabled) {
 
                 float nresi, highresi;
-                parent->ipf.RGB_denoise(0, origCrop, origCrop, calclum, parent->denoiseInfoStore.ch_M, parent->denoiseInfoStore.max_r, parent->denoiseInfoStore.max_b, parent->imgsrc->isRAW(), /*Roffset,*/ denoiseParams, parent->imgsrc->getDirPyrDenoiseExpComp(), noiseLCurve, noiseCCurve, nresi, highresi);
+                parent->ipf.RGB_denoise(0, origCrop, origCrop, calclum, parent->denoiseInfoStore.ch_M, parent->denoiseInfoStore.max_r, parent->denoiseInfoStore.max_b, parent->imgsrc->isRAW(), /*Roffset,*/ denoiseParams, denoiseExposure, noiseLCurve, noiseCCurve, nresi, highresi);
 
                 AutoChromaListener* const adn = parent->adnListener.load();
                 if (!parent->destroying && adn) {
@@ -856,7 +880,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             parent->ipf.filmNegativeProcess(baseCrop, baseCrop, params.filmNegative);
         }
 
-        parent->imgsrc->convertColorSpace(origCrop, params.icm, parent->currWB);
+        parent->convertPreviewInput(origCrop, parent->cropConversion_);
 
         if (params.filmNegative.enabled && params.filmNegative.colorSpace != FilmNegativeParams::ColorSpace::INPUT) {
             parent->ipf.filmNegativeProcess(baseCrop, baseCrop, params.filmNegative);
@@ -963,14 +987,11 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             // The frame also carries the source-side stages that run ahead
             // of dehaze in the preview; a frame built under other settings
             // for those (or before the AI Denoise result landed) is stale.
-            auto& aidm = AIDenoiseManager::getInstance();
-            const bool aiDenoiseWanted = params.aiDenoise.enabled && params.aiDenoise.blend > 0;
             ImProcCoordinator::FattalSourceKey sourceKey;
             sourceKey.doubleExposure = params.doubleExposure;
             sourceKey.cg = params.cg;
             sourceKey.aiDenoise = params.aiDenoise;
-            sourceKey.aiDenoiseReady = aiDenoiseWanted
-                && aidm.isCacheValid(parent->imgsrc->getFileName(), params.aiDenoise.isoConditioning);
+            sourceKey.denoiseResult = denoiseResult;
             if (spotsInFrame) {
                 sourceKey.spot = params.spot;
                 sourceKey.spotFullQuality = parent->highDetailRawComputed || !parent->imgsrc->isRAW();
@@ -1001,10 +1022,8 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
                 // (improccoordinator) and this crop's own buffer: dropping
                 // them here lost Double Exposure, gamut compression and AI
                 // Denoise from every 1:1 view with dehaze or Fattal on.
-                if (sourceKey.aiDenoiseReady) {
-                    if (const auto dn = aidm.getCachedResult()) {
-                        ImProcFunctions::blendAIDenoise(f, dn.get(), params.aiDenoise.blend / 100.0, 0, 0, skip);
-                    }
+                if (denoiseResult) {
+                    ImProcFunctions::blendAIDenoise(f, denoiseResult.get(), params.aiDenoise.blend / 100.0, 0, 0, skip);
                 }
 
                 if (spotsInFrame) {
@@ -1183,6 +1202,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
         parent->ipf.lab2rgb(labcbdl, *baseCrop, params.icm.workingProfile);
 
     }
+    traceStage("transform");
 
     // Lens Blur's depth model: mirror of the main preview's, over the crop's
     // part of the transformed frame.
@@ -1226,6 +1246,10 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
                 focus.amount = 1;
                 focus.aperture = 1.4;
                 focus.shape.clear();
+                focus.lens.clear();
+                focus.cateye = 0.;
+                focus.glow = 0.;
+                focus.bokeh = 0.;
                 const auto fieldKey = ImProcFunctions::lensBlurSceneKey(focus, 0.);
                 if (sourceChanged || fieldKey != lensFieldKey_) {
                     lensField_.clear();
@@ -1274,10 +1298,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
         parent->ipf.rgb2lab(*baseCrop, *laboCrop, params.icm.workingProfile);
  
 
-        labnCrop->CopyFrom(laboCrop);
-
         const std::unique_ptr<LabImage>& reservCrop = reuseLabCopy(locallabReservBuf_, *laboCrop);
-        const std::unique_ptr<LabImage>& lastorigCrop = reuseLabCopy(locallabLastOrigBuf_, *laboCrop);
         std::unique_ptr<LabImage> savenormtmCrop;
         std::unique_ptr<LabImage> savenormretiCrop;
         auto& lllocalcurve2 = parent->lllocalcurve;
@@ -1391,21 +1412,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
         std::uint64_t prefixAiGeneration = 0;
         std::vector<float> prefixRefs;
         if (prefixUsable) {
-            std::uint64_t h = 1469598103934665603ULL;
-            const auto mixPlane = [&h](float** rows, int w, int hgt) {
-                for (int y = 0; y < hgt; ++y) {
-                    const float* row = rows[y];
-                    for (int x = 0; x < w; ++x) {
-                        std::uint32_t bits;
-                        std::memcpy(&bits, row + x, sizeof(bits));
-                        h = (h ^ bits) * 0x100000001b3ULL;
-                    }
-                }
-            };
-            mixPlane(laboCrop->L, laboCrop->W, laboCrop->H);
-            mixPlane(laboCrop->a, laboCrop->W, laboCrop->H);
-            mixPlane(laboCrop->b, laboCrop->W, laboCrop->H);
-            prefixInputHash = h;
+            prefixInputHash = localPreviewFingerprint(*laboCrop);
 #ifdef RT_AI_MASKING
             prefixAiGeneration = AIMaskCache::getInstance().getGeneration();
 #endif
@@ -1438,9 +1445,13 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
         };
 
         int firstSpot = 0;
-        if (prefixUsable && prefixMatches()) {
-            labnCrop->CopyFrom(spotPrefix_.image.get());
-            lastorigCrop->CopyFrom(spotPrefix_.image.get());
+        const bool hit = prefixUsable && prefixMatches();
+        LabImage* startImage = hit ? spotPrefix_.image.get() : laboCrop;
+        labnCrop->CopyFrom(startImage);
+        // Lab_Local only reads lastorig for Merge with previous (mfou).
+        // The first spot already has an immutable input, including on a hit.
+        LabImage* lastorigCrop = startImage;
+        if (hit) {
             localldenoiselc = spotPrefix_.denoiselc;
             localldenoisemadl = spotPrefix_.denoisemadl;
             locallsharaft = spotPrefix_.sharaft;
@@ -1449,6 +1460,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             traceStage("locallab-prefix-hit");
         }
 
+        traceStage("locallab-setup");
         for (int sp = firstSpot; sp < (int)params.locallab.spots.size(); sp++) {
             if (prefixUsable && firstSpot == 0 && sp == prefixSpot) {
                 // Entering the selected spot: keep what spots 0..k-1 made.
@@ -1631,7 +1643,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             int fw = parent->fw;
 
             if (sp == params.locallab.selspot) {
-                parent->ipf.Lab_Local(1, sp, (float**)shbuffer, labnCrop, labnCrop, reservCrop.get(), savenormtmCrop.get(), savenormretiCrop.get(), lastorigCrop.get(), fw, fh, cropx / skip, cropy / skip, skips(parent->fw, skip), skips(parent->fh, skip), trafx, trafy, trafw, trafh , skip, locRETgainCurve, locRETtransCurve,
+                parent->ipf.Lab_Local(1, sp, (float**)shbuffer, labnCrop, labnCrop, reservCrop.get(), savenormtmCrop.get(), savenormretiCrop.get(), lastorigCrop, fw, fh, cropx / skip, cropy / skip, skips(parent->fw, skip), skips(parent->fh, skip), trafx, trafy, trafw, trafh , skip, locRETgainCurve, locRETtransCurve,
                         lllocalcurve2,locallutili, 
                         cllocalcurve2, localclutili,
                         lclocalcurve2, locallcutili,
@@ -1721,7 +1733,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
                         }
                         */
             } else {
-                parent->ipf.Lab_Local(1, sp, (float**)shbuffer, labnCrop, labnCrop, reservCrop.get(), savenormtmCrop.get(), savenormretiCrop.get(), lastorigCrop.get(), fw, fh, cropx / skip, cropy / skip, skips(parent->fw, skip), skips(parent->fh, skip), trafx, trafy, trafw , trafh, skip, locRETgainCurve, locRETtransCurve,
+                parent->ipf.Lab_Local(1, sp, (float**)shbuffer, labnCrop, labnCrop, reservCrop.get(), savenormtmCrop.get(), savenormretiCrop.get(), lastorigCrop, fw, fh, cropx / skip, cropy / skip, skips(parent->fw, skip), skips(parent->fh, skip), trafx, trafy, trafw , trafh, skip, locRETgainCurve, locRETtransCurve,
                         lllocalcurve2,locallutili, 
                         cllocalcurve2, localclutili,
                         lclocalcurve2, locallcutili,
@@ -1847,9 +1859,10 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
                             locall->sharaftChanged(locallsharaft,params.locallab.selspot);
                         }
 
-            if (sp + 1u < params.locallab.spots.size()) {
-                // do not copy for last spot as it is not needed anymore
-                lastorigCrop->CopyFrom(labnCrop);
+            traceStage(sp == prefixSpot ? "locallab-selected" : "locallab-other");
+            if (sp + 1u < params.locallab.spots.size()
+                    && params.locallab.spots[sp + 1].merMethod == "mfou") {
+                lastorigCrop = reuseLabCopy(locallabLastOrigBuf_, *labnCrop).get();
             }
 
             if (skip <= 2) {
@@ -1936,10 +1949,14 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             && effectsOn && preEffectsCrop_
             && preEffectsCrop_->W == labnCrop->W && preEffectsCrop_->H == labnCrop->H;
 
+        const bool sameFilm = effectsReplay && params.filmPresets.enabled && filmCropParams_ == params.filmPresets;
+        const bool keptFilm = sameFilm && filmCrop_ && filmCrop_->W == labnCrop->W && filmCrop_->H == labnCrop->H
+            && !(settledPass && filmCropDegraded_);
         LUTu dummy; // also read by the tail below
 
         if (effectsReplay) {
-            labnCrop->CopyFrom(preEffectsCrop_.get());
+            // Do not copy the entire pre-film image just to overwrite it.
+            labnCrop->CopyFrom(keptFilm ? filmCrop_.get() : preEffectsCrop_.get());
             traceStage("detail-effects-replay");
         } else {
         //I made a little change here. Rather than have luminanceCurve (and others) use in/out lab images, we can do more if we copy right here.
@@ -1956,7 +1973,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             parent->ipf.colorToningLabGrid(labnCrop, 0,labnCrop->W , 0, labnCrop->H, false);
         }
 
-        parent->ipf.colorGrading(labnCrop, 0, labnCrop->W, 0, labnCrop->H, false);
+        parent->ipf.colorGrading(labnCrop, 0, labnCrop->W, 0, labnCrop->H, true);
 
         parent->ipf.shadowsHighlights(labnCrop, params.sh.enabled, params.sh.lab,params.sh.highlights ,params.sh.shadows, params.sh.radius, skip, params.sh.htonalwidth, params.sh.stonalwidth);
         traceStage("detail-shadowshighlights");
@@ -1966,12 +1983,24 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             parent->ipf.localContrast(labnCrop, labnCrop->L, params.localContrast, false, skip);
         }
 
+        if (todo & (M_INIT | M_RAW | M_TRANSFORM | M_CROP)) {
+            detailCache_.reset();
+        }
+        const auto changedDetail = detailCache_.track({
+            params.texture.enabled ? params.texture.amount : 0.,
+            params.clarity.enabled ? params.clarity.amount : 0.,
+            skip == 1 && params.sharpening.enabled && params.sharpening.method == "rld"
+                ? params.sharpening.deconvamount : 0
+        });
+        const auto detail = [&](DetailCache::Tool tool) {
+            return changedDetail == tool ? &detailCache_ : nullptr;
+        };
         if (params.texture.enabled) {
-            parent->ipf.textureContrast(labnCrop, params.texture, skip);
+            parent->ipf.textureContrast(labnCrop, params.texture, skip, detail(DetailCache::Tool::Texture));
         }
 
         if (params.clarity.enabled) {
-            parent->ipf.clarityContrast(labnCrop, params.clarity, skip);
+            parent->ipf.clarityContrast(labnCrop, params.clarity, skip, detail(DetailCache::Tool::Clarity));
         }
 
         // labnCrop is post-transform: its top-left sits at cropx/cropy of the
@@ -2011,7 +2040,7 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
            // if ((params.colorappearance.enabled && !settings->autocielab)  || (!params.colorappearance.enabled)) {
             if ((params.colorappearance.enabled && !settings->autocielab)  || (!cam02)) {
                 parent->ipf.MLmicrocontrast(labnCrop);
-                parent->ipf.sharpening(labnCrop, params.sharpening, parent->sharpMask);
+                parent->ipf.sharpening(labnCrop, params.sharpening, parent->sharpMask, detail(DetailCache::Tool::Sharpen));
                 traceStage("detail-sharpening");
             }
         }
@@ -2297,20 +2326,24 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
                 filmLabContext.clipLuminance = filmoptics::clipLuminance(static_cast<float>(parent->imgsrc->getMetaData()->getFNumber()), static_cast<float>(parent->imgsrc->getMetaData()->getShutterSpeed()), static_cast<float>(parent->imgsrc->getMetaData()->getISOSpeed()));
             }
             filmLabContext.rgbSnapshot = laboCrop;
-            filmLabContext.interactive = !settledPass;
+            // The editor schedules a full sidecar render after the temporary
+            // RAW preview. Resize, pan, 1:1 and final renders stay exact.
+            const bool firstFilm = progressiveRaw && needsinitupdate && skip > 1
+                && params.filmPresets.enabled && params.filmPresets.modelVersion >= 5
+                && params.filmPresets.process != "bw" && !filmGrainCharacter(params.filmPresets).mono
+                && !std::getenv("STEEP_FULL_FILM_DRAG");
+            if (firstFilm) {
+                traceStage("film-progressive");
+            }
+            filmLabContext.interactive = !settledPass || firstFilm;
             // Earlier crop stages are complete. If the film pass yields, the
             // next crop must replay from the saved Lab input, even for a
             // downstream-only edit. Never expose the unfinished working Lab.
             if (!needsinitupdate && params.filmPresets.enabled && superseded) {
                 filmLabContext.superseded = superseded;
             }
-            // An edit to what follows the film leaves its picture as it was.
-            // The second such pass in a row keeps a copy for the next ones.
-            const bool sameFilm = effectsReplay && params.filmPresets.enabled && filmCropParams_ == params.filmPresets;
-            const bool keptFilm = sameFilm && filmCrop_ && filmCrop_->W == labnCrop->W && filmCrop_->H == labnCrop->H
-                && !(settledPass && filmCropDegraded_);
             if (keptFilm) {
-                labnCrop->CopyFrom(filmCrop_.get());
+                traceStage("detail-film-replay");
                 filmLabContext.reducedOptics = filmCropDegraded_;
             } else {
                 filmCrop_.reset();
@@ -2326,7 +2359,11 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
             }
             filmOpticsDegraded = filmLabContext.reducedOptics;
             if (!keptFilm && params.filmPresets.enabled) {
-                if (sameFilm) {
+                // Keep a full-quality preview on the first downstream edit,
+                // including the first grain tick after opening a graded RAW.
+                const bool cacheSettled = settledPass && !filmLabContext.reducedOptics && skip > 1;
+                if (!legacyEffects && (sameFilm || cacheSettled)
+                        && size_t(labnCrop->W) * labnCrop->H * 3 * sizeof(float) <= 32u * 1024 * 1024) {
                     filmCrop_.reset(new LabImage(labnCrop->W, labnCrop->H));
                     filmCrop_->CopyFrom(labnCrop);
                     filmCropDegraded_ = filmLabContext.reducedOptics;
@@ -2345,8 +2382,16 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
         // Last texture, after sharpening (1:1 only) and Film Lab, as in the
         // other pipelines.
         if (params.grain.enabled) {
-            parent->ipf.grainEffect(labnCrop, params.grain, parent->fw, parent->fh, cropx, cropy, std::max(skip, 1),
-                                    &params.filmPresets);
+            // A tone drag changes lightness across the frame. Avoid streaming
+            // five cache floats per pixel through memory on those previews.
+            const bool keepTerms = settledPass || !(todo & M_RGBCURVE) || std::getenv("STEEP_KEEP_GRAIN_TERMS");
+            if ((superseded && superseded())
+                    || !applyGrainEffect(*labnCrop, params.grain, parent->fw, parent->fh, cropx, cropy,
+                                         std::max(skip, 1), &params.filmPresets, true, keepTerms, superseded)) {
+                noteSkippedUpdate(EFFECTS);
+                traceStage("superseded-grain");
+                return;
+            }
         }
 
         if (params.icm.workingTRC != ColorManagementParams::WorkingTrc::NONE && params.icm.trcExp) {
@@ -2589,15 +2634,33 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
 
     traceStage("lab-and-detail");
 
-    // Computing the preview image, i.e. converting from lab->Monitor color space (soft-proofing disabled) or lab->Output profile->Monitor color space (soft-proofing enabled)
-    parent->ipf.lab2monitorRgb(labnCrop, cropImg);
-
-    // Same final force export applies ("Force BW" in simpleprocess.cc), so the
-    // 1:1 detail view matches both the main preview and the exported file.
     const bool cropBwForced = ImProcFunctions::bwForced(params, parent->autili, parent->butili);
-
-    if (cropBwForced) {
-        ImProcFunctions::forceBWNeutral(cropImg);
+    const bool panEligible = panRequest && skip == 1 && wantTrueImage && cropw % 4 == 0
+        && size_t(cropw) * croph <= 3u * 1024 * 1024 && !parent->softProof && !parent->gamutCheck
+        && !parent->isShowingMaskView() && !std::getenv("STEEP_NO_PAN_REUSE");
+    if (!panEligible) previousPan.reset();
+    PanOverlap overlap(cropw, croph, previousPan ? cropx - previousPan->x : 0,
+                       previousPan ? cropy - previousPan->y : 0);
+    const bool reusePan = previousPan && previousPan->monochrome == cropBwForced
+        && previousPan->working == settings->HistogramWorking && previousPan->icm == params.icm
+        && previousPan->monitor == parent->monitorProfile && previousPan->intent == parent->monitorIntent
+        && overlap.match(*labnCrop, *previousPan->input);
+    std::unique_ptr<LabImage> strips;
+    LabImage* convert = labnCrop;
+    if (reusePan) {
+        strips.reset(new LabImage(cropw, overlap.packedHeight()));
+        overlap.pack(labnCrop->L[0], strips->L[0]);
+        overlap.pack(labnCrop->a[0], strips->a[0]);
+        overlap.pack(labnCrop->b[0], strips->b[0]);
+        convert = strips.get();
+        Image8 monitor(cropw, convert->H);
+        parent->ipf.lab2monitorRgb(convert, &monitor);
+        if (cropBwForced) ImProcFunctions::forceBWNeutral(&monitor);
+        overlap.merge(cropImg->data, monitor.data);
+        traceStage("pan-overlap");
+    } else {
+        parent->ipf.lab2monitorRgb(labnCrop, cropImg);
+        if (cropBwForced) ImProcFunctions::forceBWNeutral(cropImg);
     }
 
     traceStage("lab2monitor");
@@ -2607,16 +2670,34 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
         // Computing the internal image for analysis, i.e. conversion from lab->Output profile (rtSettings.HistogramWorking disabled) or lab->WCS (rtSettings.HistogramWorking enabled)
 
         // internal image in output color space for analysis
-        Image8 *cropImgtrue = wantTrueImage
-            ? parent->ipf.lab2rgb(labnCrop, 0, 0, cropw, croph, params.icm)
-            : nullptr;
-
-        const std::unique_ptr<Image8> cropImgtrueOwner(cropImgtrue);
+        std::unique_ptr<Image8> cropImgtrueOwner(wantTrueImage
+            ? parent->ipf.lab2rgb(convert, 0, 0, convert->W, convert->H, params.icm)
+            : nullptr);
+        Image8* cropImgtrue = cropImgtrueOwner.get();
 
         if (cropImgtrue && cropBwForced) {
             // Colour pickers read this buffer; they must report the neutral
             // values the export will actually contain.
             ImProcFunctions::forceBWNeutral(cropImgtrue);
+        }
+
+        if (panEligible) {
+            if (!previousPan) previousPan.reset(new PanFrame);
+            if (reusePan) {
+                overlap.merge(previousPan->analysis->data, cropImgtrue->data);
+            } else {
+                previousPan->analysis = std::move(cropImgtrueOwner);
+            }
+            cropImgtrue = previousPan->analysis.get();
+            previousPan->x = cropx;
+            previousPan->y = cropy;
+            previousPan->icm = params.icm;
+            previousPan->working = settings->HistogramWorking;
+            previousPan->monochrome = cropBwForced;
+            previousPan->monitor = parent->monitorProfile;
+            previousPan->intent = parent->monitorIntent;
+            reuseLabCopy(previousPan->input, *labnCrop);
+            panFrame_ = std::move(previousPan);
         }
 
         int finalW = rqcropw;
@@ -2686,6 +2767,10 @@ void Crop::update(int todo, const std::function<bool()>& superseded)
 
 void Crop::freeAll()
 {
+    detailCache_.reset();
+    panFrame_.reset();
+    preEffectsCrop_.reset();
+    filmCrop_.reset();
 
     if (cropAllocated) {
         if (origCrop) {
@@ -2895,6 +2980,8 @@ bool Crop::setCropSizes(const int cropX, const int cropY, const int cropW, const
     }
 
     if (cw != cropw || ch != croph || orW != trafw || orH != trafh) {
+      // setWindow can also resize the monitor buffer outside update().
+      panFrame_.reset();
       // Out of memory part way through used to leave laboCrop / labnCrop
       // pointing at freed buffers with the new size already recorded, so the
       // next pass skipped this block and copied from freed memory (crash

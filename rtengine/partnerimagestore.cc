@@ -31,8 +31,13 @@
 #include "procparams.h"
 #include "processingjob.h"
 #include "rawimagesource.h"
+#include "rawpipeline.h"
 #include "rtengine.h"
 #include "stdimagesource.h"
+#ifdef RT_AI_MASKING
+#include "aisubjectmodel.h"
+#include "subjectmodelusage.h"
+#endif
 
 namespace
 {
@@ -46,6 +51,11 @@ bool hasNonRawExtension(const Glib::ustring& path)
     }
 
     const Glib::ustring ext = path.substr(pos + 1).lowercase();
+#ifdef LIBJXL
+    if (ext == "jxl") {
+        return true;
+    }
+#endif
     return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "tif" || ext == "tiff";
 }
 
@@ -108,8 +118,7 @@ std::shared_ptr<rtengine::PartnerImage> decodePartner(const Glib::ustring& path,
         return nullptr;
     }
 
-    float reddeha = 0.f, greendeha = 0.f, bluedeha = 0.f;
-    src->preprocess(params.raw, params.lensProf, params.coarse, reddeha, greendeha, bluedeha, false);
+    RawPipeline::preprocess(*src, params.raw, params.lensProf, params.coarse, false);
     double contrastThresholdDummy = 0.0;
     src->demosaic(params.raw, false, contrastThresholdDummy);
 
@@ -242,6 +251,13 @@ std::shared_ptr<rtengine::PartnerImage> developPartner(const Glib::ustring& path
         params.raw.xtranssensor.method = procparams::RAWParams::XTransSensor::getMethodString(procparams::RAWParams::XTransSensor::Method::FAST);
     }
 
+#ifdef RT_AI_MASKING
+    // The outer edit need not use a mask. Check the actual partner edit
+    // here, after disabling nesting, without a second sidecar read.
+    if (needsSubjectModel(params)) {
+        getAISubjectEngine().waitForDeferredInit();
+    }
+#endif
     auto job = new ProcessingJobImpl(initial, params, !fullRes);
     job->linearWorkingProfile = workingProfile.empty() ? Glib::ustring("ProPhoto") : workingProfile;
     IImagefloat* developed = processImage(job, error, nullptr, false);

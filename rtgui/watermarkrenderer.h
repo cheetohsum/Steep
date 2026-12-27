@@ -19,12 +19,16 @@
 #pragma once
 
 #include <cairo.h>
+#include <memory>
 
 #include "options.h"
 
 namespace rtengine { class IImagefloat; }
 
-void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts);
+// Optional single-writer cache. Scope it to one export run.
+struct WatermarkOverlay;
+void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts,
+                    std::shared_ptr<const WatermarkOverlay>* cache = nullptr);
 
 /**
  * @brief Decode the watermark logo, cached by path and modification time.

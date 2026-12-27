@@ -32,6 +32,7 @@
 #include "dcrop.h"
 #include "imagesource.h"
 #include "improcfun.h"
+#include "previewcolorcache.h"
 #include "LUT.h"
 #include "rtengine.h"
 
@@ -44,6 +45,8 @@ using namespace procparams;
 
 class Crop;
 struct PartnerDepth;
+struct AIDenoiseRequest;
+struct AIDenoiseSource;
 class TweakOperator;
 
 /** @brief Manages the image processing, espc. of the preview windows
@@ -101,7 +104,8 @@ protected:
         procparams::DoubleExposureParams doubleExposure;
         procparams::CGParams cg;
         procparams::AIDenoiseParams aiDenoise;
-        bool aiDenoiseReady = false;
+        // Compare identities without retaining another full-size image.
+        std::weak_ptr<const Imagefloat> denoiseResult;
         // Spot removal is applied to the cached frame itself (heal/clone
         // only; smart repairs fill in asynchronously and stay uncached).
         procparams::SpotParams spot;
@@ -109,7 +113,8 @@ protected:
 
         bool operator==(const FattalSourceKey& other) const
         {
-            return aiDenoiseReady == other.aiDenoiseReady
+            return !denoiseResult.owner_before(other.denoiseResult)
+                && !other.denoiseResult.owner_before(denoiseResult)
                 && spotFullQuality == other.spotFullQuality
                 && aiDenoise == other.aiDenoise
                 && cg == other.cg
@@ -120,6 +125,12 @@ protected:
     FattalSourceKey fattalCacheKey;
     FattalSourceKey fattalCachePrevKey;
     void dropFattalCache();
+
+    // Keep color conversion reuse specific to HDR editor updates. Each
+    // pipeline owns its slot, trimmed with the other idle HDR caches.
+    PreviewColorCache overviewConversion_{16 * 1024 * 1024};
+    PreviewColorCache cropConversion_{48 * 1024 * 1024};
+    void convertPreviewInput(Imagefloat* image, PreviewColorCache& cache);
 #ifdef RT_AI_MASKING
     void requestAIMasksForPass();
 #endif
@@ -201,14 +212,20 @@ protected:
     LUTu lhist16CCAM;
     LUTu lhist16RETI;
     LUTu lhist16CLlad, lhist16LClad;
-    LUTu histRed, histRedRaw;
-    LUTu histGreen, histGreenRaw;
-    LUTu histBlue, histBlueRaw;
+    LUTu histRed, histGreen, histBlue;
+    struct RawHistogram {
+        LUTu red{256}, green{256}, blue{256};
+        RawHistogram() { red.clear(); green.clear(); blue.clear(); }
+    };
+    // The serialized processing worker owns the reader. Callers on other
+    // threads keep an immutable histogram alive through their notification.
+    std::function<void(LUTu&, LUTu&, LUTu&)> rawHistogramReader_;
+    std::shared_ptr<const RawHistogram> rawHistogram_;
+    std::atomic<bool> rawHistogramQueued_{false};
+    void updateRawHistogram();
     LUTu histLuma, histToneCurve, histToneCurveBW, histLCurve, histCCurve;
     LUTu histLLCurve, histLCAM, histCCAM, histClad, bcabhist, histChroma, histLRETI;
     bool hist_lrgb_dirty;
-    /// Used to simulate a lazy update of the raw histogram.
-    bool hist_raw_dirty;
     int vectorscopeScale;
     bool vectorscope_hc_dirty, vectorscope_hs_dirty;
     array2D<int> vectorscope_hc, vectorscope_hs;
@@ -316,6 +333,8 @@ protected:
     void updatePreviewImage (int todo, bool panningRelatedChange, bool sizeOnly);
 
     MyMutex mProcessing;
+    std::shared_ptr<const AIDenoiseSource> denoiseSource_;
+    std::unique_ptr<Imagefloat> createDemosaicedImageLocked();
     const std::unique_ptr<ProcParams> params;  // used for the rendering, can be eventually tweaked
     std::unique_ptr<ProcParams> paramsBackup;  // backup of the untweaked procparams
     TweakOperator* tweakOperator;
@@ -398,6 +417,7 @@ protected:
     /// When the navigator/histogram image was last refreshed, so interactive
     /// passes can leave it alone between refreshes. Engine thread only.
     std::chrono::steady_clock::time_point lastAnalysisPublish{};
+    std::chrono::steady_clock::time_point lastCreativeCrop_{};
     cmsHTRANSFORM customTransformIn;
     cmsHTRANSFORM customTransformOut;
     ImProcFunctions ipf;
@@ -792,6 +812,7 @@ public:
 
     void saveInputICCReference (const Glib::ustring& fname, bool apply_wb) override;
     std::unique_ptr<Imagefloat> createDemosaicedImage () override;
+    void requestAIDenoise(const std::shared_ptr<AIDenoiseRequest>& request, bool allowRefine = true);
 
     InitialImage*  getInitialImage () override
     {

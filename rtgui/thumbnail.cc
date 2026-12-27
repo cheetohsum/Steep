@@ -942,8 +942,8 @@ rtengine::procparams::ProcParams* Thumbnail::createProcParamsForUpdate(bool retu
     if (!persist && create && !run_cpb) {
         // Opening an untouched file is not an edit. Build the same starting
         // parameters the persisting path would have saved and reloaded, but
-        // keep them in memory: no sidecar, no cache profile, pparamsValid
-        // stays false, so the browser keeps treating the file as unedited.
+        // keep them in memory. An open only returns the profile; a flag
+        // change below installs it for the pending background save.
         // (A custom profile builder still needs the on-disk round trip.)
         std::unique_ptr<ProcParams> created;
 
@@ -968,6 +968,19 @@ rtengine::procparams::ProcParams* Thumbnail::createProcParamsForUpdate(bool retu
             }
         }
 
+        if (flaggingMode && !returnParams && created) {
+            // The browser queues persistence after setting the flag. Publish
+            // the starting profile here instead of writing and reading an
+            // intermediate PP3 on the UI thread for every selected photo.
+            MyMutex::MyLock lock(mutex);
+            if (!pparamsValid) {
+                *pparams = *created;
+                defaultsSource_ = nullptr;
+                ++paramsRevision_;
+                pendingParamsFlush_ = true;
+                pparamsValid = true;
+            }
+        }
         return returnParams ? created.release() : nullptr;
     }
 
@@ -1645,10 +1658,13 @@ void Thumbnail::decreaseRef ()
             return;
         }
 
-        if ( --ref != 0 ) {
+        if (ref > 1) {
+            --ref;
             return;
         }
     }
+    // Keep our last reference while acquiring the cache lock. Never hold
+    // refMutex_ across that acquisition: getEntry locks in the other order.
     cachemgr->closeThumbnail (this);
 }
 
@@ -2374,6 +2390,10 @@ void Thumbnail::updateCache (bool updatePParams, bool updateCacheImageData)
     }
 
     if (updateCacheImageData) {
+        // Mirror the flag on the writer, not while cfs.save may be reading it.
+        if (properties.pick.edited) {
+            cfs.pickLabel = properties.pick;
+        }
         const Glib::ustring cacheDataName = getCacheFileName ("data", ".txt");
         cachemgr->noteCacheFileWritten(cacheDataName);
         cfs.save (cacheDataName);
@@ -2452,9 +2472,6 @@ int Thumbnail::getPick() const
 void Thumbnail::setPick(int pick)
 {
     properties.pick = pick;
-    // Mirror into the cache data so the flag round-trips through the cache
-    // even for images that have no procparams sidecar yet.
-    cfs.pickLabel = pick;
 }
 
 void Thumbnail::addThumbnailListener (ThumbnailListener* tnl)
@@ -2646,10 +2663,13 @@ void Thumbnail::loadProperties()
     if (shouldLoadXmpSidecar) {
         try {
             auto xmp = rtengine::Exiv2Metadata::getXmpSidecar(fname);
-            if (getRankFromXmp(xmp, properties.rank.value)) {
+            int rank = 0, color = 0;
+            if (getRankFromXmp(xmp, rank)) {
+                properties.rank.value = rank;
                 needMetadataRank = false;
             }
-            if (getColorFromXmp(xmp, properties.color.value)) {
+            if (getColorFromXmp(xmp, color)) {
+                properties.color.value = color;
                 needMetadataColor = false;
             }
         } catch (std::exception &exc) {
@@ -2703,11 +2723,13 @@ void Thumbnail::updateProcParamsProperties(bool forceUpdate)
     // so they'll be kept in sync
     // Rank can be -1 to prioritize the rank in the metadata. If the metadata
     // rank doesn't exist, it is interpreted as 0.
-    if ((properties.rank.edited || forceUpdate) &&
-        rtengine::LIM(properties.rank.value, 0, 5) != rtengine::LIM(pparams->rank, 0, 5)) {
-        pparams->rank = properties.rank;
+    const int rank = properties.rank.value.load();
+    const bool explicitClear = properties.rank.edited && rank == 0 && pparams->rank < 0;
+    if (explicitClear || ((properties.rank.edited || forceUpdate) &&
+        rtengine::LIM(rank, 0, 5) != rtengine::LIM(pparams->rank, 0, 5))) {
+        pparams->rank = rank;
         if (!forceUpdate) {
-            pparamsValid |= properties.rank.edited;
+            pparamsValid = true;
         }
         else if (!pparamsValid && forceUpdate) {
             // When force-updating, the processing parameters' rank needs not be
@@ -2715,14 +2737,16 @@ void Thumbnail::updateProcParamsProperties(bool forceUpdate)
             int initial_rank = 0;
             bool has_initial_rank = getRankFromXmpOrMetadata(
                 options, getXmpSidecar(), cfs, fname, initial_rank);
-            pparamsValid |= !(has_initial_rank && properties.rank == initial_rank);
+            if (!has_initial_rank || properties.rank != initial_rank) {
+                pparamsValid = true;
+            }
         }
     }
 
     if ((properties.color.edited || forceUpdate) && properties.color != pparams->colorlabel) {
         pparams->colorlabel = properties.color;
         if (!forceUpdate) {
-            pparamsValid |= properties.color.edited;
+            pparamsValid = true;
         }
         else if (!pparamsValid && forceUpdate) {
             // When force-updating, the processing parameters' color label needs
@@ -2730,7 +2754,9 @@ void Thumbnail::updateProcParamsProperties(bool forceUpdate)
             int initial_color = 0;
             bool has_initial_color = getColorFromXmpOrNone(
                 options, getXmpSidecar(), fname, initial_color);
-            pparamsValid |= !(has_initial_color && properties.color == initial_color);
+            if (!has_initial_color || properties.color != initial_color) {
+                pparamsValid = true;
+            }
         }
     }
 }
@@ -2803,6 +2829,10 @@ void Thumbnail::getSpotWB(int x, int y, int rect, double& temp, double& green)
 
 bool Thumbnail::applyAutoExp (rtengine::procparams::ProcParams& pparams)
 {
+    // Match the engine gate before locking or loading a cached thumbnail.
+    if (!pparams.toneCurve.autoexp) {
+        return false;
+    }
     MyMutex::MyLock lock(mutex);
     const bool loadedForAutoExposure = !tpp;
     if (loadedForAutoExposure) {

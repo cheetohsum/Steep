@@ -26,7 +26,7 @@
 #include "toolpanel.h"
 #include "widgets/basic/adjuster.h"
 
-namespace rtengine { class StagedImageProcessor; }
+namespace rtengine { class StagedImageProcessor; struct AIDenoiseRequest; }
 
 class AIDenoise final :
     public ToolParamBlock,
@@ -43,8 +43,8 @@ protected:
     Gtk::Stack* statusStack_;
     Gtk::Label* statusLabel;
     Gtk::ProgressBar* progress_;
-    // Each request owns a distinct path token, even when retrying the same photo.
-    std::shared_ptr<const Glib::ustring> activeRequest_;
+    std::shared_ptr<rtengine::AIDenoiseRequest> activeRequest_;
+    void retireRequest();
 
     SectionHeader* sectionHeader_;
     Gtk::Box* toolContent_;
@@ -57,14 +57,13 @@ protected:
     double savedBlend_ = 100.0;
 
     Glib::ustring imagePath_;
-    // The model check was started by a Denoise click, which carries on itself.
-    bool detectFromClick_ = false;
     rtengine::StagedImageProcessor* ipc_;
 
 public:
     static const Glib::ustring TOOL_NAME;
 
     AIDenoise ();
+    ~AIDenoise() override;
 
     void read           (const rtengine::procparams::ProcParams* pp, const ParamsEdited* pedited = nullptr) override;
     void write          (rtengine::procparams::ProcParams* pp, ParamsEdited* pedited = nullptr) override;

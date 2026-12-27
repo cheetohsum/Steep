@@ -17,14 +17,17 @@
  */
 #pragma once
 
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
 
-#include <set>
+#include <vector>
 
 #include <gtkmm.h>
 
+#include "batchrecovery.h"
+#include "queuepreview.h"
 #include "threadutils.h"
 #include "thumbbrowserbase.h"
 #include "widgets/basic/lwbutton.h"
@@ -34,6 +37,8 @@
 #include "rtengine/noncopyable.h"
 
 class BatchQueueEntry;
+class BatchQueueEntryUpdater;
+struct WatermarkOverlay;
 
 class BatchQueueListener
 {
@@ -57,7 +62,7 @@ public:
     explicit BatchQueue (FileCatalog* aFileCatalog);
     ~BatchQueue () override;
 
-    void addEntries (const std::vector<BatchQueueEntry*>& entries, bool head = false, bool save = true);
+    void addEntries(const std::vector<BatchQueueEntry*>& entries, bool head, std::function<void()> ready);
     void cancelItems (const std::vector<ThumbBrowserEntryBase*>& items);
     void headItems (const std::vector<ThumbBrowserEntryBase *>& items);
     void tailItems (const std::vector<ThumbBrowserEntryBase *>& items);
@@ -67,6 +72,9 @@ public:
     void updateDestinationPathPreview();
 
     void startProcessing ();
+
+    // Both the staging future and the panel controls belong to GTK.
+    bool preparingJobs() const { return preparing_.valid(); }
 
     bool hasJobs ()
     {
@@ -104,6 +112,7 @@ private:
     // write is in flight: a new image waits for it first, so output names
     // (made unique against files on disk) and memory stay as before.
     std::future<void> pendingWrite_;
+    std::shared_ptr<const WatermarkOverlay> watermarkOverlay_; // only one IO job owns it at a time
     BatchQueueEntry* writing_ = nullptr; // remains in fd until publication
     Glib::ustring writtenPath_;
     Glib::ustring writeError_;
@@ -114,7 +123,17 @@ private:
     void saveThumbnailHeight (int height) override;
     int  getThumbnailHeight () override;
 
-    Glib::ustring getTempFilenameForParams();
+    steep::BatchRecovery recovery_;
+    // Unpublished entries belong exclusively to the preparation job. GTK
+    // attaches them only after the job has finished, preserving FIFO order.
+    std::future<void> preparing_;
+    std::vector<BatchQueueEntry*> staged_;
+    bool stagedHead_ = false;
+    std::function<void()> stagedReady_;
+    sigc::connection preparationTimer_;
+    static void prepareProfiles_(const std::vector<BatchQueueEntry*>& entries);
+    void publishEntries_(const std::vector<BatchQueueEntry*>& entries, bool head, bool closing);
+    void finishPreparation_(bool closing);
     bool saveBatchQueue ();
     void notifyListener ();
 
@@ -136,8 +155,11 @@ private:
 
     BatchQueueListener* listener;
 
-    std::set<BatchQueueEntry*> removable_batch_queue_entries;
+    std::vector<BatchQueueEntry*> removable_batch_queue_entries;
     MyMutex mutex_removable_batch_queue_entries;
 
+    steep::QueueProgressDamage progressDamage_;
     IdleRegister idle_register;
+    std::unique_ptr<BatchQueueEntryUpdater> previewUpdater_;
+    void updateViewportPreviews_(std::size_t first, std::size_t last) override;
 };

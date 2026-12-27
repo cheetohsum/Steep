@@ -37,6 +37,7 @@
 #include "rtengine/rtengine.h"
 #ifdef RT_AI_MASKING
 #include "rtengine/aisubjectmodel.h"
+#include "rtengine/subjectmodelusage.h"
 #include "rtengine/samselector.h"
 #include <thread>
 #include <chrono>
@@ -800,12 +801,13 @@ int processLineParams ( int argc, char **argv )
         }
 
         // Load the image
-        isRaw = true;
-        Glib::ustring ext = getExtension (inputFile);
-
-        if (ext.lowercase() == "jpg" || ext.lowercase() == "jpeg" || ext.lowercase() == "tif" || ext.lowercase() == "tiff" || ext.lowercase() == "png") {
+        const Glib::ustring ext = getExtension(inputFile).lowercase();
+        isRaw = ext != "jpg" && ext != "jpeg" && ext != "tif" && ext != "tiff" && ext != "png";
+#ifdef LIBJXL
+        if (ext == "jxl") {
             isRaw = false;
         }
+#endif
 
         ii = rtengine::InitialImage::load ( inputFile, isRaw, &errorCode, nullptr );
 
@@ -871,21 +873,9 @@ int processLineParams ( int argc, char **argv )
         }
 
 #ifdef RT_AI_MASKING
-        // Anything segmented before the subject model is ready gets the
-        // composed-from-classes subject (and the mask caches key on whether
-        // the model was there), so the same profile would render a different
-        // picture depending on how quickly the session built. Wait before
-        // the first file that can segment: AI-masked local spots, Double
-        // Exposure partners and Lens Blur's subject and depth.
-        if (!subjectModelReady) {
-            const bool aiLocal = currentParams.locallab.enabled
-                && std::any_of(currentParams.locallab.spots.begin(), currentParams.locallab.spots.end(),
-                               [](const rtengine::procparams::LocallabParams::LocallabSpot& spot) { return spot.useAIMask; });
-            const bool partners = currentParams.doubleExposure.enabled && !currentParams.doubleExposure.layers.empty();
-            if (aiLocal || partners || currentParams.lensBlur.enabled) {
-                rtengine::getAISubjectEngine().waitForDeferredInit();
-                subjectModelReady = true;
-            }
+        if (!subjectModelReady && rtengine::needsSubjectModel(currentParams)) {
+            rtengine::getAISubjectEngine().waitForDeferredInit();
+            subjectModelReady = true;
         }
 #endif
 

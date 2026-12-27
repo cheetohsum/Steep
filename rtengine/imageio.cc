@@ -18,12 +18,15 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <limits>
+#include <new>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -70,6 +73,41 @@ namespace rtengine { extern const Settings *settings; }
 
 namespace
 {
+
+// With a complete strip libtiff can use its faster DEFLATE backend. Keep
+// a single mutable buffer (the predictor may modify it) and never let an
+// input file's strip height force an unbounded scratch allocation.
+struct TiffRowBuffer
+{
+    std::unique_ptr<unsigned char[]> data;
+    int stripRows = 0;
+
+    TiffRowBuffer(TIFF* file, size_t rowBytes, int height, bool allowStrips)
+    {
+        constexpr size_t maxStripBytes = 1024 * 1024;
+        uint16_t compression = 0;
+        uint32_t rows = 0;
+        if (allowStrips && !TIFFIsTiled(file)
+            && TIFFGetField(file, TIFFTAG_COMPRESSION, &compression)
+            && (compression == COMPRESSION_ADOBE_DEFLATE || compression == COMPRESSION_DEFLATE)
+            && TIFFGetField(file, TIFFTAG_ROWSPERSTRIP, &rows) && rows > 0) {
+            rows = std::min(rows, static_cast<uint32_t>(height));
+            if (rowBytes <= maxStripBytes / rows) {
+                data.reset(new (std::nothrow) unsigned char[rows * rowBytes]);
+                if (data) {
+                    stripRows = static_cast<int>(rows);
+                    return;
+                }
+            }
+        }
+        data.reset(new (std::nothrow) unsigned char[rowBytes]{});
+    }
+
+    int count(int remaining) const
+    {
+        return stripRows ? std::min(stripRows, remaining) : 1;
+    }
+};
 
 // Opens a file for binary writing and request exclusive lock (cases were you need "wb" mode plus locking)
 FILE* g_fopen_withBinaryAndLock(const Glib::ustring& fname)
@@ -817,8 +855,8 @@ int ImageIO::getTIFFSampleFormat (const Glib::ustring &fname, IIOSampleFormat &s
         sampleformat = SAMPLEFORMAT_UINT;
     }
 
-    std::uint16_t config;
-    TIFFGetField(in, TIFFTAG_PLANARCONFIG, &config);
+    std::uint16_t config = 0;
+    TIFFGetFieldDefaulted(in, TIFFTAG_PLANARCONFIG, &config);
 
     if (config == PLANARCONFIG_CONTIG) {
         sArrangement = IIOSA_CHUNKY;
@@ -910,9 +948,13 @@ int ImageIO::loadTIFF (const Glib::ustring &fname)
         pl->setProgress (0.0);
     }
 
-    int width, height;
+    int width = 0, height = 0;
     TIFFGetField(in, TIFFTAG_IMAGEWIDTH, &width);
     TIFFGetField(in, TIFFTAG_IMAGELENGTH, &height);
+    if (width <= 0 || height <= 0) {
+        TIFFClose(in);
+        return IMIO_HEADERERROR;
+    }
 
     std::uint16_t bitspersample, samplesperpixel;
     int hasTag = TIFFGetField(in, TIFFTAG_BITSPERSAMPLE, &bitspersample);
@@ -926,8 +968,8 @@ int ImageIO::loadTIFF (const Glib::ustring &fname)
         return IMIO_VARIANTNOTSUPPORTED;
     }
 
-    std::uint16_t config;
-    TIFFGetField(in, TIFFTAG_PLANARCONFIG, &config);
+    std::uint16_t config = 0;
+    TIFFGetFieldDefaulted(in, TIFFTAG_PLANARCONFIG, &config);
 
     if (config != PLANARCONFIG_CONTIG) {
         TIFFClose(in);
@@ -989,39 +1031,62 @@ int ImageIO::loadTIFF (const Glib::ustring &fname)
         embProfile = nullptr;
     }
 
-    allocate (width, height);
+    const bool integer = (sampleFormat == IIOSF_UNSIGNED_CHAR && bitspersample == 8)
+                      || (sampleFormat == IIOSF_UNSIGNED_SHORT && bitspersample == 16);
+    const bool integerDestination = sampleFormat == IIOSF_UNSIGNED_CHAR || sampleFormat == IIOSF_UNSIGNED_SHORT;
+    const auto scanSize = TIFFScanlineSize(in);
+    const auto packedBytes = static_cast<uint64_t>(width) * samplesperpixel * (bitspersample / 8);
+    if (scanSize <= 0 || (integerDestination && !integer)
+        || (samplesperpixel != 3 && samplesperpixel != 4 && !(integer && samplesperpixel == 1))
+        || (integer && packedBytes > static_cast<uint64_t>(scanSize))) {
+        TIFFClose(in);
+        return IMIO_VARIANTNOTSUPPORTED;
+    }
 
-    std::unique_ptr<unsigned char[]> linebuffer(new unsigned char[TIFFScanlineSize(in) * (samplesperpixel == 1 ? 3 : 1)]);
+    allocate(width, height);
+    if (getWidth() != width || getHeight() != height) {
+        TIFFClose(in);
+        return IMIO_READERROR;
+    }
 
-    for (int row = 0; row < height; row++) {
-        if (TIFFReadScanline(in, linebuffer.get(), row, 0) < 0) {
+    const auto rowBytes = static_cast<size_t>(scanSize);
+    TiffRowBuffer buffer(in, rowBytes, height, integer && packedBytes == rowBytes);
+    if (!buffer.data) {
+        TIFFClose(in);
+        return IMIO_READERROR;
+    }
+
+    for (int first = 0; first < height;) {
+        const int count = buffer.count(height - first);
+        const auto bytes = static_cast<tmsize_t>(count * rowBytes);
+        const bool ok = buffer.stripRows
+            ? TIFFReadEncodedStrip(in, first / buffer.stripRows, buffer.data.get(), bytes) == bytes
+            : TIFFReadScanline(in, buffer.data.get(), first, 0) == 1;
+        if (!ok) {
             TIFFClose(in);
             fprintf(stderr, "Error 3 loading %s\n", fname.c_str());
             fflush(stderr);
             return IMIO_READERROR;
         }
 
-        if (samplesperpixel > 3) {
-            for (int i = 0; i < width; i++) {
-                memmove(linebuffer.get() + i * 3 * bitspersample / 8, linebuffer.get() + i * samplesperpixel * bitspersample / 8, 3 * bitspersample / 8);
+        for (int i = 0; i < count; ++i) {
+            const int row = first + i;
+            auto* line = buffer.data.get() + i * rowBytes;
+            // Integer destinations consume gray and RGBA directly. Keep the
+            // existing three-component input for floating-point decoders.
+            if (!integer && samplesperpixel > 3) {
+                const size_t bytesPerSample = bitspersample / 8;
+                for (int x = 0; x < width; ++x) {
+                    memmove(line + x * (3 * bytesPerSample), line + x * (samplesperpixel * bytesPerSample),
+                            3 * bytesPerSample);
+                }
+            }
+            setScanline(row, line, bitspersample, integer ? samplesperpixel : 3);
+            if (pl && !(row % 100)) {
+                pl->setProgress(static_cast<double>(row + 1) / height);
             }
         }
-        else if (samplesperpixel == 1) {
-            const size_t bytes = bitspersample / 8;
-            for (int i = width - 1; i >= 0; --i) {
-                const unsigned char* const src = linebuffer.get() + i * bytes;
-                unsigned char* const dest = linebuffer.get() + i * 3 * bytes;
-                memcpy(dest + 2 * bytes, src, bytes);
-                memcpy(dest + 1 * bytes, src, bytes);
-                memcpy(dest + 0 * bytes, src, bytes);
-            }
-        }
-
-        setScanline (row, linebuffer.get(), bitspersample);
-
-        if (pl && !(row % 100)) {
-            pl->setProgress ((double)(row + 1) / height);
-        }
+        first += count;
     }
 
     TIFFClose(in);
@@ -1035,6 +1100,41 @@ int ImageIO::loadTIFF (const Glib::ustring &fname)
 }
 
 #ifdef LIBJXL
+namespace {
+
+// libjxl delivers disjoint partial rows, potentially concurrently and out of
+// order. No flushes are requested, so every pixel is delivered at full quality
+// exactly once. Keep progress callbacks on the load thread.
+struct JxlFloatRows
+{
+    PlanarRGBData<float>* image = nullptr;
+    std::atomic<bool> invalid{false};
+
+    static void write(void* opaque, size_t x, size_t y, size_t count, const void* data)
+    {
+        auto& rows = *static_cast<JxlFloatRows*>(opaque);
+        auto& dst = *rows.image;
+        const auto width = static_cast<size_t>(dst.getWidth());
+        if (!data || y >= static_cast<size_t>(dst.getHeight()) || x > width || count > width - x) {
+            rows.invalid.store(true, std::memory_order_relaxed);
+            return;
+        }
+
+        // Match Imagefloat::setScanline for IIOSF_FLOAT32, including HDR.
+        const auto* src = static_cast<const float*>(data);
+        float* r = dst.r(y) + x;
+        float* g = dst.g(y) + x;
+        float* b = dst.b(y) + x;
+        for (size_t i = 0; i < count; ++i) {
+            r[i] = 65535.f * src[3 * i];
+            g[i] = 65535.f * src[3 * i + 1];
+            b[i] = 65535.f * src[3 * i + 2];
+        }
+    }
+};
+
+} // namespace
+
 #define _PROFILE_ JXL_COLOR_PROFILE_TARGET_ORIGINAL
 // adapted from libjxl
 int ImageIO::loadJXL(const Glib::ustring &fname)
@@ -1046,7 +1146,7 @@ int ImageIO::loadJXL(const Glib::ustring &fname)
 
     std::vector<std::uint8_t> icc_profile;
     std::vector<std::uint8_t> buffer;
-    std::size_t buffer_size = 0;
+    JxlFloatRows rows;
 
     JxlBasicInfo info = {};
     JxlPixelFormat format = {};
@@ -1067,6 +1167,9 @@ int ImageIO::loadJXL(const Glib::ustring &fname)
     auto runner = JxlResizableParallelRunnerMake(nullptr);
 
     auto dec = JxlDecoderMake(nullptr);
+    if (!runner || !dec) {
+        return IMIO_READERROR;
+    }
 
     if (JXL_DEC_SUCCESS !=
             JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_BASIC_INFO |
@@ -1084,7 +1187,9 @@ int ImageIO::loadJXL(const Glib::ustring &fname)
     }
 
     // grand decode loop...
-    JxlDecoderSetInput(dec.get(), compressed.data(), compressed.size());
+    if (JxlDecoderSetInput(dec.get(), compressed.data(), compressed.size()) != JXL_DEC_SUCCESS) {
+        return IMIO_READERROR;
+    }
 
     while (true) {
         JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
@@ -1137,31 +1242,53 @@ int ImageIO::loadJXL(const Glib::ustring &fname)
                 std::cerr << "Warning: Empty ICC data." << std::endl;
             }
         } else if (status == JXL_DEC_NEED_IMAGE_OUT_BUFFER) {
-            // Note: If assert is triggered, change to assignment.
-            // We want maximum bit depth from the decoder,
-            // regardless of the original encoding intent.
-            assert(format.data_type == JXL_TYPE_FLOAT);
+            const size_t width = info.xsize;
+            const size_t height = info.ysize;
+            const size_t maxSize = std::numeric_limits<size_t>::max();
+            if (!width || !height || width > std::numeric_limits<int>::max()
+                || height > std::numeric_limits<int>::max() || width > (maxSize - 15) / sizeof(float)) {
+                return IMIO_HEADERERROR;
+            }
+            // Include the 16-byte row padding in PlanarRGBData::allocate.
+            const size_t stride = (width * sizeof(float) + 15) / 16 * 16;
+            if (stride > maxSize / 3 / height) {
+                return IMIO_HEADERERROR;
+            }
 
-            if (JXL_DEC_SUCCESS !=
-                    JxlDecoderImageOutBufferSize(dec.get(), &format, &buffer_size)) {
-                std::cerr << "Error: JxlDecoderImageOutBufferSize failed" << std::endl;
+            size_t bytes = 0;
+            if (JxlDecoderImageOutBufferSize(dec.get(), &format, &bytes) != JXL_DEC_SUCCESS
+                || bytes != width * height * 3 * sizeof(float)) {
                 return IMIO_READERROR;
             }
 
-            buffer.resize(buffer_size);
-
-            if (JXL_DEC_SUCCESS != JxlDecoderSetImageOutBuffer(dec.get(), &format, buffer.data(), buffer.size())) {
-                std::cerr << "Error: JxlDecoderSetImageOutBuffer failed" << std::endl;
+#if JPEGXL_NUMERIC_VERSION >= JPEGXL_COMPUTE_NUMERIC_VERSION(0, 7, 0)
+            if (sampleFormat == IIOSF_FLOAT32) {
+                rows.image = dynamic_cast<PlanarRGBData<float>*>(this);
+            }
+            if (rows.image) {
+                allocate(static_cast<int>(width), static_cast<int>(height));
+                if (getWidth() != static_cast<int>(width) || getHeight() != static_cast<int>(height)) {
+                    return IMIO_READERROR;
+                }
+                if (JxlDecoderSetImageOutCallback(dec.get(), &format, JxlFloatRows::write, &rows) != JXL_DEC_SUCCESS) {
+                    return IMIO_READERROR;
+                }
+                continue;
+            }
+#endif
+            // Older decoders and non-planar destinations use scanlines.
+            buffer.resize(bytes);
+            if (JxlDecoderSetImageOutBuffer(dec.get(), &format, buffer.data(), bytes) != JXL_DEC_SUCCESS) {
                 return IMIO_READERROR;
             }
-        } else if (status == JXL_DEC_FULL_IMAGE ||
-                   status == JXL_DEC_FRAME) {
-            // Nothing to do. If the image is an animation, more full frames
-            // may be decoded. This example only keeps the first one.
+        } else if (status == JXL_DEC_FULL_IMAGE) {
+            // Only the first complete frame is loaded for animations.
+            if (rows.invalid.load(std::memory_order_relaxed) || (!rows.image && buffer.empty())) {
+                return IMIO_READERROR;
+            }
             break;
         } else if (status == JXL_DEC_SUCCESS) {
-            // Decoding complete.  Decoder will be released automatically.
-            break;
+            return IMIO_READERROR; // stream ended before the first frame
         } else if (status == JXL_DEC_NEED_MORE_INPUT) {
             std::cerr << "Error: Decoder needs more input data" << std::endl;
             return IMIO_READERROR;
@@ -1174,18 +1301,20 @@ int ImageIO::loadJXL(const Glib::ustring &fname)
         }
     } // end grand decode loop
 
-    std::size_t width = info.xsize;
-    std::size_t height = info.ysize;
+    if (!rows.image) {
+        const int width = static_cast<int>(info.xsize);
+        const int height = static_cast<int>(info.ysize);
+        allocate(width, height);
+        if (getWidth() != width || getHeight() != height) {
+            return IMIO_READERROR;
+        }
 
-    allocate(width, height);
-
-    std::size_t line_length = width * 3 * 4;
-
-    for (std::size_t row = 0; row < height; ++row) {
-        setScanline(row, buffer.data() + (row * line_length), 32);
-
-        if (pl && !(row % 100)) {
-            pl->setProgress((double)(row + 1) / height);
+        const size_t lineLength = size_t(width) * 3 * sizeof(float);
+        for (int row = 0; row < height; ++row) {
+            setScanline(row, buffer.data() + row * lineLength, 32);
+            if (pl && !(row % 100)) {
+                pl->setProgress(double(row + 1) / height);
+            }
         }
     }
 
@@ -1513,8 +1642,10 @@ int ImageIO::saveTIFF (
         bps = getBPS ();
     }
 
-    int lineWidth = width * 3 * (bps / 8);
-    std::vector<unsigned char> linebuffer(lineWidth);
+    const int64_t lineWidth = static_cast<int64_t>(width) * 3 * (bps / 8);
+    if (lineWidth <= 0 || lineWidth > std::numeric_limits<tmsize_t>::max()) {
+        return IMIO_HEADERERROR;
+    }
 
     std::string mode = "w";
 
@@ -1546,8 +1677,6 @@ int ImageIO::saveTIFF (
         pl->setProgressStr ("PROGRESSBAR_SAVETIFF");
         pl->setProgress (0.0);
     }
-
-    bool needsReverse = false;
 
     TIFFSetField (out, TIFFTAG_SOFTWARE, "RawTherapee " RTVERSION);
     TIFFSetField (out, TIFFTAG_IMAGEWIDTH, width);
@@ -1593,32 +1722,28 @@ int ImageIO::saveTIFF (
         TIFFSetField (out, TIFFTAG_ICCPROFILE, profileData.size(), profileData.data());
     }
 
-    for (int row = 0; row < height; row++) {
-        getScanline (row, linebuffer.data(), bps, isFloat);
-
-        if (bps == 16) {
-            if(needsReverse && !uncompressed && isFloat) {
-                for(int i = 0; i < lineWidth; i += 2) {
-                    std::swap(linebuffer[i], linebuffer[i + 1]);
+    // Keep the original strip layout, predictor, bit depth and file byte
+    // order. Float TIFFs and uncompressed files retain scanline writes.
+    const auto rowBytes = static_cast<size_t>(lineWidth);
+    TiffRowBuffer buffer(out, rowBytes, height, !uncompressed && !isFloat && (bps == 8 || bps == 16));
+    writeOk = static_cast<bool>(buffer.data);
+    for (int first = 0; writeOk && first < height;) {
+        const int count = buffer.count(height - first);
+        for (int i = 0; i < count; ++i) {
+            getScanline(first + i, buffer.data.get() + i * rowBytes, bps, isFloat);
+        }
+        const auto bytes = static_cast<tmsize_t>(count * rowBytes);
+        writeOk = buffer.stripRows
+            ? TIFFWriteEncodedStrip(out, first / buffer.stripRows, buffer.data.get(), bytes) == bytes
+            : TIFFWriteScanline(out, buffer.data.get(), first, 0) == 1;
+        if (writeOk && pl) {
+            for (int row = first; row < first + count; ++row) {
+                if (!(row % 100)) {
+                    pl->setProgress(static_cast<double>(row + 1) / height);
                 }
             }
-        } else if (bps == 32) {
-            if(needsReverse && !uncompressed) {
-                for(int i = 0; i < lineWidth; i += 4) {
-                    std::swap(linebuffer[i], linebuffer[i + 3]);
-                    std::swap(linebuffer[i + 1], linebuffer[i + 2]);
-                }
-            }
         }
-
-        if (TIFFWriteScanline (out, linebuffer.data(), row, 0) < 0) {
-            writeOk = false;
-            break;
-        }
-
-        if (pl && !(row % 100)) {
-            pl->setProgress ((double)(row + 1) / height);
-        }
+        first += count;
     }
 
     if (TIFFFlush(out) != 1) {

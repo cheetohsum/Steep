@@ -18,62 +18,28 @@
  */
 #pragma once
 
-#include <glibmm/thread.h>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <vector>
 
-#include "hidpi.h"
-#include "threadutils.h"
+class ThumbBrowserEntryBase;
+class BatchQueueEntry;
 
-class Thumbnail;
-
-namespace rtengine
+// Owned by a single export queue. Only updateViewport touches entries, on
+// the GTK thread with the browser's entry list locked for reading.
+class BatchQueueEntryUpdater final
 {
-namespace procparams
-{
-
-class ProcParams;
-
-}
-
-}
-class BQEntryUpdateListener
-{
-
 public:
-    virtual ~BQEntryUpdateListener() = default;
-    virtual void updateImage(guint8* img, hidpi::LogicalSize size, int deviceScale, int origw, int origh,
-                             guint8* newOPreview) = 0;
+    explicit BatchQueueEntryUpdater(std::function<void()> ready);
+    ~BatchQueueEntryUpdater();
+
+    void cancel(const BatchQueueEntry& entry);
+    void updateViewport(const std::vector<ThumbBrowserEntryBase*>& visible,
+                        const std::vector<ThumbBrowserEntryBase*>& drawable,
+                        std::size_t first, std::size_t last, int deviceScale);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
-
-class BatchQueueEntryUpdater
-{
-
-    struct Job {
-        guint8* oimg;
-        int ow, oh, newh;
-        double device_scale;
-        BQEntryUpdateListener* listener;
-        rtengine::procparams::ProcParams* pparams;
-        Thumbnail* thumbnail;
-    };
-
-protected:
-    bool tostop;
-    bool stopped;
-    std::list<Job> jqueue;
-    Glib::Thread* thread;
-    MyMutex* qMutex;
-
-public:
-    BatchQueueEntryUpdater ();
-
-    void process    (guint8* oimg, int ow, int oh, int newh, int device_scale,
-                     BQEntryUpdateListener* listener,
-                     rtengine::procparams::ProcParams* pparams = nullptr,
-                     Thumbnail* thumbnail = nullptr);
-    void removeJobs (BQEntryUpdateListener* listener);
-    void terminate  ();
-
-    void processThread ();
-};
-
-extern BatchQueueEntryUpdater batchQueueEntryUpdater;

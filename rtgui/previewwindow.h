@@ -23,6 +23,7 @@
 #include "cropwindow.h"
 #include "cursormanager.h"
 #include "guiutils.h"
+#include "navigatorpreview.h"
 #include "previewhandler.h"
 
 class PreviewWindow :
@@ -37,14 +38,14 @@ private:
     sigc::connection rconn;
     CropWindow* mainCropWin;
     ImageArea* imageArea;
-    int imgW, imgH;
-    double zoom;
+    steep::preview::NavigatorGeometry geometry;
     double press_x, press_y;
     bool isMoving;
-    bool needsUpdate;
     CursorShape cursor_type;
 
-    void updatePreviewImage     ();
+    void requestDraw();
+    void clearPreview();
+    bool updatePreviewImage();
     void getObservedFrameArea   (int& x, int& y, int& w, int& h);
 
 public:

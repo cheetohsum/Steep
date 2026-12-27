@@ -18,217 +18,226 @@
  */
 #include "bqentryupdater.h"
 
-#include "guiutils.h"
-#include "options.h"
+#include <chrono>
+#include <deque>
+#include <future>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+
+#include "backgroundtasks.h"
+#include "batchqueueentry.h"
+#include "queuepreview.h"
 #include "thumbnail.h"
+#include "rtengine/iimage.h"
 #include "rtengine/utils.h"
 
-namespace
+struct BatchQueueEntryUpdater::Impl
 {
+    struct Inputs {
+        std::weak_ptr<Thumbnail> thumbnail;
+        std::weak_ptr<const rtengine::procparams::ProcParams> params;
+        int sourceHeight;
+    };
+    using Jobs = steep::QueuePreviewJobs<Inputs>;
+    using Clock = std::chrono::steady_clock;
 
-void thumbInterp(const unsigned char* src, int sw, int sh, unsigned char* dst, int dw, int dh)
-{
-    const auto& options = App::get().options();
+    // An entry's export profile and source height are fixed after staging.
+    // Reuse the exact engine output for a short burst of zoom/DPI changes.
+    // Only the worker touches this FIFO. Retained pixels are bounded even
+    // when a queue holds thousands of images, and never pin a Thumbnail.
+    struct Source {
+        std::shared_ptr<rtengine::IImage8> image;
+        Clock::time_point born;
+        std::size_t bytes;
+    };
+    std::unordered_map<Jobs::Id, Source> sources;
+    std::deque<Jobs::Id> order;
+    std::size_t sourceBytes = 0;
 
-    if (options.thumbInterp == 0) {
-        rtengine::nearestInterp (src, sw, sh, dst, dw, dh);
-    } else if (options.thumbInterp == 1) {
-        rtengine::bilinearInterp (src, sw, sh, dst, dw, dh);
+    std::mutex mutex;
+    Jobs jobs;
+    std::future<void> work;
+    std::function<void()> ready;
+    bool scheduled = false;
+    bool stopping = false;
+    bool redrawPosted = false;
+
+    explicit Impl(std::function<void()> notify) : ready(std::move(notify)) {}
+
+    ~Impl()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            stopping = true;
+        }
+        if (work.valid()) {
+            work.wait();
+        }
     }
-}
 
-}
-
-BatchQueueEntryUpdater batchQueueEntryUpdater;
-
-BatchQueueEntryUpdater::BatchQueueEntryUpdater ()
-    : tostop(false), stopped(true), thread(nullptr), qMutex(nullptr)
-{
-}
-
-void BatchQueueEntryUpdater::process (guint8* oimg, int ow, int oh, int newh, int device_scale,
-                                      BQEntryUpdateListener* listener,
-                                      rtengine::procparams::ProcParams* pparams,
-                                      Thumbnail* thumbnail)
-{
-    if (!oimg && (!pparams || !thumbnail)) {
-        //printf("WARNING! !oimg && (!pparams || !thumbnail)\n");
-        return;
+    void discardOldest()
+    {
+        sourceBytes -= sources.at(order.front()).bytes;
+        sources.erase(order.front());
+        order.pop_front();
     }
 
-    if (!qMutex) {
-        qMutex = new MyMutex ();
-    }
-
-    qMutex->lock ();
-    // look up if an older version is in the queue
-    std::list<Job>::iterator i;
-
-    for (i = jqueue.begin(); i != jqueue.end(); ++i)
-        if (i->oimg == oimg && i->listener == listener) {
-            i->ow = ow;
-            i->oh = oh;
-            i->newh = newh;
-            i->device_scale = device_scale;
-            i->listener = listener;
-            i->pparams = pparams;
-            i->thumbnail = thumbnail;
-            break;
+    std::shared_ptr<rtengine::IImage8> sourceFor(const Jobs::Job& job)
+    {
+        auto thumbnail = job.inputs.thumbnail.lock();
+        auto params = job.inputs.params.lock();
+        if (!thumbnail || !params) {
+            return {};
+        }
+        const auto now = Clock::now();
+        while (!order.empty() && now - sources.at(order.front()).born > std::chrono::seconds(2)) {
+            discardOldest();
+        }
+        auto it = sources.find(job.id);
+        if (it != sources.end()) {
+            return it->second.image;
         }
 
-    // not found, create and append new job
-    if (i == jqueue.end ()) {
-        Job j;
-        j.oimg = oimg;
-        j.ow = ow;
-        j.oh = oh;
-        j.newh = newh;
-        j.device_scale = device_scale;
-        j.listener = listener;
-        j.pparams = pparams;
-        j.thumbnail = thumbnail;
-        jqueue.push_back (j);
-    }
-
-    qMutex->unlock ();
-
-    // Start thread if not running yet
-    if (stopped) {
-        stopped = false;
-        tostop  = false;
-
-        thread = Glib::Thread::create(sigc::mem_fun(*this, &BatchQueueEntryUpdater::processThread), (unsigned long int)0, true, true, Glib::THREAD_PRIORITY_LOW);
-    }
-}
-
-void BatchQueueEntryUpdater::processThread ()
-{
-    // TODO: process visible jobs first
-    bool isEmpty = false;
-
-    while (!tostop && !isEmpty) {
-
-        qMutex->lock ();
-        isEmpty = jqueue.empty (); // do NOT put into while() since it must be within mutex section
-        Job current;
-
-        if (!isEmpty) {
-            current = jqueue.front ();
-            jqueue.pop_front ();
+        double scale = 1.0;
+        std::shared_ptr<rtengine::IImage8> image(
+            thumbnail->processThumbImage(*params, job.inputs.sourceHeight, scale));
+        if (!image || !image->getData() || image->getWidth() <= 0 || image->getHeight() <= 0) {
+            return {};
         }
-
-        qMutex->unlock ();
-
-        if(isEmpty) {
-            break;
-        }
-
-        bool newBuffer = false;
-
-        if (current.thumbnail && current.pparams) {
-            // the thumbnail and the pparams are provided, it means that we have to build the original preview image
-            double tmpscale;
-            rtengine::IImage8* img = current.thumbnail->processThumbImage (*current.pparams, current.oh, tmpscale);
-
-            //current.thumbnail->decreaseRef (); // WARNING: decreasing refcount (and maybe deleting) thumbnail, with or without processed image
-            if (img) {
-                int prevw = img->getWidth();
-                int prevh = img->getHeight();
-#ifndef NDEBUG
-
-                if (current.ow != img->getWidth() || current.oh != img->getHeight()) {
-                    printf("WARNING!  Expected image size: %dx%d ; image size is: %dx%d\n", current.ow, current.oh, img->getWidth(), img->getHeight());
-                }
-
-                assert ((current.ow + 1)*current.oh >= img->getWidth()*img->getHeight());
-#endif
-                current.ow = prevw;
-                current.oh = prevh;
-
-                if (!current.oimg) {
-                    current.oimg = new guint8[prevw * prevh * 3];
-                    newBuffer = true;
-                }
-
-                memcpy(current.oimg, img->getData(), prevw * prevh * 3);
-                delete img;
+        const std::size_t bytes = std::size_t(image->getWidth()) * image->getHeight() * 3;
+        constexpr std::size_t budget = 8 * 1024 * 1024;
+        if (bytes <= budget) {
+            while (sourceBytes + bytes > budget || order.size() >= 64) {
+                discardOldest();
             }
+            sources.emplace(job.id, Source{image, Clock::now(), bytes});
+            order.push_back(job.id);
+            sourceBytes += bytes;
+        }
+        return image;
+    }
+
+    steep::QueuePreviewResult render(const Jobs::Job& job)
+    {
+        const auto image = sourceFor(job);
+        if (!image) {
+            return {};
         }
 
-        if (current.oimg && !isEmpty && current.listener) {
-            hidpi::LogicalSize size;
-            size.height = current.newh;
-            size.width = size.height * current.ow / current.oh;
-
-            int scaledHeight = size.height * current.device_scale;
-            int scaledWidth = size.width * current.device_scale;
-
-            guint8* img = new guint8 [scaledWidth * scaledHeight * 3];
-            thumbInterp (current.oimg, current.ow, current.oh, img, scaledWidth, scaledHeight);
-            current.listener->updateImage (img, size, current.device_scale, current.ow, current.oh,
-                                           newBuffer ? current.oimg : nullptr);
+        const int sw = image->getWidth();
+        const int sh = image->getHeight();
+        steep::QueuePreviewResult result;
+        // Keep the existing round-to-logical-pixels, then scale ordering.
+        result.width = job.target.height * sw / sh;
+        const int width = result.width * job.target.scale;
+        const int height = job.target.height * job.target.scale;
+        if (width <= 0 || height <= 0) {
+            return {};
         }
+        result.pixels.resize(std::size_t(width) * height * 3);
+        if (job.target.interpolation == 0) {
+            rtengine::nearestInterp(image->getData(), sw, sh, result.pixels.data(), width, height);
+        } else {
+            rtengine::bilinearInterp(image->getData(), sw, sh, result.pixels.data(), width, height);
+        }
+        return result;
+    }
 
-        if(current.oimg) {
-            delete[] current.oimg;
-            current.oimg = nullptr;
+    // Called under mutex. Pop only when a lane thread is available so a
+    // scroll can reprioritize even the next job. Yield the IO lane after
+    // each thumbnail. The idle transition and enqueue share this lock.
+    void schedule()
+    {
+        if (!scheduled && !stopping && jobs.pending()) {
+            scheduled = true;
+            work = steep::runBackgroundJoinable([this]() { runOne(); });
         }
     }
 
-    stopped = true;
-}
+    void runOne()
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (stopping || !jobs.pending()) {
+            scheduled = false;
+            return;
+        }
+        const auto job = jobs.take();
+        lock.unlock();
+        steep::QueuePreviewResult result;
+        try {
+            result = render(job);
+        } catch (...) {
+            // One unreadable image must not strand the rest of the viewport.
+        }
+        lock.lock();
+        scheduled = false;
+        if (!stopping && jobs.finish(job, std::move(result)) && !redrawPosted) {
+            redrawPosted = true;
+            ready();
+        }
+        schedule();
+    }
+};
 
-
-void BatchQueueEntryUpdater::removeJobs (BQEntryUpdateListener* listener)
+BatchQueueEntryUpdater::BatchQueueEntryUpdater(std::function<void()> ready)
+    : impl_(std::make_unique<Impl>(std::move(ready)))
 {
-    if (!qMutex) {
-        return;
-    }
-
-    qMutex->lock ();
-    bool ready = false;
-
-    while (!ready) {
-        ready = true;
-        std::list<Job>::iterator i;
-
-        for (i = jqueue.begin(); i != jqueue.end(); ++i)
-            if (i->listener == listener) {
-                jqueue.erase (i);
-                ready = false;
-                break;
-            }
-    }
-
-    qMutex->unlock ();
 }
 
-void BatchQueueEntryUpdater::terminate  ()
+BatchQueueEntryUpdater::~BatchQueueEntryUpdater() = default;
+
+void BatchQueueEntryUpdater::cancel(const BatchQueueEntry& entry)
 {
-    // never started or currently not running?
-    if (!qMutex || stopped) {
-        return;
-    }
-
-    if (!stopped) {
-        // Yield to currently running thread and wait till it's finished
-        GThreadUnLock lock;
-        tostop = true;
-        Glib::Thread::self()->yield();
-
-        if (!stopped) {
-            thread->join ();
-        }
-    }
-
-    // Remove remaining jobs
-    qMutex->lock ();
-
-    while (!jqueue.empty()) {
-        jqueue.pop_front ();
-    }
-
-    qMutex->unlock ();
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->jobs.cancel(entry.previewId_);
 }
 
+void BatchQueueEntryUpdater::updateViewport(const std::vector<ThumbBrowserEntryBase*>& visible,
+                                             const std::vector<ThumbBrowserEntryBase*>& drawable,
+                                             std::size_t first, std::size_t last, int deviceScale)
+{
+    const int interpolation = App::get().options().thumbInterp;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->redrawPosted = false;
+    impl_->jobs.beginViewport();
 
+    const auto visit = [&](ThumbBrowserEntryBase* base, bool isVisible) {
+        auto& entry = *static_cast<BatchQueueEntry*>(base);
+        if (!entry.previewSource_ || entry.filtered || entry.previewSize.height <= 0) {
+            return;
+        }
+
+        // The base painter hides pixels when the scales differ. Keep the
+        // previous preview drawable until the live scale's render arrives,
+        // including a 1 -> 2 -> 1 switch while the 2x job is in flight.
+        entry.pendingDeviceScale = entry.preview.empty() ? deviceScale : entry.activeDeviceScale;
+        const int height = entry.previewSize.height;
+        if (!entry.preview.empty() && entry.activeDeviceScale == deviceScale
+                && entry.previewDataLayout.height == height * deviceScale
+                && entry.previewInterpolation_ == interpolation) {
+            return;
+        }
+
+        auto result = impl_->jobs.request(entry.previewId_, {height, deviceScale, interpolation},
+                                          {entry.previewSource_, entry.params, entry.origph}, isVisible);
+        if (!result.pixels.empty()) {
+            MYWRITERLOCK(l, entry.lockRW);
+            entry.previewSize.width = result.width;
+            entry.pendingDeviceScale = deviceScale;
+            entry.activeDeviceScale = deviceScale;
+            entry.previewDataLayout = {result.width * deviceScale, height * deviceScale};
+            entry.previewInterpolation_ = interpolation;
+            entry.preview = std::move(result.pixels);
+            entry.bbPreview = nullptr;
+        }
+    };
+
+    for (auto* entry : visible) {
+        visit(entry, true);
+    }
+    steep::queuePreviewNeighbors(drawable.size(), first, last, visible.size(),
+        [&](std::size_t index) { visit(drawable[index], false); });
+    impl_->jobs.endViewport();
+    impl_->schedule();
+}

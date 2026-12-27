@@ -99,6 +99,14 @@ std::uint64_t aiMaskGeometryKey(const procparams::ProcParams& params)
     // 5: class maps that line up with the picture (see AISegmentationEngine)
     // and follow its colour edges (see snapToColour in AIMaskCache).
     h.value(std::uint32_t(5));
+    // Preserve the disk key for ordinary single-frame defaults. Dimensions
+    // alone cannot distinguish equal-sized frames or a shifted RAW border.
+    if (params.raw.bayersensor.imageNum != 0 || params.raw.bayersensor.border != 4
+            || params.raw.xtranssensor.border != 7) {
+        h.value(params.raw.bayersensor.imageNum);
+        h.value(params.raw.bayersensor.border);
+        h.value(params.raw.xtranssensor.border);
+    }
     h.text(params.icm.workingProfile);
     h.value(params.coarse.rotate);
     h.value(params.coarse.hflip);
@@ -133,6 +141,25 @@ std::uint64_t aiMaskGeometryKey(const procparams::ProcParams& params)
     return h.get();
 }
 
+static int maskInputSkip(int fw, int fh, int maxDim)
+{
+    // The source only subsamples by whole factors; take the nearest one, so
+    // a 6240 px frame gets ~2080 rather than dropping to ~1560.
+    return std::max(1, static_cast<int>(std::lround(static_cast<double>(std::max(fw, fh)) / maxDim)));
+}
+
+bool restoreArchivedAIMasks(ImageSource* source, const procparams::ProcParams& params, std::uint64_t key)
+{
+    int fw = 0, fh = 0, w = 0, h = 0;
+    source->getFullSize(fw, fh, getCoarseBitMask(params.coarse));
+    if (fw <= 0 || fh <= 0) {
+        return false;
+    }
+    source->getSize(PreviewProps(0, 0, fw, fh, maskInputSkip(fw, fh, AI_MASK_INPUT_DIMENSION)), w, h);
+    return AIMaskCache::getInstance().restoreArchived(source->getFileName().raw(), w, h, fw, fh,
+                                                       params.icm.workingProfile.raw(), key);
+}
+
 std::unique_ptr<Imagefloat> buildAIMaskInput(ImageSource* source,
                                              const procparams::ProcParams& params,
                                              const ColorTemp& wb,
@@ -151,9 +178,7 @@ std::unique_ptr<Imagefloat> buildAIMaskInput(ImageSource* source,
         return nullptr;
     }
 
-    // The source only subsamples by whole factors; take the nearest one, so
-    // a 6240 px frame gets ~2080 rather than dropping to ~1560.
-    const int skip = std::max(1, static_cast<int>(std::lround(static_cast<double>(std::max(fw, fh)) / maxDim)));
+    const int skip = maskInputSkip(fw, fh, maxDim);
     const PreviewProps pp(0, 0, fw, fh, skip);
     int w = 0;
     int h = 0;
@@ -631,7 +656,8 @@ AIMaskRequest requestAIMasks(ImageSource* source, const procparams::ProcParams& 
     const std::string imageId = source->getFileName().raw();
     const std::uint64_t key = aiMaskGeometryKey(params);
     AIMaskCache& cache = AIMaskCache::getInstance();
-    const bool haveMasks = cache.hasCachedMasks(imageId, key);
+    const bool haveMasks = cache.hasCachedMasks(imageId, key)
+        || restoreArchivedAIMasks(source, params, key);
     if (haveMasks && (!needDepth || cache.hasDepthClasses(imageId, key))) {
         return AIMaskRequest::READY;
     }

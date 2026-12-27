@@ -150,7 +150,7 @@ private:
     IdleRegister idle_register;
     type_signal_factor_changed sigFactorChanged;
     std::mutex histogramUpdateMutex_;
-    std::shared_ptr<const HistogramUpdateSnapshot> pendingHistogramUpdate_;
+    std::unique_ptr<HistogramUpdateSnapshot> pendingHistogramUpdate_;
     bool histogramUpdateIdlePending_;
     std::atomic<unsigned> histogramUpdateGeneration_;
 
@@ -204,6 +204,7 @@ protected:
     double anim_t_ = 1.0;   // 0 = previous histogram, 1 = current one
     steep::motion::Handle morphAnim_;
     bool pointerButtonHeld();
+    void stopHistogramMorph();
 
     // Motion event management
     bool isPressed;

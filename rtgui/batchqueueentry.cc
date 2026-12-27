@@ -18,7 +18,7 @@
  */
 #include "batchqueueentry.h"
 
-#include <cstring>
+#include <atomic>
 
 #include "guiutils.h"
 #include "threadutils.h"
@@ -31,17 +31,21 @@
 #include "rtengine/procparams.h"
 #include "rtengine/rtengine.h"
 
+namespace
+{
+std::atomic<std::uint64_t> nextPreviewId{0};
+}
+
 bool BatchQueueEntry::iconsLoaded(false);
 std::shared_ptr<RTSurface> BatchQueueEntry::savedAsIcon(std::shared_ptr<RTSurface>(nullptr));
 
 BatchQueueEntry::BatchQueueEntry (rtengine::ProcessingJob* pjob, const rtengine::procparams::ProcParams& pparams, Glib::ustring fname, int prevw, int prevh, Thumbnail* thm, bool overwrite) :
     ThumbBrowserEntryBase(fname, thm),
-    opreview(nullptr),
+    previewId_(++nextPreviewId),
     origpw(prevw),
     origph(prevh),
-    opreviewDone(false),
     job(pjob),
-    params(new rtengine::procparams::ProcParams(pparams)),
+    params(std::make_shared<rtengine::procparams::ProcParams>(pparams)),
     progress(0),
     sequence(0),
     forceFormatOpts(false),
@@ -57,37 +61,19 @@ BatchQueueEntry::BatchQueueEntry (rtengine::ProcessingJob* pjob, const rtengine:
     }
 
     if (thumbnail) {
-        thumbnail->increaseRef ();
+        // The worker can finish a render after this entry leaves the queue.
+        // Share our existing reference with it, never the entry itself.
+        thumbnail->increaseRef();
+        previewSource_.reset(thumbnail, [](Thumbnail* source) { source->decreaseRef(); });
     }
 }
 
-BatchQueueEntry::~BatchQueueEntry ()
+BatchQueueEntry::~BatchQueueEntry() = default;
+
+void BatchQueueEntry::refreshThumbnailImage()
 {
-
-    batchQueueEntryUpdater.removeJobs (this);
-
-    if (opreview) {
-        delete [] opreview;
-    }
-
-    opreview = nullptr;
-
-    if (thumbnail) {
-        thumbnail->decreaseRef ();
-    }
-}
-
-void BatchQueueEntry::refreshThumbnailImage ()
-{
-    if (!opreviewDone) {
-        // this will asynchronously compute the original preview and land at this.updateImage
-        batchQueueEntryUpdater.process (nullptr, origpw, origph, previewSize.height,
-                                        pendingDeviceScale, this, params.get(), thumbnail);
-    } else {
-        // this will asynchronously land at this.updateImage
-        batchQueueEntryUpdater.process (opreview, origpw, origph, previewSize.height,
-                                        pendingDeviceScale, this);
-    }
+    // Device-scale changes reach every row. The next viewport scan requests
+    // only visible and adjacent sizes and keeps old pixels until replacement.
 }
 
 void BatchQueueEntry::calcThumbnailSize ()
@@ -100,19 +86,7 @@ void BatchQueueEntry::calcThumbnailSize ()
         previewSize.width = options.maxThumbnailWidth;
         previewSize.height = std::max<int>(previewSize.height * s, 1);
     }
-
-    // Ask for the preview once the size is settled. resize() used to do this
-    // for every entry, but that was dropped when the browser moved to
-    // viewport-driven loading — and the queue never joined that path (its
-    // previews come from batchQueueEntryUpdater, not thumbImageUpdater), so
-    // nothing requested them at all. Mirrors FileBrowserEntry, and must run
-    // after previewSize is final: the delivered image is discarded if its
-    // height no longer matches.
-    if (preview.empty() && !filtered) {
-        refreshThumbnailImage();
-    }
 }
-
 
 void BatchQueueEntry::drawProgressBar (Glib::RefPtr<Gdk::Window> win, const Gdk::RGBA& foregr, const Gdk::RGBA& backgr, int x, int w, int y, int h)
 {
@@ -138,7 +112,7 @@ void BatchQueueEntry::drawProgressBar (Glib::RefPtr<Gdk::Window> win, const Gdk:
         cr->stroke ();
 
         cr->move_to (px, py);
-        cr->line_to (px + pw * progress, py);
+        cr->line_to (px + pw * progress.load(), py);
         cr->set_line_width (ph / 2.0);
         cr->set_source_rgb (foregr.get_red(), foregr.get_green(), foregr.get_blue());
         cr->stroke ();
@@ -210,38 +184,3 @@ std::tuple<Glib::ustring, bool> BatchQueueEntry::getToolTip (int x, int y) const
     return std::make_tuple(std::move(tooltip), useMarkup);
 
 }
-
-// Starts a copy of img->preview via GTK thread
-void BatchQueueEntry::updateImage (guint8* img, hidpi::LogicalSize size, int deviceScale,
-                                   int origw, int origh, guint8* newOPreview)
-{
-    // since the update itself is already called in an async thread and there are problem with accessing opreview in thumbbrowserbase,
-    // it's safer to do this synchronously
-    {
-        GThreadLock lock;
-
-        _updateImage(img, size, deviceScale);
-    }
-}
-
-void BatchQueueEntry::_updateImage (guint8* img, hidpi::LogicalSize size, int deviceScale)
-{
-    if (previewSize.height == size.height && pendingDeviceScale == deviceScale) {
-        MYWRITERLOCK(l, lockRW);
-
-        previewSize.width = size.width;
-        activeDeviceScale = pendingDeviceScale;
-        previewDataLayout.width = size.width * deviceScale;
-        previewDataLayout.height = size.height * deviceScale;
-        int dataSize = previewDataLayout.width * previewDataLayout.height * 3;
-        preview.resize(dataSize);
-        std::copy(img, img + preview.size(), preview.begin());
-
-        if (parent) {
-            parent->redrawNeeded (this);
-        }
-    }
-
-    delete [] img;
-}
-

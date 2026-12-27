@@ -1,5 +1,7 @@
 // Headless test of the publication step shared by batch images and profiles.
 #include "rtgui/exportfile.h"
+#include "rtgui/batchrecovery.h"
+#include "rtgui/batchselection.h"
 #include "rtengine/aimaskstorage.h"
 
 #include <cstdio>
@@ -89,6 +91,86 @@ int main()
     check(writeExport(target, ExportPolicy::Create, encode).empty() && readFile(target) == "new",
           "Save As collision never overwrites an unconfirmed file");
     g_remove(target.c_str());
+    // The queue loader accepts a row only if its private PP3 still exists.
+    // Simulate an interruption before compaction, a reordering checkpoint,
+    // an unlink failure, and profiles shared by older queue files.
+    {
+        steep::BatchRecovery recovery;
+        const auto pp = stem + ".pp3";
+        const auto other = stem + "-next.pp3";
+        encode(pp);
+        encode(other);
+        check(!recovery.commit(pp, 3) && !g_file_test(pp.c_str(), G_FILE_TEST_EXISTS)
+              && readFile(other) == "new", "only published rows disappear before compaction");
+        recovery.checkpoint(true);
+        check(!recovery.commit(other, 2), "reorder checkpoint restarts compaction interval");
+        check(recovery.commit(pp, 8), "unlink failure needs immediate checkpoint");
+        recovery.checkpoint(false);
+        encode(pp);
+        check(recovery.commit(pp, 7), "retry a failed queue checkpoint");
+        recovery.checkpoint(true);
+        encode(pp);
+        recovery.restored(pp);
+        recovery.restored(pp);
+        check(recovery.commit(pp, 4) && readFile(pp) == "new", "retain a shared recovery profile");
+        recovery.checkpoint(true);
+        check(recovery.commit(pp, 0) && !g_file_test(pp.c_str(), G_FILE_TEST_EXISTS),
+              "retire last shared job and clear queue");
+        std::size_t rows = 32;
+        for (int left = 31; left >= 0; --left) {
+            encode(pp);
+            if (recovery.commit(pp, left)) {
+                rows += left;
+                recovery.checkpoint(true);
+            }
+        }
+        check(rows == 63, "geometric queue checkpoints bound total rows written");
+    }
+
+    {
+        using steep::BatchAction;
+        using steep::changeBatchSelection;
+        struct Row { bool processing; };
+        Row writing{true}, running{true}, a{}, b{}, c{}, d{}, gone{};
+        using Rows = std::vector<Row*>;
+        Rows queue{&writing, &running, &a, &b, &c, &d};
+        const Rows selection{&d, &writing, &b, &gone, &running, &a};
+        changeBatchSelection(queue, selection, BatchAction::Head);
+        check(queue == Rows{&writing, &running, &d, &b, &a, &c},
+              "move to head in selection order after both pinned jobs");
+        changeBatchSelection(queue, selection, BatchAction::Tail);
+        check(queue == Rows{&writing, &running, &c, &d, &b, &a},
+              "move to tail preserves other jobs and skips stale entries");
+        const auto cancelled = changeBatchSelection(queue, Rows{&a, &a, &running, &c, &gone}, BatchAction::Cancel);
+        check(cancelled == Rows{&a, &c} && queue == Rows{&writing, &running, &d, &b},
+              "cancel once per live selected job in selection order");
+        steep::BatchRecovery shared;
+        shared.restored("shared.pp3");
+        shared.restored("shared.pp3");
+        shared.restored("shared.pp3");
+        for (auto* row : cancelled) {
+            check(row && !shared.release("shared.pp3"), "cancel retains a shared profile");
+        }
+        check(shared.release("shared.pp3"), "remaining job owns the last profile reference");
+        changeBatchSelection(queue, Rows{&b}, BatchAction::Head);
+        changeBatchSelection(queue, Rows{&writing}, BatchAction::Tail);
+        check(queue == Rows{&writing, &running, &b, &d}, "row buttons preserve pinned entries");
+        queue = {&a, &b, &c, &d};
+        const Rows duplicate{&b, &d, &a, &b};
+        changeBatchSelection(queue, duplicate, BatchAction::Head);
+        check(queue == Rows{&b, &d, &a, &c}, "duplicate head selection uses first position");
+        changeBatchSelection(queue, duplicate, BatchAction::Tail);
+        check(queue == Rows{&c, &d, &a, &b}, "duplicate tail selection uses last position");
+        std::vector<Row> jobs(10000);
+        queue.clear();
+        for (auto& job : jobs) {
+            queue.push_back(&job);
+        }
+        const Rows all = queue;
+        const auto removed = changeBatchSelection(queue, all, BatchAction::Cancel);
+        check(queue.empty() && removed == all, "large queue cancellation retains original selection order");
+    }
+
     using namespace steep::maskstorage;
     const auto mask = stem + "." + std::string(32, 'a') + ".aim";
     const auto stale = stem + "." + std::string(32, 'b') + ".aim";

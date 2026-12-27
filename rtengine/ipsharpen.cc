@@ -22,6 +22,7 @@
 #include "gauss.h"
 #include "improcfun.h"
 #include "jaggedarray.h"
+#include "detailcache.h"
 #include "labimage.h"
 #include "opthelper.h"
 #include "procparams.h"
@@ -166,7 +167,7 @@ void dcdamping (float** aI, float** aO, float damping, int W, int H)
 namespace rtengine
 {
 
-void ImProcFunctions::deconvsharpening (float** luminance, float** tmp, const float * const * blend, int W, int H, const procparams::SharpeningParams &sharpenParam, double Scale)
+void ImProcFunctions::deconvsharpening (float** luminance, float** tmp, const float * const * blend, int W, int H, const procparams::SharpeningParams &sharpenParam, double Scale, DetailCache* cache)
 {
     if (sharpenParam.deconvamount == 0 && sharpenParam.blurradius < 0.25) {
         return;
@@ -207,12 +208,17 @@ BENCHFUN
     const bool needdamp = sharpenParam.deconvdamping > 0;
     const double sigma = sharpenParam.deconvradius / Scale;
     const float amount = sharpenParam.deconvamount / 100.f;
+    // The solved plane is independent of Amount, contrast mask and secondary
+    // blur. Always recompute those blends from this frame's original pixels.
+    const bool reuse = cache && cache->prepare(
+        {W, H, sigma, sharpenParam.deconviter, sharpenParam.deconvdamping}, luminance);
+    const int iterations = reuse ? 0 : sharpenParam.deconviter;
 
 #ifdef _OPENMP
     #pragma omp parallel
 #endif
     {
-        for (int k = 0; k < sharpenParam.deconviter; k++) {
+        for (int k = 0; k < iterations; k++) {
             if (!needdamp) {
                 // apply gaussian blur and divide luminance by result of gaussian blur
                 gaussianBlur(tmpI, tmp, W, H, sigma, false, GAUSS_DIV, luminance);
@@ -229,8 +235,12 @@ BENCHFUN
 #endif
 
         for (int i = 0; i < H; ++i) {
+            const float* const solution = reuse ? cache->resultRow(i) : tmpI[i];
+            if (cache && !reuse) {
+                cache->captureRow(i, luminance[i], tmpI[i]);
+            }
             for (int j = 0; j < W; ++j) {
-                luminance[i][j] = intp(blend[i][j] * amount, max(tmpI[i][j], 0.0f), luminance[i][j]);
+                luminance[i][j] = intp(blend[i][j] * amount, max(solution[j], 0.0f), luminance[i][j]);
             }
         }
 
@@ -246,6 +256,9 @@ BENCHFUN
             }
         }
     } // end parallel
+    if (cache && !reuse) {
+        cache->finishCapture();
+    }
     delete blurbuffer;
 }
 
@@ -916,7 +929,7 @@ void ImProcFunctions::doCapture_Sharpening_SE(Imagefloat *rgb, int bfw, int bfh,
     }
 }
 
-void ImProcFunctions::sharpening (LabImage* lab, const procparams::SharpeningParams &sharpenParam, bool showMask)
+void ImProcFunctions::sharpening (LabImage* lab, const procparams::SharpeningParams &sharpenParam, bool showMask, DetailCache* cache)
 {
 
     if ((!sharpenParam.enabled) || sharpenParam.amount < 1 || lab->W < 8 || lab->H < 8) {
@@ -946,7 +959,7 @@ void ImProcFunctions::sharpening (LabImage* lab, const procparams::SharpeningPar
     JaggedArray<float> b2(W, H);
 
     if (sharpenParam.method == "rld") {
-        deconvsharpening (lab->L, b2, blend, lab->W, lab->H, sharpenParam, scale);
+        deconvsharpening (lab->L, b2, blend, lab->W, lab->H, sharpenParam, scale, cache);
         return;
     }
 BENCHFUN

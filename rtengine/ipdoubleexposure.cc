@@ -468,16 +468,13 @@ void ImProcFunctions::doubleExposure(Imagefloat* rgb, const procparams::DoubleEx
     const bool applyShoulder = latitude > 0.f;
     const float knee = deblend::latitudeKnee(latitude);
 
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(dynamic, 16)
-#endif
-    for (int y = 0; y < H; ++y) {
-        const float fy = offY + (y + 0.5f) * skip;
+    const bool hasMotion = std::any_of(resolved.begin(), resolved.end(), [](const ResolvedLayer& layer) {
+        return !layer.motion.empty();
+    });
 
-        // Where each layer landed at this pixel, kept between the two passes:
-        // the film gain cannot be known until every layer's coverage is.
-        std::vector<deplace::Placed> hits(resolved.size());
-        std::vector<demotion::Pixel> motionPixels(resolved.size());
+    const auto compositeRow = [&](int y, std::vector<deplace::Placed>& hits,
+                                  std::vector<demotion::Pixel>& motionPixels) {
+        const float fy = offY + (y + 0.5f) * skip;
 
         for (int x = 0; x < W; ++x) {
             const float fx = offX + (x + 0.5f) * skip;
@@ -520,7 +517,7 @@ void ImProcFunctions::doubleExposure(Imagefloat* rgb, const procparams::DoubleEx
                     motionPixels[li] = p;
                 }
 
-                if (hit.present && resolved[li].mode == procparams::DoubleExposureParams::BlendMode::ADD) {
+                if (meterFrames && hit.present && rl.mode == procparams::DoubleExposureParams::BlendMode::ADD) {
                     framesHere += rl.motion.empty() ? hit.coverage + hit.mix * (hit.coverage2 - hit.coverage)
                                                    : motionPixels[li].a * rl.opacity;
                 }
@@ -544,40 +541,20 @@ void ImProcFunctions::doubleExposure(Imagefloat* rgb, const procparams::DoubleEx
 
                 const float u = hit.u;
                 const float v = hit.v;
-                float coverage = hit.coverage;
-                const float gain = rl.mode == procparams::DoubleExposureParams::BlendMode::ADD
-                                   ? rl.gain * gainFactor : rl.gain;
-
-                float pr, pg, pb;
-                if (!rl.motion.empty()) {
-                    const auto& p = motionPixels[li];
-                    pr = p.r; pg = p.g; pb = p.b; coverage = p.a;
-                } else {
-                    samplePartner(*rl.partner, u, v, pr, pg, pb);
-                }
-
-                if (hit.mix > 0.f && rl.motion.empty()) {
-                    // Hand over to the neighbouring radial copy rather than
-                    // picking one and leaving a line where they meet.
-                    float nr, ng, nb;
-                    samplePartner(*rl.partner, hit.u2, hit.v2, nr, ng, nb);
-                    pr += hit.mix * (nr - pr);
-                    pg += hit.mix * (ng - pg);
-                    pb += hit.mix * (nb - pb);
+                // Metering above always sees the full geometric coverage of
+                // stills. Reject masked-out samples only in this blend pass,
+                // before fetching and blending up to two RGB neighbourhoods.
+                // Moving layers already include masks in their shutter alpha.
+                const bool moving = !rl.motion.empty();
+                float coverage = moving ? motionPixels[li].a : hit.coverage;
+                if (!moving && hit.mix > 0.f) {
                     coverage += hit.mix * (hit.coverage2 - coverage);
                 }
-
-                pr = std::max(pr, 0.f) * gain;
-                pg = std::max(pg, 0.f) * gain;
-                pb = std::max(pb, 0.f) * gain;
-
-                float cr, cg, cb;
-                deblend::blend(rl.mode, rl.compare, rl.softness, white, lum, r, g, b, pr, pg, pb, cr, cg, cb);
 
                 float w = rl.opacity * coverage;
 
 #ifdef RT_AI_MASKING
-                if (rl.mask && rl.motion.empty()) {
+                if (!moving && rl.mask) {
                     float m = rl.mask->sample(u, v);
 
                     if (hit.mix > 0.f) {
@@ -591,7 +568,7 @@ void ImProcFunctions::doubleExposure(Imagefloat* rgb, const procparams::DoubleEx
                     }
                 }
 
-                if (rl.depth && rl.motion.empty()) {
+                if (!moving && rl.depth) {
                     float d = rl.depthSelect.weight(rl.depth->sample(u, v));
 
                     if (hit.mix > 0.f) {
@@ -605,6 +582,34 @@ void ImProcFunctions::doubleExposure(Imagefloat* rgb, const procparams::DoubleEx
                     }
                 }
 #endif
+
+                const float gain = rl.mode == procparams::DoubleExposureParams::BlendMode::ADD
+                                   ? rl.gain * gainFactor : rl.gain;
+
+                float pr, pg, pb;
+                if (moving) {
+                    const auto& p = motionPixels[li];
+                    pr = p.r; pg = p.g; pb = p.b;
+                } else {
+                    samplePartner(*rl.partner, u, v, pr, pg, pb);
+                }
+
+                if (!moving && hit.mix > 0.f) {
+                    // Hand over to the neighbouring radial copy rather than
+                    // picking one and leaving a line where they meet.
+                    float nr, ng, nb;
+                    samplePartner(*rl.partner, hit.u2, hit.v2, nr, ng, nb);
+                    pr += hit.mix * (nr - pr);
+                    pg += hit.mix * (ng - pg);
+                    pb += hit.mix * (nb - pb);
+                }
+
+                pr = std::max(pr, 0.f) * gain;
+                pg = std::max(pg, 0.f) * gain;
+                pb = std::max(pb, 0.f) * gain;
+
+                float cr, cg, cb;
+                deblend::blend(rl.mode, rl.compare, rl.softness, white, lum, r, g, b, pr, pg, pb, cr, cg, cb);
 
                 if (rl.gateStrength > 0.f) {
                     const float gateLum = (rl.gateOnLayer ? lum(pr, pg, pb) : lum(r, g, b)) / white;
@@ -626,6 +631,22 @@ void ImProcFunctions::doubleExposure(Imagefloat* rgb, const procparams::DoubleEx
             rgb->r(y, x) = r;
             rgb->g(y, x) = g;
             rgb->b(y, x) = b;
+        }
+    };
+
+#ifdef _OPENMP
+    #pragma omp parallel
+#endif
+    {
+        // Each worker keeps its own placement and shutter samples between
+        // passes. A present hit is always replaced before it is consumed.
+        std::vector<deplace::Placed> hits(resolved.size());
+        std::vector<demotion::Pixel> motionPixels(hasMotion ? resolved.size() : 0);
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic, 16) nowait
+#endif
+        for (int y = 0; y < H; ++y) {
+            compositeRow(y, hits, motionPixels);
         }
     }
 }

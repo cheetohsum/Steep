@@ -219,6 +219,7 @@ protected:
     FileBrowserListener* tbl;
     BrowserFilter filter;
     bool filterPassThrough_;
+    void refreshAfterFlagChange_(const std::vector<FileBrowserEntry*>& entries);
     int numFiltered;
 
     void toTrashRequested   (std::vector<FileBrowserEntry*> tbe);
@@ -283,6 +284,8 @@ protected:
     std::deque<Thumbnail*> persistQueue_; // refs held
     sigc::connection persistConn_;
     void queueThumbnailPersist (Thumbnail* thm);
+    struct HoverRecipe;
+    std::shared_ptr<HoverRecipe> autoEditHoverRecipe_;
     std::unique_ptr<Glib::ThreadPool> autoEditHoverPool_;
     // Auto Edit on a selection runs on its own worker, so hover previews are
     // not queued behind a whole batch, and can be cancelled: closing the

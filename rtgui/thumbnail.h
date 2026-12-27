@@ -75,7 +75,9 @@ class Thumbnail
 //  double          scale;              // portion of the sizes of the processed thumbnail image and the full scale image
 
     const std::unique_ptr<rtengine::procparams::ProcParams>      pparams;
-    bool            pparamsValid;
+    // Browser filters and flagging check validity without waiting for a
+    // thumbnail render. The parameters themselves still need mutex.
+    std::atomic<bool> pparamsValid;
     // RAM params are ahead of the sidecar/cache on disk. Set by
     // setProcParams(..., updateCacheNow=false), cleared by a successful profile update
     // write. The editor syncs edited params into the thumbnail RAM-only after
@@ -134,9 +136,17 @@ class Thumbnail
     // Properties holds values and edited states for rank, color and trashed
     struct Properties {
         template <class T> struct Property {
-            T value;
-            bool edited;
+            // GTK updates the displayed flag while the serial writer may
+            // still be reading it. Do not wait on the disk/render mutex.
+            std::atomic<T> value;
+            std::atomic<bool> edited;
             Property(T v): value(v), edited(false) {}
+            Property& operator=(const Property& other)
+            {
+                value = other.value.load();
+                edited = other.edited.load();
+                return *this;
+            }
             Property& operator=(T v)
             {
                 value = v;
@@ -209,8 +219,9 @@ public:
     rtengine::procparams::ProcParams getProcParamsCopy ();
 
     // Use this to create params on demand for update ; if flaggingMode=true, the procparams is created for a file being flagged (inTrash, rank, colorLabel)
-    // persist=false builds the starting params for an untouched file in memory only: nothing is written to the
-    // sidecar or cache and the file stays "unedited" (hasProcParams() remains false).
+    // persist=false on open returns defaults without marking an untouched file edited.
+    // In flagging mode the same defaults become the live profile for the caller's
+    // queued write. A custom profile builder always requires an on-disk round trip.
     /** @param ranProfileBuilder if given, set to true only when a custom
       * profile builder actually ran — i.e. when the processing parameters
       * may have changed. Flagging callers use it to avoid re-rendering the

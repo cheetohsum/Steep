@@ -59,6 +59,7 @@
 #include "cachemanager.h"
 #include "windows/rtwindow.h"
 #include "rtengine/imagesource.h"
+#include "rtengine/rawpipeline.h"
 #include "rtengine/memguard.h"
 #include "rtengine/myfile.h"
 #include "rtengine/procparams.h"
@@ -854,6 +855,9 @@ static size_t precomputedRawExtraBytes(rtengine::InitialImage* img)
 // settings, the pipeline simply ignores the result.
 static bool precomputePreloadedRaw(rtengine::InitialImage* img, const std::string& fname, const std::atomic<bool>& abandon)
 {
+    if (abandon.load()) {
+        return false;
+    }
     Thumbnail* const thumb = cacheMgr->getEntry(Glib::ustring(fname));
     if (!thumb) {
         return false;
@@ -861,10 +865,17 @@ static bool precomputePreloadedRaw(rtengine::InitialImage* img, const std::strin
     const rtengine::procparams::ProcParams params = thumb->getProcParamsCopy();
     thumb->decreaseRef();
     // Capture sharpening keeps a second copy of every plane; not worth it here.
-    if (params.pdsharpening.enabled) {
+    if (params.pdsharpening.enabled || abandon.load()) {
         return false;
     }
-    return img->getImageSource()->precomputeFullQuality(params, &abandon);
+    auto* source = img->getImageSource();
+    if (rtengine::RawPipeline::precompute(*source, params, &abandon)) {
+        return true;
+    }
+    // Aborting after preprocessing can leave full-size scratch planes on
+    // a decoded-only entry. Release them before accounting or handing off.
+    source->flush();
+    return false;
 }
 
 // Bounded, thread-safe cache for pre-loaded adjacent InitialImages.
@@ -912,7 +923,7 @@ struct PreloadManager {
     static constexpr int    kRapidNonRawDecodeDebounceMaxMs = 150;
     static constexpr int    kRapidNonRawDecodeDebounceExtraMs = 15;
     static constexpr unsigned kRapidNonRawDecodeDebounceRunLength = 2;
-    static constexpr int    kDirectionalScrubDecodeDebounceCadenceMs = 500;
+    static constexpr int    kDirectionalScrubDecodeDebounceCadenceMs = steep::browser::RawSelectionBurst::windowMs;
     static constexpr int    kDirectionalScrubDecodeDebounceMinMs = 260;
     static constexpr int    kDirectionalScrubDecodeDebounceMaxMs = 360;
     static constexpr int    kDirectionalScrubDecodeDebounceExtraMs = 15;
@@ -3172,6 +3183,7 @@ bool FilePanel::fileSelected (Thumbnail* thm, eRTNav preloadDirectionHint)
         return false;
     }
 
+    rawSelectionBurst_.record(selectedIsRaw && !opts.tabbedUI, selectionAt);
     const bool skipStaleForegroundLoad = !opts.tabbedUI;
     const unsigned loadGeneration = skipStaleForegroundLoad
         ? foregroundLoadGeneration_->fetch_add(1, std::memory_order_acq_rel) + 1
@@ -4086,8 +4098,13 @@ void FilePanel::preloadAdjacent(
             && recentInitialImageCache_->contains(e.fnameRaw);
     };
 
+    // While browsing deliberately, let one backtrack candidate use an
+    // existing hot slot. The worker can upgrade its decoded RAW in place.
+    // Rapid directional scrubbing keeps both slots for upcoming frames.
+    bool recentScheduled = false;
     auto addHotEntry = [&](const FileBrowser::AdjacentEntry& e) {
-        if (isRecentlyCachedRaw(e)) {
+        const bool recent = isRecentlyCachedRaw(e);
+        if (recent && (recentScheduled || rapidDirectionalPreload || (directionalPreload && e.preferredSide))) {
             FILESEL_LOG("[preload] skipped hot recent raw file=%s\n", e.fnameRaw.c_str());
             return false;
         }
@@ -4095,6 +4112,7 @@ void FilePanel::preloadAdjacent(
             return false;
         }
 
+        recentScheduled = recentScheduled || recent;
         newHotWanted.emplace_back(e.fnameRaw);
         newHotWantedEntries.push_back(e);
         return true;
@@ -4317,6 +4335,13 @@ void FilePanel::preloadAdjacent(
                 fname.c_str());
         } else {
 
+            // A direction reversal can invalidate an in-flight demosaic
+            // even when the click is for a different file. Keep the
+            // decoded RAW eligible for the ordinary handoff/cache path.
+            if (!preload_->loading.empty() && !newHotWantedSet.count(preload_->loading)) {
+                preload_->precomputeAbandon = true;
+            }
+
             // Evict cached entries that are no longer hot. The wanted list can be
             // wider than the decoded cache, so keeping lower-priority neighbors
             // would block newly-nearer images from being preloaded.
@@ -4392,7 +4417,7 @@ void FilePanel::preloadAdjacent(
 
     if (startWorker) {
         auto state = preload_;  // capture shared_ptr so thread can outlive `this`
-        adjacentPreloadExecutor().enqueue([state]() {
+        adjacentPreloadExecutor().enqueue([state, recent = recentInitialImageCache_]() {
             const bool logPreload = g_fileSelLogEnabled();
 #ifdef _WIN32
             PreloadWorkerPriorityHandle priorityHandle(state);
@@ -4790,7 +4815,17 @@ void FilePanel::preloadAdjacent(
                             throttleThroughEditorPreload
                                 ? PreloadManager::kThroughEditorRawPreloadThreads
                                 : 4);
-                        img = rtengine::InitialImage::load(loadFname, entry.isRaw, &err, nullptr);
+                        // Transfer exclusive ownership only after claiming the
+                        // foreground handoff. Never share mutable RAW planes
+                        // between renderers or charge them to both caches.
+                        if (entry.isRaw && recent) {
+                            img = recent->take(loadFname);
+                        }
+                        if (img) {
+                            FILESEL_LOG("[recentRaw] reused decode for preload file=%s\n", loadFname.c_str());
+                        } else {
+                            img = rtengine::InitialImage::load(loadFname, entry.isRaw, &err, nullptr);
+                        }
                     }
                     if (logPreload) {
                         FILESEL_LOG("[preload] decode done duration=%lldms err=%d result=%d file=%s\n",
@@ -4848,6 +4883,8 @@ void FilePanel::preloadAdjacent(
                             // Measured, not predicted: border handling and
                             // cached planes make the two differ.
                             bytes = std::max(bytes + precomputeBytes, PreloadManager::estimatedLoadedEntryBytes(entry, img));
+                        } else {
+                            bytes = PreloadManager::estimatedLoadedEntryBytes(entry, img);
                         }
                         if (logPreload) {
                             FILESEL_LOG("[preload] precompute done=%d duration=%lldms file=%s\n",

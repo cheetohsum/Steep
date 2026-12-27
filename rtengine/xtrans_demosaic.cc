@@ -23,6 +23,8 @@
 #include "rtengine.h"
 #include "rawimage.h"
 #include "rawimagesource.h"
+#include "xtransfast.h"
+#include "xtranscombine.h"
 #include <atomic>
 #include <new>
 #include "rt_algo.h"
@@ -81,7 +83,7 @@ void RawImageSource::cielab (const float (*rgb)[3], float* l, float* a, float *b
 
         for(; j < labWidth - 3; j += 4) {
             vfloat redv, greenv, bluev;
-            vconvertrgbrgbrgbrgb2rrrrggggbbbb(rgb[i * width + j], redv, greenv, bluev);
+            xtrans::loadRGB(&rgb[i * width + j], redv, greenv, bluev);
             vfloat xyz0v = redv * xyz_camv[0][0] + greenv * xyz_camv[0][1] + bluev * xyz_camv[0][2];
             vfloat xyz1v = redv * xyz_camv[1][0] + greenv * xyz_camv[1][1] + bluev * xyz_camv[1][2];
             vfloat xyz2v = redv * xyz_camv[2][0] + greenv * xyz_camv[2][1] + bluev * xyz_camv[2][2];
@@ -272,7 +274,9 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
 
     double progressInc = 36.0 * (1.0 - progress) / ((H * W) / ((ts - 16) * (ts - 16)));
     const int ndir = 4 << (passes > 1);
-    cielab (nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr);
+    if (useCieLab) {
+        cielab(nullptr, nullptr, nullptr, nullptr, 0, 0, 0, nullptr);
+    }
     struct s_minmaxgreen {
         float min;
         float max;
@@ -727,7 +731,7 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
                                 // dt_iop_RGB_to_YCbCr which uses Rec. 601 conversion,
                                 // which appears less good with specular highlights
                                 vfloat redv, greenv, bluev;
-                                vconvertrgbrgbrgbrgb2rrrrggggbbbb(rgb[d][row][col], redv, greenv, bluev);
+                                xtrans::loadRGB(&rgb[d][row][col], redv, greenv, bluev);
                                 vfloat yv = zd2627v * redv + zd6780v * greenv + zd0593v * bluev;
                                 STVFU(yuv[0][row - 4][col - 4], yv);
                                 STVFU(yuv[1][row - 4][col - 4], (bluev - yv) * zd56433v);
@@ -766,8 +770,6 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
                 /* Build homogeneity maps from the derivatives:         */
 #if defined(__SSE2__) || defined(RT_SIMDE)
                 vfloat eightv = F2V(8.f);
-                vfloat zerov = F2V(0.f);
-                vfloat onev = F2V(1.f);
 #endif
 
                 for (int row = 6; row < mrow - 6; row++) {
@@ -789,21 +791,18 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
                         tr1v = tr1v * eightv;
 
                         for (int d = 0; d < ndir; d++) {
-                            uint8_t tempstore[16];
-                            vfloat tempv = zerov;
-
-                            for (int v = -1; v <= 1; v++) {
-                                for (int h = -1; h <= 1; h++) {
-                                    tempv += vselfzero(vmaskf_le(LVFU(drv[d][row + v - 5][col + h - 5]), tr1v), onev);
+                            // A matching comparison is all ones. Subtract it
+                            // to count each lane directly as an integer (0..9).
+                            vint count = _mm_setzero_si128();
+                            for (int v = -1; v <= 1; ++v) {
+                                for (int h = -1; h <= 1; ++h) {
+                                    const vfloat value = LVFU(drv[d][row + v - 5][col + h - 5]);
+                                    count = _mm_sub_epi32(count, vmaskf_le(value, tr1v));
                                 }
                             }
-
-                            _mm_storeu_si128((__m128i*)&tempstore, _mm_cvtps_epi32(tempv));
-                            homo[d][row][col] = tempstore[0];
-                            homo[d][row][col + 1] = tempstore[4];
-                            homo[d][row][col + 2] = tempstore[8];
-                            homo[d][row][col + 3] = tempstore[12];
-
+                            const vint words = _mm_packs_epi32(count, count);
+                            const int bytes = _mm_cvtsi128_si32(_mm_packus_epi16(words, words));
+                            memcpy(&homo[d][row][col], &bytes, 4);
                         }
                     }
 
@@ -832,11 +831,19 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
                     }
                 }
 
-                if (height - top < ts + 4) {
+                // The score map reuses Lab scratch. Extend the valid scores
+                // before expanding the output bounds on the last tile.
+                const bool bottom = height - top < ts + 4;
+                const bool right = width - left < ts + 4;
+                const bool interior = top >= 8 && left >= 8 && !bottom && !right;
+                if (!interior) {
+                    xtrans::extendHomogeneity(homo, ndir, mrow, mcol, top < 8, left < 8, bottom, right);
+                }
+                if (bottom) {
                     mrow = height - top + 2;
                 }
 
-                if (width - left < ts + 4) {
+                if (right) {
                     mcol = width - left + 2;
                 }
 
@@ -844,7 +851,24 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
                 /* Build 5x5 sum of homogeneity maps */
                 const int startcol = MIN(left, 8);
 
-                for(int d = 0; d < ndir; d++) {
+                // The fixed-size interior sum fits in a byte (25 * 9).
+                // Boundary tiles use the variable bounds below.
+                for (int d = 0; d < ndir; ++d) {
+                    if (interior) {
+                        for (int row = 8; row < ts - 8; ++row) {
+                            uint8_t vertical[ts];
+                            for (int col = 6; col < ts - 6; ++col) {
+                                vertical[col] = homo[d][row - 2][col] + homo[d][row - 1][col] + homo[d][row][col]
+                                              + homo[d][row + 1][col] + homo[d][row + 2][col];
+                            }
+                            for (int col = 8; col < ts - 8; ++col) {
+                                homosum[d][row][col] = vertical[col - 2] + vertical[col - 1] + vertical[col]
+                                                       + vertical[col + 1] + vertical[col + 2];
+                            }
+                        }
+                        continue;
+                    }
+
                     for (int row = MIN(top, 8); row < mrow - 8; row++) {
                         int col = startcol;
 #if defined(__SSE2__) || defined(RT_SIMDE)
@@ -934,41 +958,16 @@ void RawImageSource::xtrans_interpolate (const int passes, const bool useCieLab,
 
 
                 /* Average the most homogeneous pixels for the final result: */
-                uint8_t hm[8] = {};
-
-                for (int row = MIN(top, 8); row < mrow - 8; row++)
-                    for (int col = MIN(left, 8); col < mcol - 8; col++) {
-
-                        for (int d = 0; d < 4; d++) {
-                            hm[d] = homosum[d][row][col];
-                        }
-
-                        for (int d = 4; d < ndir; d++) {
-                            hm[d] = homosum[d][row][col];
-
-                            if (hm[d - 4] < hm[d]) {
-                                hm[d - 4] = 0;
-                            } else if (hm[d - 4] > hm[d]) {
-                                hm[d] = 0;
-                            }
-                        }
-
-                        float avg[4] = {0.f};
-
-                        uint8_t maxval = homosummax[row][col];
-
-                        for (int d = 0; d < ndir; d++)
-                            if (hm[d] >= maxval) {
-                                for (int c = 0; c < 3; c++) {
-                                    avg[c] += rgb[d][row][col][c];
-                                }
-                                avg[3]++;
-                            }
-
-                        red[row + top][col + left] = std::max(0.f, avg[0] / avg[3]);
-                        green[row + top][col + left] = std::max(0.f, avg[1] / avg[3]);
-                        blue[row + top][col + left] = std::max(0.f, avg[2] / avg[3]);
+                for (int row = MIN(top, 8); row < mrow - 8; ++row) {
+                    float* r = red[row + top] + left;
+                    float* g = green[row + top] + left;
+                    float* b = blue[row + top] + left;
+                    if (ndir == 8) {
+                        xtrans::combineRow<8>(rgb, homosum, homosummax[row], row, startcol, mcol - 8, r, g, b);
+                    } else {
+                        xtrans::combineRow<4>(rgb, homosum, homosummax[row], row, startcol, mcol - 8, r, g, b);
                     }
+                }
 
                 if((++progressCounter) % 32 == 0) {
 #ifdef _OPENMP
@@ -1012,49 +1011,13 @@ void RawImageSource::fast_xtrans_interpolate (const array2D<float> &rawData, arr
     int xtrans[6][6];
     ri->getXtransMatrix(xtrans);
 
-    const float weight[3][3] = {
-                                {0.25f, 0.5f, 0.25f},
-                                {0.5f,  0.f,  0.5f},
-                                {0.25f, 0.5f, 0.25f}
-                               };
+    const FastXTrans filter(xtrans);
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 16)
 #endif
     for (int row = 1; row < H - 1; ++row) {
-        for (int col = 1; col < W - 1; ++col) {
-            float sum[3] = {};
-
-            for (int v = -1; v <= 1; v++) {
-                for (int h = -1; h <= 1; h++) {
-                    sum[fcol(row + v, col + h)] += rawData[row + v][(col + h)] * weight[v + 1][h + 1];
-                }
-            }
-
-            switch(fcol(row, col)) {
-            case 0: // red pixel
-                red[row][col] = rawData[row][col];
-                green[row][col] = sum[1] * 0.5f;
-                blue[row][col] = sum[2];
-                break;
-
-            case 1: // green pixel
-                green[row][col] = rawData[row][col];
-                if (fcol(row, col - 1) == fcol(row, col + 1)) { // Solitary green pixel always has exactly two direct red and blue neighbors in 3x3 grid
-                    red[row][col] = sum[0];
-                    blue[row][col] = sum[2];
-                } else { // Non solitary green pixel always has one direct and one diagonal red and blue neighbor in 3x3 grid
-                    red[row][col] = sum[0] * 1.3333333f;
-                    blue[row][col] = sum[2] * 1.3333333f;
-                }
-                break;
-
-            case 2: // blue pixel
-                red[row][col] = sum[0];
-                green[row][col] = sum[1] * 0.5f;
-                blue[row][col] = rawData[row][col];
-                break;
-            }
-        }
+        filter.row<false>(row, 1, W - 1, rawData[row - 1], rawData[row], rawData[row + 1],
+                          red[row], green[row], blue[row]);
     }
 
     if (plistener) {
@@ -1073,49 +1036,13 @@ void RawImageSource::fast_xtrans_interpolate_blend (const float* const * blend, 
     int xtrans[6][6];
     ri->getXtransMatrix(xtrans);
 
-    const float weight[3][3] = {
-                                {0.25f, 0.5f, 0.25f},
-                                {0.5f,  0.f,  0.5f},
-                                {0.25f, 0.5f, 0.25f}
-                               };
+    const FastXTrans filter(xtrans);
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 16)
 #endif
     for (int row = 8; row < H - 8; ++row) {
-        for (int col = 8; col < W - 8; ++col) {
-            float sum[3] = {};
-
-            for (int v = -1; v <= 1; v++) {
-                for (int h = -1; h <= 1; h++) {
-                    sum[fcol(row + v, col + h)] += rawData[row + v][(col + h)] * weight[v + 1][h + 1];
-                }
-            }
-
-            switch(fcol(row, col)) {
-            case 0: // red pixel
-                red[row][col] = intp(blend[row][col], red[row][col], rawData[row][col]);
-                green[row][col] = intp(blend[row][col], green[row][col], sum[1] * 0.5f);
-                blue[row][col] = intp(blend[row][col], blue[row][col], sum[2]);
-                break;
-
-            case 1: // green pixel
-                green[row][col] = intp(blend[row][col], green[row][col], rawData[row][col]);
-                if (fcol(row, col - 1) == fcol(row, col + 1)) { // Solitary green pixel always has exactly two direct red and blue neighbors in 3x3 grid
-                    red[row][col] = intp(blend[row][col], red[row][col], sum[0]);
-                    blue[row][col] = intp(blend[row][col], blue[row][col], sum[2]);
-                } else { // Non solitary green pixel always has one direct and one diagonal red and blue neighbor in 3x3 grid
-                    red[row][col] = intp(blend[row][col], red[row][col], sum[0] * 1.3333333f);
-                    blue[row][col] = intp(blend[row][col], blue[row][col], sum[2] * 1.3333333f);
-                }
-                break;
-
-            case 2: // blue pixel
-                red[row][col] = intp(blend[row][col], red[row][col], sum[0]);
-                green[row][col] = intp(blend[row][col], green[row][col], sum[1] * 0.5f);
-                blue[row][col] = intp(blend[row][col], blue[row][col], rawData[row][col]);
-                break;
-            }
-        }
+        filter.row<true>(row, 8, W - 8, rawData[row - 1], rawData[row], rawData[row + 1],
+                          red[row], green[row], blue[row], blend[row]);
     }
 
     if (plistener) {

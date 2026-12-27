@@ -31,6 +31,9 @@
 #include "cplx_wavelet_dec.h"
 #include "color.h"
 #include "curves.h"
+#include "denoisedct.h"
+#include "denoiseoverlap.h"
+#include <atomic>
 #include "iccmatrices.h"
 #include "iccstore.h"
 #include "imagefloat.h"
@@ -708,7 +711,7 @@ BENCHFUN
             printf("Tiled denoise processing caused by Automatic Multizone mode\n");
         }
 
-        bool memoryAllocationFailed = false;
+        std::atomic<bool> memoryAllocationFailed{false};
 
         const auto rgbDenoiseThreadLimit = App::get().options().rgbDenoiseThreadLimit;
         do {
@@ -747,35 +750,13 @@ BENCHFUN
             //now we have tile dimensions, overlaps
             //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-            // According to FFTW-Doc 'it is safe to execute the same plan in parallel by multiple threads', so we now create 4 plans
-            // outside the parallel region and use them inside the parallel region.
+            // Workers execute the same immutable plans with separate block buffers.
+            DenoiseOverlap<TS, offset, blkrad> detailWeights;
 
-            // calculate max size of numblox_W.
-            int max_numblox_W = ceil((static_cast<float>(MIN(imwidth, tilewidth))) / (offset)) + 2 * blkrad;
-            // calculate min size of numblox_W.
-            int min_numblox_W = ceil((static_cast<float>((MIN(imwidth, ((numtiles_W - 1) * tileWskip) + tilewidth)) - ((numtiles_W - 1) * tileWskip))) / (offset)) + 2 * blkrad;
-
-            // these are needed only for creation of the plans and will be freed before entering the parallel loop
-            fftwf_plan plan_forward_blox[2] = {};
-            fftwf_plan plan_backward_blox[2] = {};
-
+            std::unique_ptr<DenoiseDct<TS>> detailDct;
             if (denoiseLuminance) {
-                float *Lbloxtmp  = reinterpret_cast<float*>(fftwf_malloc(max_numblox_W * TS * TS * sizeof(float)));
-                float *fLbloxtmp = reinterpret_cast<float*>(fftwf_malloc(max_numblox_W * TS * TS * sizeof(float)));
-
-                int nfwd[2] = {TS, TS};
-
-                //for DCT:
-                fftw_r2r_kind fwdkind[2] = {FFTW_REDFT10, FFTW_REDFT10};
-                fftw_r2r_kind bwdkind[2] = {FFTW_REDFT01, FFTW_REDFT01};
-
-                // Creating the plans with FFTW_MEASURE instead of FFTW_ESTIMATE speeds up the execute a bit
-                plan_forward_blox[0]  = fftwf_plan_many_r2r(2, nfwd, max_numblox_W, Lbloxtmp, nullptr, 1, TS * TS, fLbloxtmp, nullptr, 1, TS * TS, fwdkind, FFTW_MEASURE | FFTW_DESTROY_INPUT);
-                plan_backward_blox[0] = fftwf_plan_many_r2r(2, nfwd, max_numblox_W, fLbloxtmp, nullptr, 1, TS * TS, Lbloxtmp, nullptr, 1, TS * TS, bwdkind, FFTW_MEASURE | FFTW_DESTROY_INPUT);
-                plan_forward_blox[1]  = fftwf_plan_many_r2r(2, nfwd, min_numblox_W, Lbloxtmp, nullptr, 1, TS * TS, fLbloxtmp, nullptr, 1, TS * TS, fwdkind, FFTW_MEASURE | FFTW_DESTROY_INPUT);
-                plan_backward_blox[1] = fftwf_plan_many_r2r(2, nfwd, min_numblox_W, fLbloxtmp, nullptr, 1, TS * TS, Lbloxtmp, nullptr, 1, TS * TS, bwdkind, FFTW_MEASURE | FFTW_DESTROY_INPUT);
-                fftwf_free(Lbloxtmp);
-                fftwf_free(fLbloxtmp);
+                detailDct.reset(new DenoiseDct<TS>());
+                detailWeights.init(std::min<int>(imwidth, tilewidth), std::min<int>(imheight, tileheight), tilemask_in, tilemask_out);
             }
 
 #ifndef _OPENMP
@@ -810,21 +791,23 @@ BENCHFUN
             }
 
 #endif
-            const std::size_t blox_array_size = denoiseNestedLevels * numthreads;
-
-            float *LbloxArray[blox_array_size];
-            float *fLbloxArray[blox_array_size];
-
-            for (std::size_t i = 0; i < blox_array_size; ++i) {
-                LbloxArray[i] = nullptr;
-                fLbloxArray[i] = nullptr;
-            }
-
-            if (numtiles > 1 && denoiseLuminance) {
-                for (int i = 0; i < denoiseNestedLevels * numthreads; ++i) {
-                    LbloxArray[i]  = reinterpret_cast<float*>(fftwf_malloc(max_numblox_W * TS * TS * sizeof(float)));
-                    fLbloxArray[i] = reinterpret_cast<float*>(fftwf_malloc(max_numblox_W * TS * TS * sizeof(float)));
+            const int maxBlocks = (std::min<int>(imwidth, tilewidth) + offset - 1) / offset;
+            using BlockRow = std::unique_ptr<float[], decltype(&fftwf_free)>;
+            std::vector<BlockRow> blockRows;
+            const auto allocateBlockRows = [&]() {
+                // The detail filter uses aligned SIMD loads.
+                const int workers = denoiseNestedLevels * numthreads;
+                blockRows.reserve(workers);
+                for (int i = 0; i < workers; ++i) {
+                    auto* data = fftwf_alloc_real(maxBlocks * TS * TS);
+                    if (!data) {
+                        throw std::bad_alloc();
+                    }
+                    blockRows.emplace_back(data, fftwf_free);
                 }
+            };
+            if (denoiseLuminance && numtiles > 1) {
+                allocateBlockRows();
             }
 
             TMatrix wiprof = ICCStore::getInstance()->workingSpaceInverseMatrix(params->icm.workingProfile);
@@ -867,7 +850,7 @@ BENCHFUN
                 }
 
 #ifdef _OPENMP
-                #pragma omp for schedule(dynamic) collapse(2)
+                #pragma omp for ordered schedule(dynamic) collapse(2)
 #endif
 
                 for (int tiletop = 0; tiletop < imheight; tiletop += tileHskip) {
@@ -1245,10 +1228,14 @@ BENCHFUN
                                         chresid += chresidtemp;
                                         chmaxresid += chmaxresidtemp;
                                         chresid = sqrt(chresid / (6 * (levwav)));
-                                        highresi = chresid + 0.66f * (sqrt(chmaxresid) - chresid); //evaluate sigma
-                                        nresi = chresid;
+                                        const float sigma = chresid + 0.66f * (sqrt(chmaxresid) - chresid);
+                                        // Only the final tile supplies the serial result.
+                                        if (tiletop + tileHskip >= imheight && tileleft + tileWskip >= imwidth) {
+                                            highresi = sigma;
+                                            nresi = chresid;
+                                        }
                                         if (settings->verbose) {
-                                            printf("Nresi=%f Highresi=%f lev=%i\n", (double) nresi, (double) highresi, levwav);
+                                            printf("Nresi=%f Highresi=%f lev=%i\n", (double) chresid, (double) sigma, levwav);
                                         }
                                     }
 
@@ -1305,30 +1292,15 @@ BENCHFUN
                             // patterns missed by wavelet denoise
                             // blocks are not the same thing as tiles!
 
-                            // calculation for detail recovery blocks
-                            const int numblox_W = ceil((static_cast<float>(width)) / (offset)) + 2 * blkrad;
-                            const int numblox_H = ceil((static_cast<float>(height)) / (offset)) + 2 * blkrad;
-
-
-
-                            // end of tiling calc
-
-                            //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-                            //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-                            // Main detail recovery algorithm: Block loop
-                            //DCT block data storage
-
-                            if (denoiseLuminance /*&& execwavelet*/) {
-                                //residual between input and denoised L channel
+                            if (denoiseLuminance) {
+                                // RGBoutput_tile_row consumes only these blocks. The
+                                // normalisation weights still include all edge masks.
+                                const int numblox_W = (width + offset - 1) / offset;
+                                const int numblox_H = (height + offset - 1) / offset + blkrad;
                                 array2D<float> Ldetail(width, height, ARRAY2D_CLEAR_DATA);
-                                //pixel weight
-                                array2D<float> totwt(width, height, ARRAY2D_CLEAR_DATA); //weight for combining DCT blocks
-
                                 if (numtiles == 1) {
-                                    for (int i = 0; i < denoiseNestedLevels * numthreads; ++i) {
-                                        LbloxArray[i]  = reinterpret_cast<float*>(fftwf_malloc(max_numblox_W * TS * TS * sizeof(float)));
-                                        fLbloxArray[i] = reinterpret_cast<float*>(fftwf_malloc(max_numblox_W * TS * TS * sizeof(float)));
-                                    }
+                                    // Delay this allocation until the wavelet buffers are freed.
+                                    allocateBlockRows();
                                 }
 
 #ifdef _OPENMP
@@ -1341,13 +1313,10 @@ BENCHFUN
 #else
                                     int subThread = 0;
 #endif
-//                                    float blurbuffer[TS * TS] ALIGNED64;
-                                    float *Lblox = LbloxArray[subThread];
-                                    float *fLblox = fLbloxArray[subThread];
+                                    float* Lblox = blockRows[subThread].get();
                                     float pBuf[width + TS + 2 * blkrad * offset] ALIGNED16;
-//                                    float nbrwt[TS * TS] ALIGNED64;
 #ifdef _OPENMP
-                                    #pragma omp for
+                                    #pragma omp for ordered schedule(static, 1)
 #endif
 
                                     for (int vblk = 0; vblk < numblox_H; ++vblk) {
@@ -1382,64 +1351,31 @@ BENCHFUN
                                                 int left = (hblk - blkrad) * offset;
                                                 int indx = (hblk) * TS; //index of block in malloc
 
-                                                if (top + i >= 0 && top + i < height) {
-                                                    int j;
-
-                                                    for (j = 0; j < min((-left), TS); ++j) {
-                                                        Lblox[(indx + i)*TS + j] = tilemask_in[i][j] * datarow[left + j]; // luma data
-                                                    }
-
-                                                    for (; j < min(TS, width - left); ++j) {
-                                                        Lblox[(indx + i)*TS + j] = tilemask_in[i][j] * datarow[left + j]; // luma data
-                                                        totwt[top + i][left + j] += tilemask_in[i][j] * tilemask_out[i][j];
-                                                    }
-
-                                                    for (; j < TS; ++j) {
-                                                        Lblox[(indx + i)*TS + j] = tilemask_in[i][j] * datarow[left + j]; // luma data
-                                                    }
-                                                } else {
-                                                    for (int j = 0; j < TS; ++j) {
-                                                        Lblox[(indx + i)*TS + j] = tilemask_in[i][j] * datarow[left + j]; // luma data
-                                                    }
+                                                for (int j = 0; j < TS; ++j) {
+                                                    Lblox[(indx + i) * TS + j] = tilemask_in[i][j] * datarow[left + j];
                                                 }
-
                                             }
 
                                         }//end of filling block row
 
                                         //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-                                        //fftwf_print_plan (plan_forward_blox);
-                                        if (numblox_W == max_numblox_W) {
-                                            fftwf_execute_r2r(plan_forward_blox[0], Lblox, fLblox);    // DCT an entire row of tiles
-                                        } else {
-                                            fftwf_execute_r2r(plan_forward_blox[1], Lblox, fLblox);    // DCT an entire row of tiles
-                                        }
-
-                                        //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-                                        // now process the vblk row of blocks for noise reduction
-
-
+                                        // Keep the coefficients of each block hot through all
+                                        // three stages without a second full-width scratch row.
                                         for (int hblk = 0; hblk < numblox_W; ++hblk) {
-                                            RGBtile_denoise(fLblox, hblk, noisevar_Ldetail);
-                 //  RGBtile_denoise(fLblox, hblk, noisevar_Ldetail, nbrwt, blurbuffer);
-                                        }//end of horizontal block loop
-
-                                        //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-
-                                        //now perform inverse FT of an entire row of blocks
-                                        if (numblox_W == max_numblox_W) {
-                                            fftwf_execute_r2r(plan_backward_blox[0], fLblox, Lblox);    //for DCT
-                                        } else {
-                                            fftwf_execute_r2r(plan_backward_blox[1], fLblox, Lblox);    //for DCT
+                                            float* block = Lblox + hblk * TS * TS;
+                                            detailDct->transform<false>(block);
+                                            RGBtile_denoise(block, 0, noisevar_Ldetail);
+                                            detailDct->transform<true>(block);
                                         }
 
-                                        int topproc = (vblk - blkrad) * offset;
-
-                                        //add row of blocks to output image tile
-                                        RGBoutput_tile_row(Lblox, Ldetail, tilemask_out, height, width, topproc);
-
-                                        //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-
+                                        // Adjacent block rows share output pixels. Keep the
+                                        // transforms parallel and commit in serial row order.
+#ifdef _OPENMP
+                                        #pragma omp ordered
+#endif
+                                        {
+                                            RGBoutput_tile_row(Lblox, Ldetail, tilemask_out, height, width, top);
+                                        }
                                     }//end of vertical block loop
 
                                     //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -1452,9 +1388,9 @@ BENCHFUN
 #endif
 
                                 for (int i = 0; i < height; ++i) {
+                                    const float* weights = detailWeights[i];
                                     for (int j = 0; j < width; ++j) {
-                                        //may want to include masking threshold for large hipass data to preserve edges/detail
-                                        labdn->L[i][j] += Ldetail[i][j] / totwt[i][j]; //note that labdn initially stores the denoised hipass data
+                                        labdn->L[i][j] += Ldetail[i][j] / weights[j];
                                     }
                                 }
                             }
@@ -1612,10 +1548,10 @@ BENCHFUN
                                                 dsttmp->g(i, j) = newGain * g_;
                                                 dsttmp->b(i, j) = newGain * b_;
                                             } else {
-                                                float factor = Vmask[i1] * Hmask[j1];
-                                                dsttmp->r(i, j) += factor * r_;
-                                                dsttmp->g(i, j) += factor * g_;
-                                                dsttmp->b(i, j) += factor * b_;
+                                                const float factor = Vmask[i1] * Hmask[j1];
+                                                labdn->L[i1][j1] = factor * r_;
+                                                labdn->a[i1][j1] = factor * g_;
+                                                labdn->b[i1][j1] = factor * b_;
                                             }
                                         }
                                     }
@@ -1650,10 +1586,10 @@ BENCHFUN
                                                 dsttmp->g(i, j) = newGain * Y;
                                                 dsttmp->b(i, j) = newGain * Z;
                                             } else {
-                                                float factor = Vmask[i1] * Hmask[j1];
-                                                dsttmp->r(i, j) += factor * X;
-                                                dsttmp->g(i, j) += factor * Y;
-                                                dsttmp->b(i, j) += factor * Z;
+                                                const float factor = Vmask[i1] * Hmask[j1];
+                                                labdn->L[i1][j1] = factor * X;
+                                                labdn->a[i1][j1] = factor * Y;
+                                                labdn->b[i1][j1] = factor * Z;
                                             }
                                         }
                                     }
@@ -1695,16 +1631,35 @@ BENCHFUN
                                             dsttmp->g(i, j) = newGain * g_;
                                             dsttmp->b(i, j) = newGain * b_;
                                         } else {
-                                            float factor = Vmask[i1] * Hmask[j1];
-                                            dsttmp->r(i, j) += factor * r_;
-                                            dsttmp->g(i, j) += factor * g_;
-                                            dsttmp->b(i, j) += factor * b_;
+                                            const float factor = Vmask[i1] * Hmask[j1];
+                                            labdn->L[i1][j1] = factor * r_;
+                                            labdn->a[i1][j1] = factor * g_;
+                                            labdn->b[i1][j1] = factor * b_;
                                         }
                                     }
                                 }
                             }
 
                             //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+                        }
+
+                        // A tiled render also overlaps adjacent RGB tiles. Reuse
+                        // their Lab storage for the weighted RGB until the commit.
+                        if (numtiles > 1) {
+#ifdef _OPENMP
+                            #pragma omp ordered
+#endif
+                            {
+                                if (!memoryAllocationFailed) {
+                                    for (int y = 0; y < height; ++y) {
+                                        for (int x = 0; x < width; ++x) {
+                                            dsttmp->r(tiletop + y, tileleft + x) += labdn->L[y][x];
+                                            dsttmp->g(tiletop + y, tileleft + x) += labdn->a[y][x];
+                                            dsttmp->b(tiletop + y, tileleft + x) += labdn->b[y][x];
+                                        }
+                                    }
+                                }
+                            }
                         }
 
                         delete labdn;
@@ -1720,14 +1675,7 @@ BENCHFUN
 
             }
 
-            for (size_t i = 0; i < blox_array_size; ++i) {
-                if (LbloxArray[i]) {
-                    fftwf_free(LbloxArray[i]);
-                }
-                if (fLbloxArray[i]) {
-                    fftwf_free(fLbloxArray[i]);
-                }
-            }
+            blockRows.clear();
 
 #ifdef _OPENMP
             omp_set_nested(oldNested);
@@ -1758,13 +1706,6 @@ BENCHFUN
                 }
             }
 
-            if (denoiseLuminance) {
-                // destroy the plans
-                fftwf_destroy_plan(plan_forward_blox[0]);
-                fftwf_destroy_plan(plan_backward_blox[0]);
-                fftwf_destroy_plan(plan_forward_blox[1]);
-                fftwf_destroy_plan(plan_backward_blox[1]);
-            }
         } while (memoryAllocationFailed && numTries < 2 && (rgbDenoiseThreadLimit == 0) && !ponder);
 
         if (memoryAllocationFailed) {

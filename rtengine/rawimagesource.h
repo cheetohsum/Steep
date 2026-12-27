@@ -19,8 +19,10 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include "array2D.h"
@@ -28,6 +30,7 @@
 #include "dnggainmap.h"
 #include "iimage.h"
 #include "imagesource.h"
+#include "previewbox.h"
 #include "procparams.h"
 
 #define HR_SCALE 2
@@ -91,6 +94,7 @@ protected:
         std::vector<float> data;   // r, g, b planes of the box, row-major
     };
     OpposedBackup opposedBackup_;
+    PreviewBoxes previewBoxes_;
 
     RawImage* ri;  // Copy of raw pixels, NOT corrected for initial gain, blackpoint etc.
     std::vector<std::unique_ptr<RawImage>> riFrames;
@@ -122,7 +126,28 @@ protected:
 
     std::vector<double> histMatchingCache;
     const std::unique_ptr<procparams::ColorManagementParams> histMatchingParams;
-    float minVals[3];
+    float minVals[3] = {};
+
+    friend struct RawPipeline;
+    // The corrected samples and reference WB are immutable between preprocess
+    // passes. Auto Exposure uses the current border, whereas denoise must
+    // retain the border that was active at the end of preprocessing.
+    struct ExposureStats {
+        std::unique_ptr<LUTu> bins;
+        int margin = -1;
+        unsigned int frame = 0;
+        int pendingDenoiseMargin = -1;
+    } exposureStats_;
+    std::mutex exposureMutex_;
+    const LUTu& exposureHistogram(int margin);
+    double denoiseExposure();
+    void preprocessImpl(const procparams::RAWParams& raw, const procparams::LensProfParams& lensProf,
+                        const procparams::CoarseTransformParams& coarse, float& reddeha, float& greendeha,
+                        float& bluedeha, bool prepareDenoise, bool requestMinima);
+    void scaleColorsFrom(int winx, int winy, int winw, int winh, const procparams::RAWParams& raw,
+                         const float* const* source, array2D<float>& rawData);
+    bool precomputeFullQualityImpl(const procparams::ProcParams& params, const std::atomic<bool>* abandon,
+                                   bool requestMinima);
 
     // Inputs and outputs of a precomputeFullQuality() run; null when none is
     // pending. Any later preprocess()/demosaic()/flush() drops it.
@@ -136,7 +161,6 @@ protected:
     void ItcWB(bool extra, double &tempref, double &greenref, double &tempitc, double &greenitc, float &temp0, float &delta, int &bia, int &dread, int &kcam, int &nocam, float &studgood, float &minchrom, int &kmin, float &minhist, float &maxhist,  array2D<float> &redloc, array2D<float> &greenloc, array2D<float> &blueloc, int bfw, int bfh, double &avg_rm, double &avg_gm, double &avg_bm, const procparams::ColorManagementParams &cmp, const procparams::RAWParams &raw, const procparams::WBParams & wbpar, const procparams::ToneCurveParams &hrp);
 
     unsigned FC(int row, int col) const;
-    inline void getRowStartEnd (int x, int &start, int &end);
     static void getProfilePreprocParams(cmsHPROFILE in, float& gammafac, float& lineFac, float& lineSum);
 
 public:
@@ -156,7 +180,7 @@ public:
     void        flush      () override;
     std::size_t estimatedBytes () const override;
     bool        precomputeFullQuality (const procparams::ProcParams& params, const std::atomic<bool>* abandon = nullptr) override;
-    bool        precomputeFullQualityUnchecked (const procparams::ProcParams& params);
+    bool        precomputeFullQualityUnchecked (const procparams::ProcParams& params, bool requestMinima = true);
     // Set for the length of a precompute the caller may give up on.
     const std::atomic<bool>* precomputeAbandon = nullptr;
     bool        demosaicCutShort = false;
@@ -174,7 +198,7 @@ public:
     bool        restoreOpposedSource() override;
 
     void        processFlatField(const procparams::RAWParams &raw, RawImage *riFlatFile, array2D<float> &rawData, const float black[4]);
-    void        copyOriginalPixels(const procparams::RAWParams &raw, RawImage *ri, const RawImage *riDark, RawImage *riFlatFile, array2D<float> &rawData, float &reddeha, float &greendeha, float &bluedeha);
+    void        copyOriginalPixels(const procparams::RAWParams &raw, RawImage *ri, const RawImage *riDark, RawImage *riFlatFile, array2D<float> &rawData, float &reddeha, float &greendeha, float &bluedeha, bool requestMinima = true);
     void        scaleColors (int winx, int winy, int winw, int winh, const procparams::RAWParams &raw, array2D<float> &rawData); // raw for cblack
     void        WBauto(bool extra, double &tempref, double &greenref, array2D<float> &redloc, array2D<float> &greenloc, array2D<float> &blueloc, int bfw, int bfh, double &avg_rm, double &avg_gm, double &avg_bm, double &tempitc, double &greenitc, float &temp0, float &delta, int &bia,  int &dread, int &kcam, int &nocam, float &studgood, float &minchrom, int &kmin, float &minhist, float &maxhist, bool &twotimes, const procparams::WBParams & wbpar, int begx, int begy, int yEn, int xEn, int cx, int cy, const procparams::ColorManagementParams &cmp, const procparams::RAWParams &raw, const procparams::ToneCurveParams &hrp) override;
     void        getAutoWBMultipliersitc(bool extra, double &tempref, double &greenref, double &tempitc, double &greenitc, float &temp0, float &delta, int &bia, int &dread, int &kcam, int &nocam, float &studgood, float &minchrom, int &kmin, float &minhist, float &maxhist, int begx, int begy, int yEn, int xEn, int cx, int cy, int bf_h, int bf_w, double &rm, double &gm, double &bm, const procparams::WBParams & wbpar, const procparams::ColorManagementParams &cmp, const procparams::RAWParams &raw, const procparams::ToneCurveParams &hrp) override;
@@ -221,6 +245,9 @@ public:
     }
     void        getAutoExpHistogram (LUTu & histogram, int& histcompr) override;
     void        getRAWHistogram (LUTu & histRedRaw, LUTu & histGreenRaw, LUTu & histBlueRaw) override;
+    // Snapshot levels, frame and border at the end of preprocessing. Invoke
+    // on the owning processor while the decoded source is still alive.
+    std::function<void(LUTu&, LUTu&, LUTu&)> rawHistogramReader() const;
     void getAutoMatchedToneCurve(const procparams::ColorManagementParams &cp, const procparams::RAWParams &rawParams, StandardObserver observer, std::vector<double> &outCurve) override;
     DCPProfile *getDCP(const procparams::ColorManagementParams &cmp, DCPProfileApplyState &as) override;
 

@@ -120,6 +120,10 @@ public:
     bool hasDepthClasses(const std::string& imageId, std::uint64_t inputKey) const;
     void setDepthClasses(const std::string& imageId, std::uint64_t inputKey, const PartnerDepth& depth);
 
+    // A miss must leave the active image and any pending work alone.
+    bool restoreArchived(const std::string& imageId, int width, int height, int fullW, int fullH,
+                         const std::string& workingProfile, std::uint64_t inputKey);
+
     /** The editor's non-blocking path (requestAIMasks), in one lock: true
      *  when this photo's maps are already active or come back from the
      *  archive. Otherwise the photo becomes the cache's image with no maps

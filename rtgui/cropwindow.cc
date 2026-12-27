@@ -1686,28 +1686,31 @@ void CropWindow::expose (Cairo::RefPtr<Cairo::Context> cr)
             haveCurrent ? cropHandler.cropPixbuf : cropHandler.heldPixbuf;
         const CropHandler::FrameGeometry& sharpGeometry =
             haveCurrent ? cropHandler.cropPixbufGeometry : cropHandler.heldPixbufGeometry;
-        bool sharpCovers = false;
-        drawShiftedFrame(cr, sharp, sharpGeometry, &sharpCovers, true);
+        FrameCoverage coverage;
+        drawShiftedFrame(cr, sharp, sharpGeometry, &coverage);
 
-        Glib::RefPtr<Gdk::Pixbuf> rough;
-        if (!sharpCovers && iarea->getPreviewHandler()) {
-            // Only the strip the drag uncovers shows, for one motion event.
-            rough = iarea->getPreviewHandler()->getRoughImage(
-                cropPos, desiredSize, zoomSteps[cropZoom].zoom, Gdk::INTERP_NEAREST);
-        }
-
-        if (rough) {
-            hidpi::LogicalCoord offset = windowPos + imgAreaPos + imgPos;
-            Gdk::Cairo::set_source_pixbuf(cr, rough, offset.x, offset.y);
-            auto pattern = hidpi::getSourceForSurface(cr);
-            hidpi::setDeviceScale(pattern->get_surface(), desiredSize.device_scale);
-            // Contain blitting area within crop window
-            cr->rectangle(offset.x, offset.y,
-                          std::min(rough->get_width() / desiredSize.device_scale,
-                                   imgAreaSize.width - imgPos.x),
-                          std::min(rough->get_height() / desiredSize.device_scale,
-                                   imgAreaSize.height - imgPos.y));
-            cr->fill();
+        if (!coverage.full && iarea->getPreviewHandler()) {
+            const auto patches = iarea->getPreviewHandler()->getRoughImagePatches(
+                cropPos, desiredSize, zoomSteps[cropZoom].zoom, Gdk::INTERP_NEAREST, coverage.pixels);
+            const auto base = windowPos + imgAreaPos + imgPos;
+            const int scale = desiredSize.device_scale;
+            for (const auto& patch : patches) {
+                if (!patch.pixbuf) {
+                    break;
+                }
+                const int dx = patch.x / scale;
+                const int dy = patch.y / scale;
+                const int w = std::min(patch.pixbuf->get_width() / scale, imgAreaSize.width - imgPos.x - dx);
+                const int h = std::min(patch.pixbuf->get_height() / scale, imgAreaSize.height - imgPos.y - dy);
+                if (w <= 0 || h <= 0) {
+                    continue;
+                }
+                Gdk::Cairo::set_source_pixbuf(cr, patch.pixbuf, base.x + dx, base.y + dy);
+                auto pattern = hidpi::getSourceForSurface(cr);
+                hidpi::setDeviceScale(pattern->get_surface(), scale);
+                cr->rectangle(base.x + dx, base.y + dy, w, h);
+                cr->fill();
+            }
         }
 
         drawShiftedFrame(cr, sharp, sharpGeometry);
@@ -2163,7 +2166,7 @@ void CropWindow::expose (Cairo::RefPtr<Cairo::Context> cr)
                 } // !overlayHit
 
                 hidpi::LogicalCoord offset = windowPos + imgAreaPos + imgPos;
-                Gdk::Cairo::set_source_pixbuf(cr, tmp, offset.x, offset.y);
+                setSourceCached_(cr, tmp, offset.x, offset.y);
                 auto pattern = hidpi::getSourceForSurface(cr);
                 int deviceScale = RTScalable::getScaleForWidget(iarea);
                 hidpi::setDeviceScale(pattern->get_surface(), deviceScale);
@@ -2223,7 +2226,9 @@ void CropWindow::expose (Cairo::RefPtr<Cairo::Context> cr)
                 // Remember it for the photo-switch cross-fade: a reference,
                 // not a copy, so this costs nothing per frame.
                 if (iarea->mainCropWindow == this && !(solidCropOverlay_ && cropHandler.cropParams->enabled)) {
-                    lastPaintedFrame_.pixbuf = cropHandler.cropPixbuf;
+                    lastPaintedFrame_.surface = surface_;
+                    lastPaintedFrame_.viewportWidth = iarea->get_width();
+                    lastPaintedFrame_.viewportHeight = iarea->get_height();
                     lastPaintedFrame_.x = offset.x;
                     lastPaintedFrame_.y = offset.y;
                     lastPaintedFrame_.w = std::min(cropHandler.cropPixbuf->get_width() / deviceScale,
@@ -2382,12 +2387,12 @@ void CropWindow::expose (Cairo::RefPtr<Cairo::Context> cr)
             hidpi::ScaledDeviceSize desiredSize = imgAreaSize.scaleToDevice(
                 RTScalable::getScaleForWidget(iarea));
 
-            bool heldCovers = false;
+            FrameCoverage heldCoverage;
             const bool heldUsable = drawShiftedFrame(
-                cr, cropHandler.heldPixbuf, cropHandler.heldPixbufGeometry, &heldCovers, true);
+                cr, cropHandler.heldPixbuf, cropHandler.heldPixbufGeometry, &heldCoverage);
 
             Glib::RefPtr<Gdk::Pixbuf> rough;
-            if (!heldCovers && iarea->getPreviewHandler()) {
+            if (!heldCoverage.full && iarea->getPreviewHandler()) {
                 rough = iarea->getPreviewHandler()->getRoughImage(
                     cropPos, desiredSize, zoomSteps[cropZoom].zoom);
             }
@@ -3343,10 +3348,10 @@ bool CropWindow::visibleImageRect (double& x, double& y, double& w, double& h)
 bool CropWindow::drawShiftedFrame (const Cairo::RefPtr<Cairo::Context>& cr,
                                    const Glib::RefPtr<Gdk::Pixbuf>& frame,
                                    const CropHandler::FrameGeometry& geometry,
-                                   bool* covers, bool dryRun)
+                                   FrameCoverage* coverage)
 {
-    if (covers) {
-        *covers = false;
+    if (coverage) {
+        *coverage = FrameCoverage();
     }
 
     if (!frame || geometry.zoom <= 0.0) {
@@ -3376,13 +3381,22 @@ bool CropWindow::drawShiftedFrame (const Cairo::RefPtr<Cairo::Context>& cr,
     const double fw = frame->get_width() * frameScale;
     const double fh = frame->get_height() * frameScale;
 
-    // Half a pixel of slack for the rounding in the crop's own geometry.
-    if (covers) {
-        *covers = fx <= vx + 0.5 && fy <= vy + 0.5
-                  && fx + fw >= vx + vw - 0.5 && fy + fh >= vy + vh - 0.5;
-    }
-
-    if (dryRun) {
+    const bool samePixelGrid = std::fabs(frameScale * deviceScale - 1.0) < 1e-4
+                               && std::fabs(fx * deviceScale - std::round(fx * deviceScale)) < 1e-4
+                               && std::fabs(fy * deviceScale - std::round(fy * deviceScale)) < 1e-4;
+    if (coverage) {
+        // Keep the existing half-pixel tolerance for complete coverage.
+        coverage->full = fx <= vx + 0.5 && fy <= vy + 0.5
+                         && fx + fw >= vx + vw - 0.5 && fy + fh >= vy + vh - 0.5;
+        // Only skip background pixels that a 1:1 opaque frame fully
+        // replaces. Zoom, crop clipping and fractional drags use a full blit.
+        if (!coverage->full && samePixelGrid && geometry.zoom == zoomSteps[cropZoom].zoom
+                && !frame->get_has_alpha() && !(solidCropOverlay_ && cropHandler.cropParams->enabled)) {
+            coverage->pixels = steep::preview::interior(
+                std::max(vx, fx) - base.x, std::max(vy, fy) - base.y,
+                std::min(vx + vw, fx + fw) - base.x, std::min(vy + vh, fy + fh) - base.y,
+                static_cast<int>(deviceScale));
+        }
         return true;
     }
 
@@ -3414,9 +3428,6 @@ bool CropWindow::drawShiftedFrame (const Cairo::RefPtr<Cairo::Context>& cr,
 
     // A pure pan maps frame pixels 1:1 onto device pixels; filtering would
     // only soften them. A zoom change resamples, and bilinear beats blocks.
-    const bool samePixelGrid = std::fabs(frameScale * deviceScale - 1.0) < 1e-4
-                               && std::fabs(fx * deviceScale - std::round(fx * deviceScale)) < 1e-4
-                               && std::fabs(fy * deviceScale - std::round(fy * deviceScale)) < 1e-4;
     pattern->set_filter(samePixelGrid ? Cairo::FILTER_NEAREST : Cairo::FILTER_GOOD);
     cr->set_source(pattern);
     cr->paint();

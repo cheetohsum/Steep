@@ -663,10 +663,10 @@ Imagefloat* ImProcFunctions::lab2rgbOut(LabImage* lab, int cx, int cy, int cw, i
         cmsHTRANSFORM hTransform = cmsCreateTransform(iprof, TYPE_Lab_FLT, oprof, TYPE_RGB_FLT, icm.outputIntent, flags);
         lcmsMutex->unlock();
 
+        // The Lab overload scales the output as it unpacks the LCMS rows.
         image->ExecCMSTransform(hTransform, *lab, cx, cy);
         cmsDeleteTransform(hTransform);
         cmsCloseProfile(iprof);
-        image->normalizeFloatTo65535();
     } else {
 
 #ifdef _OPENMP

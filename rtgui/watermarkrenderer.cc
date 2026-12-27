@@ -23,6 +23,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "rtengine/rt_math.h"
@@ -34,15 +35,68 @@
 
 #include "rtengine/iimage.h"
 
+// One export queue owns one immutable raster. No Pango or Cairo objects
+// survive a render, even when successive encodes run on different workers.
+struct WatermarkOverlay
+{
+    using LogoRevision = std::tuple<guint64, guint32, guint64, guint32, goffset, std::string>;
+    LogoRevision logoRevision;
+    WatermarkOptions options;
+    int imageWidth, imageHeight;
+    int x, y, width, height, stride;
+    std::vector<unsigned char> pixels;
+};
+
 namespace
 {
+
+using LogoRevision = WatermarkOverlay::LogoRevision;
+
+auto renderingOptions(const WatermarkOptions& o)
+{
+    // Use the exact UTF-8 bytes sent to Pango and the filesystem.
+    return std::tie(o.enabled, o.text.raw(), o.fontFamily.raw(), o.fontSize, o.fontBold, o.fontItalic,
+                    o.sizeMode, o.sizePercent, o.textR, o.textG, o.textB, o.textA, o.opacity,
+                    o.strokeEnabled, o.strokeR, o.strokeG, o.strokeB, o.strokeA, o.strokeWidth,
+                    o.shadowEnabled, o.shadowR, o.shadowG, o.shadowB, o.shadowA,
+                    o.shadowOffsetX, o.shadowOffsetY, o.shadowBlur, o.position, o.marginX, o.marginY,
+                    o.rotation, o.imageEnabled, o.imagePath.raw(), o.imagePlacement,
+                    o.imageSizePercent, o.imageGap);
+}
+
+// Both the decoded logo and the final raster must notice changes to the
+// same file, including a second save in the same second.
+bool readLogoRevision(const Glib::ustring& path, LogoRevision& revision)
+{
+    if (path.empty()) {
+        return false;
+    }
+    try {
+        const auto info = Gio::File::create_for_path(path)->query_info(
+            G_FILE_ATTRIBUTE_TIME_MODIFIED "," G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC ","
+            G_FILE_ATTRIBUTE_TIME_CHANGED "," G_FILE_ATTRIBUTE_TIME_CHANGED_USEC ","
+            G_FILE_ATTRIBUTE_STANDARD_SIZE "," G_FILE_ATTRIBUTE_ID_FILE);
+        if (!info) {
+            return false;
+        }
+        revision = std::make_tuple(
+            info->get_attribute_uint64(G_FILE_ATTRIBUTE_TIME_MODIFIED),
+            info->get_attribute_uint32(G_FILE_ATTRIBUTE_TIME_MODIFIED_USEC),
+            info->get_attribute_uint64(G_FILE_ATTRIBUTE_TIME_CHANGED),
+            info->get_attribute_uint32(G_FILE_ATTRIBUTE_TIME_CHANGED_USEC),
+            info->get_size(), info->get_attribute_string(G_FILE_ATTRIBUTE_ID_FILE));
+        return true;
+    } catch (const Glib::Error&) {
+        return false;
+    }
+}
 
 // Decoded logo pixels, kept as raw premultiplied ARGB32 rather than as a live
 // cairo surface: a surface handed to two threads at once is not safe, but a
 // fresh surface built from cached bytes costs one memcpy.
 struct LogoCacheEntry {
     std::string path;
-    guint64 mtime = 0;
+    LogoRevision revision;
     int width = 0;
     int height = 0;
     std::vector<unsigned char> data;
@@ -131,28 +185,11 @@ void blurSurface(cairo_surface_t* surface, int radius)
     cairo_surface_mark_dirty(surface);
 }
 
-} // namespace
-
-cairo_surface_t* createWatermarkLogoSurface(const Glib::ustring& path)
+cairo_surface_t* createLogoSurface(const Glib::ustring& path, const LogoRevision& revision)
 {
-    if (path.empty()) {
-        return nullptr;
-    }
-
     std::lock_guard<std::mutex> lock(logoCacheMutex);
 
-    guint64 mtime = 0;
-    try {
-        auto file = Gio::File::create_for_path(path);
-        auto info = file->query_info(G_FILE_ATTRIBUTE_TIME_MODIFIED);
-        if (info) {
-            mtime = info->get_attribute_uint64(G_FILE_ATTRIBUTE_TIME_MODIFIED);
-        }
-    } catch (const Glib::Error&) {
-        return nullptr;
-    }
-
-    if (logoCache.path != path.raw() || logoCache.mtime != mtime || logoCache.data.empty()) {
+    if (logoCache.path != path.raw() || logoCache.revision != revision || logoCache.data.empty()) {
         Glib::RefPtr<Gdk::Pixbuf> pixbuf;
         try {
             pixbuf = Gdk::Pixbuf::create_from_file(path);
@@ -195,7 +232,7 @@ cairo_surface_t* createWatermarkLogoSurface(const Glib::ustring& path)
         }
 
         logoCache.path = path.raw();
-        logoCache.mtime = mtime;
+        logoCache.revision = revision;
         logoCache.width = w;
         logoCache.height = h;
         logoCache.data = std::move(converted);
@@ -219,6 +256,54 @@ cairo_surface_t* createWatermarkLogoSurface(const Glib::ustring& path)
 
     cairo_surface_mark_dirty(surf);
     return surf;
+}
+
+void compositeWatermark(rtengine::IImagefloat* img, const unsigned char* wmData, int wmStride,
+                        int posX, int posY, int bbW, int bbH)
+{
+    const int imgW = img->getWidth();
+    const int imgH = img->getHeight();
+    // IImagefloat pixel values are in 0..65535 range (float)
+    const float scale = 65535.0f / 255.0f;
+
+    int copyW = std::min(bbW, imgW - posX);
+    int copyH = std::min(bbH, imgH - posY);
+
+    for (int y = 0; y < copyH; y++) {
+        const int imgY = posY + y;
+        const unsigned char* wmRow = wmData + y * wmStride;
+
+        for (int x = 0; x < copyW; x++) {
+            const int imgX = posX + x;
+            const int wmIdx = x * 4;
+
+            // Cairo ARGB32: B G R A in memory (little-endian)
+            const float a = wmRow[wmIdx + 3] / 255.0f;
+            if (a < 0.001f) {
+                continue;
+            }
+
+            const float wmB = wmRow[wmIdx + 0] * scale;
+            const float wmG = wmRow[wmIdx + 1] * scale;
+            const float wmR = wmRow[wmIdx + 2] * scale;
+
+            // Premultiplied alpha compositing:
+            // Since Cairo uses premultiplied alpha, we just need:
+            //   out = src + dst * (1 - alpha)
+            const float invA = 1.0f - a;
+            img->r(imgY, imgX) = wmR + img->r(imgY, imgX) * invA;
+            img->g(imgY, imgX) = wmG + img->g(imgY, imgX) * invA;
+            img->b(imgY, imgX) = wmB + img->b(imgY, imgX) * invA;
+        }
+    }
+}
+
+} // namespace
+
+cairo_surface_t* createWatermarkLogoSurface(const Glib::ustring& path)
+{
+    LogoRevision revision;
+    return readLogoRevision(path, revision) ? createLogoSurface(path, revision) : nullptr;
 }
 
 bool watermarkHasContent(const WatermarkOptions& opts)
@@ -247,10 +332,30 @@ bool watermarkLogoSize(const WatermarkOptions& opts, cairo_surface_t* logo,
     return true;
 }
 
-void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts)
+void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts,
+                    std::shared_ptr<const WatermarkOverlay>* cache)
 {
     if (!opts.enabled || !watermarkHasContent(opts) || !img) {
         return;
+    }
+
+    const int imgW = img->getWidth();
+    const int imgH = img->getHeight();
+    if (imgW <= 0 || imgH <= 0) {
+        return;
+    }
+
+    const bool wantsLogo = opts.imageEnabled && !opts.imagePath.empty();
+    LogoRevision revision;
+    const bool logoAvailable = !wantsLogo || readLogoRevision(opts.imagePath, revision);
+    if (cache && *cache) {
+        const auto& prev = **cache;
+        if (logoAvailable && imgW == prev.imageWidth && imgH == prev.imageHeight
+            && revision == prev.logoRevision && renderingOptions(opts) == renderingOptions(prev.options)) {
+            compositeWatermark(img, prev.pixels.data(), prev.stride, prev.x, prev.y, prev.width, prev.height);
+            return;
+        }
+        cache->reset();
     }
 
     // This runs on the export worker thread. pango-cairo's DEFAULT font map
@@ -262,12 +367,6 @@ void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts)
 
     PangoFontMap* privateFontMap = pango_cairo_font_map_new();
     PangoContext* pangoContext = pango_font_map_create_context(privateFontMap);
-
-    const int imgW = img->getWidth();
-    const int imgH = img->getHeight();
-    if (imgW <= 0 || imgH <= 0) {
-        return;
-    }
 
     // Compute effective font size
     double effectiveFontSize;
@@ -312,8 +411,8 @@ void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts)
 
     // Optional logo, laid out beside or above/below the text. It shares the
     // stroke, shadow, opacity, placement and rotation settings.
-    cairo_surface_t* logoSurf = (opts.imageEnabled && !opts.imagePath.empty())
-        ? createWatermarkLogoSurface(opts.imagePath)
+    cairo_surface_t* logoSurf = (wantsLogo && logoAvailable)
+        ? createLogoSurface(opts.imagePath, revision)
         : nullptr;
     double logoW = 0.0, logoH = 0.0;
     const bool haveLogo = watermarkLogoSize(opts, logoSurf, std::min(imgW, imgH), logoW, logoH);
@@ -366,8 +465,11 @@ void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts)
     }
 
     // Create the watermark surface (only bounding box size)
-    cairo_surface_t* wmSurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bbW, bbH);
+    std::unique_ptr<cairo_surface_t, decltype(&cairo_surface_destroy)> surface(
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, bbW, bbH), cairo_surface_destroy);
+    cairo_surface_t* wmSurf = surface.get();
     cairo_t* cr = cairo_create(wmSurf);
+    bool cacheable = cache && (!wantsLogo || haveLogo) && cairo_status(measureCr) == CAIRO_STATUS_SUCCESS;
 
     // Move to center of bounding box, apply rotation
     cairo_translate(cr, bbW / 2.0, bbH / 2.0);
@@ -450,6 +552,7 @@ void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts)
         }
 
         g_object_unref(shadowLayout);
+        cacheable = cacheable && cairo_status(shadowCr) == CAIRO_STATUS_SUCCESS;
         cairo_destroy(shadowCr);
 
         // Apply blur to shadow surface
@@ -522,6 +625,7 @@ void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts)
 
     g_object_unref(wmLayout);
     pango_font_description_free(fontDesc);
+    cacheable = cacheable && cairo_status(cr) == CAIRO_STATUS_SUCCESS;
     cairo_destroy(cr);
     cairo_destroy(measureCr);
     cairo_surface_destroy(measureSurf);
@@ -554,39 +658,31 @@ void applyWatermark(rtengine::IImagefloat* img, const WatermarkOptions& opts)
     const unsigned char* wmData = cairo_image_surface_get_data(wmSurf);
     const int wmStride = cairo_image_surface_get_stride(wmSurf);
 
-    // IImagefloat pixel values are in 0..65535 range (float)
-    const float scale = 65535.0f / 255.0f;
-
-    int copyW = std::min(bbW, imgW - posX);
-    int copyH = std::min(bbH, imgH - posY);
-
-    for (int y = 0; y < copyH; y++) {
-        const int imgY = posY + y;
-        const unsigned char* wmRow = wmData + y * wmStride;
-
-        for (int x = 0; x < copyW; x++) {
-            const int imgX = posX + x;
-            const int wmIdx = x * 4;
-
-            // Cairo ARGB32: B G R A in memory (little-endian)
-            const float a = wmRow[wmIdx + 3] / 255.0f;
-            if (a < 0.001f) {
-                continue;
-            }
-
-            const float wmB = wmRow[wmIdx + 0] * scale;
-            const float wmG = wmRow[wmIdx + 1] * scale;
-            const float wmR = wmRow[wmIdx + 2] * scale;
-
-            // Premultiplied alpha compositing:
-            // Since Cairo uses premultiplied alpha, we just need:
-            //   out = src + dst * (1 - alpha)
-            const float invA = 1.0f - a;
-            img->r(imgY, imgX) = wmR + img->r(imgY, imgX) * invA;
-            img->g(imgY, imgX) = wmG + img->g(imgY, imgX) * invA;
-            img->b(imgY, imgX) = wmB + img->b(imgY, imgX) * invA;
-        }
+    if (!wmData || cairo_surface_status(wmSurf) != CAIRO_STATUS_SUCCESS) {
+        return;
     }
 
-    cairo_surface_destroy(wmSurf);
+    // Large or failed renders must not displace the export itself. Composite
+    // directly on misses, keeping only a bounded copy for the next job.
+    compositeWatermark(img, wmData, wmStride, posX, posY, bbW, bbH);
+    constexpr std::size_t limit = 16 * 1024 * 1024;
+    const auto bytes = static_cast<std::size_t>(wmStride) * bbH;
+    if (cacheable && bytes <= limit && opts.text.bytes() + opts.fontFamily.bytes() + opts.imagePath.bytes() <= 65536) {
+        try {
+            auto next = std::make_shared<WatermarkOverlay>();
+            next->imageWidth = imgW;
+            next->imageHeight = imgH;
+            next->options = opts;
+            next->logoRevision = std::move(revision);
+            next->x = posX;
+            next->y = posY;
+            next->width = bbW;
+            next->height = bbH;
+            next->stride = wmStride;
+            next->pixels.assign(wmData, wmData + bytes);
+            *cache = std::move(next);
+        } catch (const std::bad_alloc&) {
+            // The image is already composited. Skip reuse under memory pressure.
+        }
+    }
 }

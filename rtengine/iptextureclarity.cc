@@ -25,7 +25,7 @@
 using namespace rtengine;
 using namespace rtengine::procparams;
 
-void ImProcFunctions::textureContrast(LabImage *lab, const TextureParams &params, double scale)
+void ImProcFunctions::textureContrast(LabImage *lab, const TextureParams &params, double scale, DetailCache* cache)
 {
     if (!params.enabled || params.amount == 0.0) {
         return;
@@ -40,10 +40,10 @@ void ImProcFunctions::textureContrast(LabImage *lab, const TextureParams &params
     lcp.darkness = params.amount > 0 ? 1.0 : 0.5;
     lcp.lightness = params.amount > 0 ? 1.0 : 0.5;
 
-    localContrast(lab, lab->L, lcp, false, scale);
+    localContrast(lab, lab->L, lcp, false, scale, cache);
 }
 
-void ImProcFunctions::clarityContrast(LabImage *lab, const ClarityParams &params, double scale)
+void ImProcFunctions::clarityContrast(LabImage *lab, const ClarityParams &params, double scale, DetailCache* cache)
 {
     if (!params.enabled || params.amount == 0.0) {
         return;
@@ -58,5 +58,5 @@ void ImProcFunctions::clarityContrast(LabImage *lab, const ClarityParams &params
     lcp.darkness = params.amount > 0 ? 1.0 : 0.5;
     lcp.lightness = params.amount > 0 ? 1.0 : 0.5;
 
-    localContrast(lab, lab->L, lcp, false, scale);
+    localContrast(lab, lab->L, lcp, false, scale, cache);
 }

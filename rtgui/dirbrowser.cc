@@ -31,6 +31,7 @@
 #include "backgroundtasks.h"
 #include "cachemanager.h"
 #include "dircleanupcore.h"
+#include "editorpanel.h"
 #include "guiutils.h"
 #include "rtimage.h"
 #include "rtsurface.h"
@@ -3009,6 +3010,11 @@ void DirBrowser::queueFolderStatsRefresh (const Glib::ustring& dirname)
     pendingStatDirs_.insert(dirname.raw());
     statRefreshConn_.disconnect();
     statRefreshConn_ = Glib::signal_timeout().connect([this]() -> bool {
+        // The chips scan persisted flags. Keep the dirty directories intact
+        // while a bulk change is still being written, and retry on this timer.
+        if (thumbnailSavesPending()) {
+            return true;
+        }
         std::set<std::string> wanted;
         wanted.swap(pendingStatDirs_);
         std::vector<ScanEntry> entries;

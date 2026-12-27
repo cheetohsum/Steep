@@ -171,6 +171,9 @@ void ExifPanel::read (const ProcParams* pp, const ParamsEdited* pedited)
     cur_active_keys_ = initial_active_keys_;
     setImageData(idata);
     refreshTags();
+    // Match the original first write, including the all-visible-tags wildcard.
+    cur_active_keys_ = get_active_keys();
+    selection_.set(cur_active_keys_);
 
     enableListener();
 }
@@ -179,9 +182,7 @@ void ExifPanel::read (const ProcParams* pp, const ParamsEdited* pedited)
 void ExifPanel::write (ProcParams* pp, ParamsEdited* pedited)
 {
     pp->metadata.exif = *changeList;
-    cur_active_keys_ = get_active_keys();
-    pp->metadata.exifKeys.assign(cur_active_keys_.begin(), cur_active_keys_.end());
-    std::sort(pp->metadata.exifKeys.begin(), pp->metadata.exifKeys.end());
+    selection_.write(pp->metadata.exifKeys);
 }
 
 void ExifPanel::setDefaults (const ProcParams* defParams, const ParamsEdited* pedited)
@@ -483,6 +484,7 @@ void ExifPanel::addPressed()
 void ExifPanel::activateAllPressed()
 {
     disableListener();
+    cur_active_keys_ = {"*"};
     auto root = exifTreeModel->children();
     for (auto &group : root->children()) {
         group[exifColumns.active] = true;
@@ -498,6 +500,7 @@ void ExifPanel::activateAllPressed()
 void ExifPanel::activateNonePressed()
 {
     disableListener();
+    cur_active_keys_.clear();
     auto root = exifTreeModel->children();
     for (auto &group : root->children()) {
         group[exifColumns.active] = false;
@@ -512,6 +515,10 @@ void ExifPanel::activateNonePressed()
 
 void ExifPanel::notifyListener()
 {
+    // Toggling a row, changing a value and resetting tags all finish here.
+    // Update before notifying, even if the coordinator defers its write.
+    cur_active_keys_ = get_active_keys();
+    selection_.set(cur_active_keys_);
     if (listener) {
         listener->panelChanged(EvExif, M("HISTORY_CHANGED"));
     }
@@ -572,6 +579,10 @@ std::unordered_set<std::string> ExifPanel::get_active_keys() const
     bool all_active = true;
     std::unordered_set<std::string> ret;
     auto root = exifTreeModel->children();
+    if (root.empty()) {
+        // No readable tags does not imply the user selected all tags.
+        return cur_active_keys_;
+    }
     for (auto &group : root->children()) {
         for (auto &entry : group.children()) {
             std::string key = entry[exifColumns.key];

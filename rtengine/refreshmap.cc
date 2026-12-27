@@ -180,13 +180,14 @@ int refreshmap[] = {
     SHARPENING,       // EvSharpenMicroEnabled
     SHARPENING,       // EvSharpenMicroMatrix
     DEMOSAIC,         // EvDemosaicALLEnhanced Disabled but not removed for now, may be reintroduced some day
-    TONE,            // EvVibranceEnabled
-    TONE,            // EvVibrancePastels
-    TONE,            // EvVibranceSaturated
-    TONE,            // EvVibranceProtectSkins
-    TONE,            // EvVibranceAvoidColorShift
-    TONE,            // EvVibrancePastSatTog
-    TONE,            // EvVibrancePastSatThreshold
+    // Vibrance takes the existing Lab input, after the RGB and tone stages.
+    LUMINANCECURVE,  // EvVibranceEnabled
+    LUMINANCECURVE,  // EvVibrancePastels
+    LUMINANCECURVE,  // EvVibranceSaturated
+    LUMINANCECURVE,  // EvVibranceProtectSkins
+    LUMINANCECURVE,  // EvVibranceAvoidColorShift
+    LUMINANCECURVE,  // EvVibrancePastSatTog
+    LUMINANCECURVE,  // EvVibrancePastSatThreshold
     SHARPENING,       // EvEPDStrength
     SHARPENING,       // EvEPDEdgeStopping
     SHARPENING,       // EvEPDScale
@@ -199,7 +200,7 @@ int refreshmap[] = {
     DEMOSAIC | M_PREPROC, // EvDemosaicMethodPreProc
     LUMINANCECURVE,   // EvLCCurve
     LUMINANCECURVE,   // EvLCHCurve
-    TONE,            // EvVibranceSkinTonesCurve
+    LUMINANCECURVE,  // EvVibranceSkinTonesCurve
     LUMINANCECURVE,   // EvLLCCurve
     LUMINANCECURVE,   // EvLLCredsk
     ALLNORAW,         // EvDPDNLdetail

@@ -17,7 +17,9 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "stdimagesource.h"
+#include "previewcolorcache.h"
 
+#include "bytehistogram.h"
 #include "color.h"
 #include "iccstore.h"
 #include "image8.h"
@@ -229,7 +231,13 @@ void StdImageSource::convertColorSpace(Imagefloat* image, const ColorManagementP
     colorSpaceConversion (image, cmp, embProfile, img->getSampleFormat());
 }
 
-void StdImageSource::colorSpaceConversion (Imagefloat* im, const ColorManagementParams &cmp, cmsHPROFILE embedded, IIOSampleFormat sampleFormat)
+void StdImageSource::convertPreviewColorSpace(Imagefloat* image, const ColorManagementParams& cmp, PreviewColorCache& cache)
+{
+    colorSpaceConversion(image, cmp, embProfile, img->getSampleFormat(), &cache);
+}
+
+void StdImageSource::colorSpaceConversion(Imagefloat* im, const ColorManagementParams& cmp,
+                                          cmsHPROFILE embedded, IIOSampleFormat sampleFormat, PreviewColorCache* cache)
 {
 
     bool skipTransform = false;
@@ -247,6 +255,11 @@ void StdImageSource::colorSpaceConversion (Imagefloat* im, const ColorManagement
             }
         }
     } else {
+        // External profiles may be reloaded independently of this image.
+        if (cache) {
+            cache->clear();
+            cache = nullptr;
+        }
         if (cmp.inputProfile != "(none)") {
             in = ICCStore::getInstance()->getProfile (cmp.inputProfile);
 
@@ -268,6 +281,11 @@ void StdImageSource::colorSpaceConversion (Imagefloat* im, const ColorManagement
             in = ICCStore::getInstance()->getsRGBProfile ();
         }
 
+        // Both profiles are now resolved. Only the embedded or built-in
+        // input profiles have stable lifetimes for the open image.
+        if (cache && cache->restoreOrPrepare(*im, in, out)) {
+            return;
+        }
         lcmsMutex->lock ();
         cmsHTRANSFORM hTransform = cmsCreateTransform (in, TYPE_RGB_FLT, out, TYPE_RGB_FLT, INTENT_RELATIVE_COLORIMETRIC,
                                    cmsFLAGS_NOOPTIMIZE | cmsFLAGS_NOCACHE);
@@ -283,6 +301,9 @@ void StdImageSource::colorSpaceConversion (Imagefloat* im, const ColorManagement
             im->normalizeFloatTo65535();
 
             cmsDeleteTransform(hTransform);
+            if (cache) {
+                cache->save(*im);
+            }
         } else {
             printf("Could not convert from %s to %s\n", in == embedded ? "embedded profile" : cmp.inputProfile.data(), cmp.workingProfile.data());
         }
@@ -310,8 +331,29 @@ void StdImageSource::getSize (const PreviewProps &pp, int& w, int& h)
 void StdImageSource::getAutoExpHistogram (LUTu & histogram, int& histcompr)
 {
     if (img->getType() == sImage8) {
-        Image8 *img_ = static_cast<Image8*>(img);
-        img_->computeAutoHistogram(histogram, histcompr);
+        const auto* image = static_cast<const Image8*>(img);
+        histcompr = 3;
+        histogram(65536 >> histcompr);
+        histogram.clear();
+        const auto& gamma = getigammatab();
+#ifdef _OPENMP
+        #pragma omp parallel
+#endif
+        {
+            bytehistogram::Counts counts;
+#ifdef _OPENMP
+            #pragma omp for schedule(static) nowait
+#endif
+            for (int y = 0; y < image->getHeight(); ++y) {
+                counts.addRow<false>(image->r(y), image->getWidth());
+            }
+#ifdef _OPENMP
+            #pragma omp critical(steep_byte_histogram)
+#endif
+            {
+                counts.accumulate(gamma, histcompr, histogram);
+            }
+        }
     } else if (img->getType() == sImage16) {
         Image16 *img_ = static_cast<Image16*>(img);
         img_->computeAutoHistogram(histogram, histcompr);

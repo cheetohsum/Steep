@@ -18,11 +18,12 @@
  */
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <memory>
 
 #include <gtkmm.h>
 
-#include "bqentryupdater.h"
 #include "options.h"
 #include "thumbbrowserentrybase.h"
 
@@ -44,12 +45,15 @@ class ProcParams;
 
 }
 
-class BatchQueueEntry final : public ThumbBrowserEntryBase, public BQEntryUpdateListener, public rtengine::NonCopyable
+class BatchQueueEntry final : public ThumbBrowserEntryBase, public rtengine::NonCopyable
 {
 
-    guint8* opreview;
+    friend class BatchQueue;
+    friend class BatchQueueEntryUpdater;
+    const std::uint64_t previewId_;
+    std::shared_ptr<Thumbnail> previewSource_;
+    int previewInterpolation_ = -1;
     int origpw, origph;
-    bool opreviewDone;
     static bool iconsLoaded;
 
 public:
@@ -57,9 +61,9 @@ public:
     static std::shared_ptr<RTSurface> savedAsIcon;
 
     rtengine::ProcessingJob* job;
-    const std::unique_ptr<rtengine::procparams::ProcParams> params;
+    const std::shared_ptr<rtengine::procparams::ProcParams> params;
     Glib::ustring savedParamsFile;
-    double progress;
+    std::atomic<double> progress;
     Glib::ustring outFileName;
     int sequence;
     SaveFormat saveFormat;
@@ -80,9 +84,4 @@ public:
     std::vector<std::shared_ptr<RTSurface>> getIconsOnImageArea () override;
     void getIconSize (int& w, int& h) const override;
     std::tuple<Glib::ustring, bool> getToolTip (int x, int y) const override;
-
-    // bqentryupdatelistener interface
-    void updateImage (guint8* img, hidpi::LogicalSize size, int deviceScale,
-                      int origw, int origh, guint8* newOPreview) override;
-    void _updateImage (guint8* img, hidpi::LogicalSize size, int deviceScale); // inside gtk thread
 };

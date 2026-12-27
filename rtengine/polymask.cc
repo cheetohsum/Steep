@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cfloat>
+#include <iterator>
 #include <vector>
 
 #ifdef _OPENMP
@@ -187,69 +188,69 @@ PolyMaskCache& PolyMaskCache::getInstance()
     return instance;
 }
 
-bool PolyMaskCache::getCached(int spotIndex,
-                               const std::vector<int>& points,
-                               float feather,
-                               int width, int height,
-                               array2D<float>& mask)
+PolyMaskCache::Snapshot PolyMaskCache::getOrCreate(const std::vector<int>& points, float feather,
+                                                    float scaleX, float scaleY, int width, int height)
 {
+    if (points.size() < 6 || width <= 0 || height <= 0) {
+        return {};
+    }
+    // The overlay sees its single spot as index zero. Key by all the raster
+    // inputs instead, including the source-to-preview scale on each axis.
+    const auto findLocked = [&]() -> Snapshot {
+        const auto it = std::find_if(entries_.begin(), entries_.end(), [&](const CacheEntry& entry) {
+            return entry.width == width && entry.height == height && entry.feather == feather
+                && entry.scaleX == scaleX && entry.scaleY == scaleY && entry.points == points;
+        });
+        if (it == entries_.end()) {
+            return {};
+        }
+        entries_.splice(entries_.begin(), entries_, it);
+        return entries_.front().mask;
+    };
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (auto cached = findLocked()) {
+            return cached;
+        }
+    }
+
+    std::vector<std::pair<float, float>> vertices;
+    vertices.reserve(points.size() / 2);
+    for (std::size_t i = 0; i + 1 < points.size(); i += 2) {
+        vertices.emplace_back(static_cast<float>(points[i]) * scaleX,
+                              static_cast<float>(points[i + 1]) * scaleY);
+    }
+    auto mask = std::make_shared<array2D<float>>();
+    rasterizePolygonMask(vertices, width, height, feather, *mask);
+    const std::size_t bytes = std::size_t(height) * (std::size_t(width) * sizeof(float) + sizeof(float*))
+        + points.size() * sizeof(int);
+    if (bytes > kMaxBytes) {
+        return mask;
+    }
+
+    // Only publication and list operations need the lock. A simultaneous
+    // render may already have published this geometry while we drew it.
+    CacheEntry entry{points, feather, scaleX, scaleY, width, height, bytes, mask};
+    std::list<CacheEntry> retired;
     std::lock_guard<std::mutex> lock(mutex_);
-    auto it = std::find_if(entries_.begin(), entries_.end(), [&](const CacheEntry& entry) {
-        return entry.spotIndex == spotIndex && entry.width == width && entry.height == height
-            && std::abs(entry.feather - feather) <= 0.01f && entry.points == points;
-    });
-    if (it == entries_.end()) {
-        return false;
+    if (auto cached = findLocked()) {
+        return cached;
     }
-
-    entries_.splice(entries_.begin(), entries_, it);
-    const auto& entry = entries_.front();
-
-    // Cache hit: copy the mask
-    mask(width, height);
-#ifdef _OPENMP
-    #pragma omp parallel for
-#endif
-    for (int y = 0; y < height; ++y) {
-        std::copy(entry.mask[y], entry.mask[y] + width, mask[y]);
+    entries_.push_front(std::move(entry));
+    bytes_ += bytes;
+    while (entries_.size() > kMaxEntries || bytes_ > kMaxBytes) {
+        bytes_ -= entries_.back().bytes;
+        retired.splice(retired.end(), entries_, std::prev(entries_.end()));
     }
-    return true;
-}
-
-void PolyMaskCache::store(int spotIndex,
-                           const std::vector<int>& points,
-                           float feather,
-                           int width, int height,
-                           const array2D<float>& mask)
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    // Replace this spot's entry at this size, if any; other sizes stay.
-    entries_.remove_if([&](const CacheEntry& entry) {
-        return entry.spotIndex == spotIndex && entry.width == width && entry.height == height;
-    });
-    entries_.emplace_front();
-    auto& entry = entries_.front();
-    entry.spotIndex = spotIndex;
-    entry.points = points;
-    entry.feather = feather;
-    entry.width = width;
-    entry.height = height;
-    entry.mask(width, height);
-#ifdef _OPENMP
-    #pragma omp parallel for
-#endif
-    for (int y = 0; y < height; ++y) {
-        std::copy(mask[y], mask[y] + width, entry.mask[y]);
-    }
-    while (entries_.size() > kMaxEntries) {
-        entries_.pop_back();
-    }
+    return mask;
 }
 
 void PolyMaskCache::clear()
 {
+    std::list<CacheEntry> retired;
     std::lock_guard<std::mutex> lock(mutex_);
-    entries_.clear();
+    retired.swap(entries_);
+    bytes_ = 0;
 }
 
 } // namespace rtengine

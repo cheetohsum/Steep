@@ -28,6 +28,7 @@
 
 #include "rtengine.h"
 #include "cropupdatestate.h"
+#include "detailcache.h"
 #include "pipettebuffer.h"
 #include "refreshmap.h"
 #include "procparams.h"
@@ -99,11 +100,14 @@ protected:
     // The Lab image just before Film Lab, kept while a creative effect is on
     // so an EFFECTS-only pass (grain, light effects) replays only the tail.
     std::unique_ptr<LabImage> preEffectsCrop_;
-    // The Lab image just after Film Lab, kept only while an effect that comes
-    // later (grain, light effects) is being edited over an unchanged film.
+    DetailCache detailCache_;
+    // A bounded post-film copy for downstream edits, retained on settled
+    // fit previews and while applying effects over an unchanged film.
     std::unique_ptr<LabImage> filmCrop_;
     procparams::FilmPresetsParams filmCropParams_; // of the last film pass
     bool         filmCropDegraded_ = false;
+    struct PanFrame;
+    std::unique_ptr<PanFrame> panFrame_;
     // Per-pass local-adjustment working copies, kept between passes.
     std::unique_ptr<LabImage> locallabReservBuf_;
     std::unique_ptr<LabImage> locallabLastOrigBuf_;
@@ -162,11 +166,13 @@ public:
 //   MyMutex* locMutex;
     void setEditSubscriber(EditSubscriber* newSubscriber);
     bool hasListener();
-    void update(int todo, const std::function<bool()>& superseded = {});
+    void update(int todo, const std::function<bool()>& superseded = {}, bool progressiveRaw = false);
     /// Remember the work of a coordinator pass that skipped this crop.
     void noteSkippedUpdate(int todo)
     {
-        skippedTodo.fetch_or(todo & ~M_HIGHQUAL);
+        // A union of multiple missed updates cannot promise effects-only
+        // replay. Drop the hint and preserve all the required stages.
+        skippedTodo.fetch_or(todo & ~(M_HIGHQUAL | M_EFFECTS));
     }
     void setWindow   (int cropX, int cropY, int cropW, int cropH, int skip) override
     {

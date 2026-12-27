@@ -38,6 +38,7 @@
 #include "improcfun.h"
 #include "edittrace.h"
 #include "labimage.h"
+#include "localpreview.h"
 #include "procparams.h"
 #include "rt_math.h"
 
@@ -2597,12 +2598,8 @@ std::deque<std::shared_ptr<const HaloCacheEntry>> haloCache;
 std::uint64_t hashPlane(std::uint64_t h, const array2D<float>& plane, int width, int height)
 {
     for (int y = 0; y < height; ++y) {
-        const float* row = plane[y];
-        for (int x = 0; x < width; ++x) {
-            std::uint32_t bits;
-            std::memcpy(&bits, row + x, sizeof(bits));
-            h = (h ^ bits) * 0x100000001b3ULL;
-        }
+        // Hash every pixel, keeping array2D row padding out of the key.
+        h = (h ^ localPreviewFingerprint(plane[y], width)) * 0x100000001b3ULL;
     }
     return h;
 }
@@ -2947,7 +2944,11 @@ void filmPresetsV3(
         if (fixedStops) {
             lightStops = static_cast<float>(std::atof(fixedStops));
         }
-        const bool recoverLights = lightStops > 0.01f && halationWidth >= 8 && halationHeight >= 8;
+        // Bloom reads the unmodified source. Only halation consumes
+        // recovered light. Keep the diagnostic probe active when requested.
+        const bool traceLights = std::getenv("STEEP_FILMLAB_LIGHTS_TRACE") != nullptr;
+        const bool recoverLights = (halation > 0.001f || traceLights)
+            && lightStops > 0.01f && halationWidth >= 8 && halationHeight >= 8;
         // How much of the estimate a pixel gets rises smoothly over the last
         // three quarters of a stop below the clip. A light's image does not
         // end where the sensor happens to clip: raising the clipped core
@@ -2964,7 +2965,7 @@ void filmPresetsV3(
             clipMask(halationWidth, halationHeight);
             clipSurround(halationWidth, halationHeight);
         }
-        float tapPeakMax = 0.f; // diagnostics only
+        float tapPeakMax = 0.f; // maximum of peaks above clipLow, or zero
 #ifdef _OPENMP
         #pragma omp parallel reduction(max:tapPeakMax) if (multiThread)
 #endif
@@ -3039,6 +3040,9 @@ void filmPresetsV3(
         if (context.superseded && context.superseded()) {
             return;
         }
+        // An empty mask leaves every source pixel unchanged. Skip both
+        // surround filters and the five extra hashes in this case.
+        const bool applyRecovery = recoverLights && (tapPeakMax > 0.f || traceLights);
         // Only downstream print controls can be removed from the optics
         // key. Changes to light recovery, source exposure and size still miss.
         auto opticalKey = fp;
@@ -3052,7 +3056,7 @@ void filmPresetsV3(
             // Independent hashes let the larger settled planes run in
             // parallel. Fold them in a fixed order for all thread counts.
             std::uint64_t hashes[8] = {};
-            const int count = recoverLights ? 8 : 3;
+            const int count = applyRecovery ? 8 : 3;
 #ifdef _OPENMP
             #pragma omp parallel for schedule(static) if (multiThread && size_t(halationWidth)*halationHeight > 420000)
 #endif
@@ -3087,7 +3091,8 @@ void filmPresetsV3(
             auto& haloUniform = entry->haloUniform;
             for (int c = 0; c < 3; ++c) {
                 materialHalo[c](halationWidth, halationHeight, ARRAY2D_CLEAR_DATA);
-                materialBloom[c](halationWidth, halationHeight);
+                // Keep the sampling path uniform when bloom contributes zero.
+                materialBloom[c](halationWidth, halationHeight, bloomFraction == 0.f ? ARRAY2D_CLEAR_DATA : 0);
             }
             const float frameMM = fp.format == "120" ? 56.f : fp.format == "large" ? 95.f : 24.f;
             const float pixelsPerMM = fullShort / frameMM / (opticalScale * halationReduction);
@@ -3095,7 +3100,7 @@ void filmPresetsV3(
             // Small thumbnail planes cannot support the recursive filter's
             // boundary stencil. Below that size the spatial effect is unresolved.
             const bool tiny = halationWidth < 8 || halationHeight < 8;
-            for (int c = 0; c < 3; ++c) {
+            for (int c = 0; c < 3 && bloomFraction != 0.f; ++c) {
     #ifdef _OPENMP
                 #pragma omp parallel if (multiThread)
     #endif
@@ -3108,7 +3113,7 @@ void filmPresetsV3(
             // The recovered light goes to halation only, which is why it comes
             // after the bloom above: the wide soft glow of a lamp is the lens's
             // doing and is already in the photograph at its true strength.
-            if (recoverLights) {
+            if (applyRecovery) {
                 // What surrounds each clipped area, over 4% of the frame's short
                 // side: the mean of the unclipped light there. Deep inside a
                 // clipped area wider than that nothing unclipped is in reach, the
@@ -3148,7 +3153,7 @@ void filmPresetsV3(
                         addedLight += extra * clipped[1][y][x];
                     }
                 }
-                if (std::getenv("STEEP_FILMLAB_LIGHTS_TRACE")) {
+                if (traceLights) {
                     std::fprintf(stderr, "[filmlab-lights] %dx%d plane: clip %.3f, clip luminance %.1f cd/m2, lights +%.2f stops; "
                                  "%.4f%% of the frame raised, source light x%.3f, brightest pixel %.3f\n",
                                  halationWidth, halationHeight, clipLevel, context.clipLuminance, lightStops,
@@ -3255,7 +3260,7 @@ void filmPresetsV3(
             } // cacheable
         } // miss
         if (edittrace::enabled()) {
-            const auto hashed = cacheable ? size_t(halationWidth) * halationHeight * (recoverLights ? 8 : 3) * sizeof(float) : 0;
+            const auto hashed = cacheable ? size_t(halationWidth) * halationHeight * (applyRecovery ? 8 : 3) * sizeof(float) : 0;
             edittrace::logf("film-halo hit=%d hashBytes=%llu copies=0 hashMs=%.2f opticsMs=%.2f",
                             int(hit), static_cast<unsigned long long>(hashed), (hashDone - startHash) / 1000.,
                             (edittrace::nowUs() - hashDone) / 1000.);
@@ -3933,7 +3938,7 @@ bool filmDragPreview(LabImage& lab, const procparams::FilmPresetsParams& fp,
     reduced.interactive = false; // already reduced, do not halve the optical planes again
     filmPresetsV3(&graded, fp, reduced, multiThread, matrix, clampOOG, tapWhite);
     const auto remapStart = edittrace::enabled() ? edittrace::nowUs() : 0;
-    const bool vectorize = step == 4 && !std::getenv("STEEP_SCALAR_FILM_DRAG");
+    const bool vectorize = !std::getenv("STEEP_SCALAR_FILM_DRAG");
 
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (multiThread)

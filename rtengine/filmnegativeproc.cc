@@ -16,8 +16,15 @@
  *  You should have received a copy of the GNU General Public License
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <iostream>
+#include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "rawimage.h"
 #include "rawimagesource.h"
@@ -140,29 +147,36 @@ void calcMedians(
     float &rmed, float &gmed, float &bmed
 )
 {
-    using rtengine::findMinMaxPercentile;
-
-    // Channel vectors to calculate medians
-    std::vector<float> rv, gv, bv;
-
-    const int sz = (x2 - x1) * (y2 - y1);
-    rv.reserve(sz);
-    gv.reserve(sz);
-    bv.reserve(sz);
-
-
-    for (int ii = y1; ii < y2; ii ++) {
-        for (int jj = x1; jj < x2; jj ++) {
-            rv.push_back(input->r(ii, jj));
-            gv.push_back(input->g(ii, jj));
-            bv.push_back(input->b(ii, jj));
-        }
+    if (x1 >= x2 || y1 >= y2) {
+        return;
     }
 
-    // Calculate channel medians of the specified area
-    findMinMaxPercentile(rv.data(), rv.size(), 0.5f, rmed, 0.5f, rmed, true);
-    findMinMaxPercentile(gv.data(), gv.size(), 0.5f, gmed, 0.5f, gmed, true);
-    findMinMaxPercentile(bv.data(), bv.size(), 0.5f, bmed, 0.5f, bmed, true);
+    const std::size_t width = x2 - x1;
+    const std::size_t count = width * (y2 - y1);
+    std::vector<float> scratch;
+
+    const auto median = [&](const auto& plane, float& result) {
+        // Whole planes can be read directly. For crops or padded rows, pack
+        // the same samples in row order, reusing one buffer across channels.
+        const float* samples = plane(y1) + x1;
+        for (int y = y1 + 1; y < y2; ++y) {
+            if (plane(y) != plane(y - 1) + width) {
+                scratch.clear();
+                scratch.reserve(count);
+                for (int row = y1; row < y2; ++row) {
+                    const float* first = plane(row) + x1;
+                    scratch.insert(scratch.end(), first, first + width);
+                }
+                samples = scratch.data();
+                break;
+            }
+        }
+        findMinMaxPercentile(samples, count, 0.5f, result, 0.5f, result, true);
+    };
+
+    median(input->r, rmed);
+    median(input->g, gmed);
+    median(input->b, bmed);
 }
 
 
@@ -221,7 +235,7 @@ void convertColorSpace(Imagefloat* input, const TMatrix &src2xyz, const TMatrix 
  */
 bool doProcess(Imagefloat *input, Imagefloat *output,
                const FilmNegativeParams &params, const ColorManagementParams &icmParams,
-               RGB &refIn, RGB &refOut)
+               RGB &refIn, RGB &refOut, bool multiThread)
 {
     bool refsUpdated = false;
 
@@ -267,6 +281,15 @@ bool doProcess(Imagefloat *input, Imagefloat *output,
     const int rheight = input->getHeight();
     const int rwidth = input->getWidth();
 
+#ifdef _OPENMP
+    // Inversion is row independent, including when input and output alias.
+    // Respect single-threaded thumbnails and avoid nested worker teams.
+    const auto pixels = static_cast<std::size_t>(rwidth) * rheight;
+    const int workers = multiThread && !omp_in_parallel()
+        ? std::max(1, std::min({omp_get_max_threads(), rheight, static_cast<int>(pixels / 65536)}))
+        : 1;
+    #pragma omp parallel for schedule(static) num_threads(workers) if(workers > 1)
+#endif
     for (int i = 0; i < rheight; i++) {
         float *rlinein = input->r(i);
         float *glinein = input->g(i);
@@ -316,7 +339,8 @@ bool rtengine::ImProcFunctions::filmNegativeProcess(
     RGB &refOut = fnp.refOutput;
 
     // If we're opening a profile from an older version, apply the proper multiplier
-    // compensations to make processing backwards compatible.
+    // compensations to make processing backwards compatible. Non-RAW
+    // sources leave getWBMults outputs untouched, so start at unity.
 
     if (fnp.backCompat == FilmNegativeParams::BackCompat::V1) {
         // Calc medians, no border cut, compensate currWB in+out
@@ -324,7 +348,7 @@ bool rtengine::ImProcFunctions::filmNegativeProcess(
         refOut = { MAXVALF / 24.f, MAXVALF / 24.f, MAXVALF / 24.f };
 
         std::array<float, 4> scale_mul = { 1.f, 1.f, 1.f, 1.f };
-        float autoGainComp, rm, gm, bm;
+        float autoGainComp = 1.f, rm = 1.f, gm = 1.f, bm = 1.f;
         imgsrc->getWBMults(currWB, params->raw, scale_mul, autoGainComp, rm, gm, bm);
 
         refOut.r *= rm;
@@ -336,10 +360,10 @@ bool rtengine::ImProcFunctions::filmNegativeProcess(
     } else if (fnp.backCompat == FilmNegativeParams::BackCompat::V2) {
 
         std::array<float, 4> scale_mul = { 1.f, 1.f, 1.f, 1.f };
-        float autoGainComp, rm, gm, bm;
+        float autoGainComp = 1.f, rm = 1.f, gm = 1.f, bm = 1.f;
         imgsrc->getWBMults(currWB, params->raw, scale_mul, autoGainComp, rm, gm, bm);
 
-        float rm2, gm2, bm2;
+        float rm2 = 1.f, gm2 = 1.f, bm2 = 1.f;
         imgsrc->getWBMults(rtengine::ColorTemp(3500., 1., 1., "Custom", currWB.getObserver()), params->raw, scale_mul, autoGainComp, rm2, gm2, bm2);
         float mg = rtengine::max(rm2, gm2, bm2);
         rm2 /= mg;
@@ -378,7 +402,7 @@ bool rtengine::ImProcFunctions::filmNegativeProcess(
     fnp.backCompat = FilmNegativeParams::BackCompat::CURRENT;
 
     // Perform actual inversion. Return true if reference values are computed from medians
-    paramsUpdated |= doProcess(input, output, fnp, this->params->icm, refIn, refOut);
+    paramsUpdated |= doProcess(input, output, fnp, this->params->icm, refIn, refOut, multiThread);
 
     return paramsUpdated;
 
@@ -395,7 +419,7 @@ void rtengine::ImProcFunctions::filmNegativeProcess(rtengine::Imagefloat *input,
 
     RGB refIn = params.refInput, refOut = params.refOutput;
 
-    doProcess(input, output, params, this->params->icm, refIn, refOut);
+    doProcess(input, output, params, this->params->icm, refIn, refOut, multiThread);
 
 }
 

@@ -50,6 +50,7 @@
 #include "filebrowser.h"
 #include "shortcutdigit.h"
 #include "browserwork.h"
+#include "browserbulk.h"
 #include "phototagwidgets.h"
 
 #include "autoedit.h"
@@ -78,6 +79,7 @@
 #include "rtengine/ffmanager.h"
 #include "rtengine/iimage.h"
 #include "rtengine/imagesource.h"
+#include "rtengine/rawpipeline.h"
 #include "rtengine/perspectivecorrection.h"
 #include "rtengine/procparams.h"
 
@@ -121,17 +123,7 @@ void prepareAutoLevelImageSource(
     raw.deadPixelFilter = false;
 
     source->setCurrentFrame(raw.bayersensor.imageNum);
-    float redDehaze = 0.f;
-    float greenDehaze = 0.f;
-    float blueDehaze = 0.f;
-    source->preprocess(
-        raw,
-        params.lensProf,
-        params.coarse,
-        redDehaze,
-        greenDehaze,
-        blueDehaze,
-        false);
+    rtengine::RawPipeline::preprocess(*source, raw, params.lensProf, params.coarse, false);
     double contrastThreshold = 0.0;
     source->demosaic(raw, false, contrastThreshold);
 }
@@ -534,6 +526,70 @@ const std::string& originalFamilyKeyForEntry(FileBrowserEntry* entry)
 }
 
 }
+
+// The menu hover and the click run on separate workers. Share only this
+// popup's latest recipe. A click which wins the race can compute it itself,
+// so it never waits for a cancelled job to start. No GTK thread waits here.
+struct FileBrowser::HoverRecipe {
+    using Params = rtengine::procparams::ProcParams;
+
+    const Glib::ustring filename;
+    const std::string md5;
+    const AutoEditMode mode;
+    const SteepAutoLook look;
+    // Only the single hover worker accesses the contents. A click can
+    // consume this row's finished recipe via call_once, but never touches
+    // the tone cache being populated for a different row.
+    struct ToneCache {
+        std::shared_ptr<const Params> source;
+        std::unique_ptr<SteepAutoPreview> preview;
+    };
+    const std::shared_ptr<ToneCache> tone;
+    std::once_flag once;
+    std::shared_ptr<const Params> source;
+    std::unique_ptr<Params> result;
+    AutoGradeFeatures features;
+
+    HoverRecipe(Thumbnail& photo, AutoEditMode mode, SteepAutoLook look,
+                const std::shared_ptr<HoverRecipe>& previous)
+        : filename(photo.getFileName()), md5(photo.getMD5()), mode(mode), look(look),
+          tone(previous && !md5.empty() && md5 == previous->md5 && filename == previous->filename
+               ? previous->tone : std::make_shared<ToneCache>()) {}
+
+    bool matches(Thumbnail& photo, AutoEditMode requested, const SteepAutoLook& settings) const
+    {
+        return requested == mode && settings == look && filename == photo.getFileName()
+            && !md5.empty() && md5 == photo.getMD5();
+    }
+
+    AutoGradeFeatures resolve(Thumbnail& photo, const Params& input, Params& output, bool hovering = false)
+    {
+        bool computedHere = false;
+        std::call_once(once, [&]() {
+            source = std::make_shared<const Params>(input);
+            result = std::make_unique<Params>();
+            SteepAutoPreview* preview = nullptr;
+            if (hovering && matches(photo, mode, look)) {
+                // sameTone() inside Auto Edit validates the tone controls.
+                // Per-look grading, print verification and framing still run.
+                if (!tone->source || *tone->source != input) {
+                    tone->preview = std::make_unique<SteepAutoPreview>();
+                    tone->source = source;
+                }
+                preview = tone->preview.get();
+            }
+            features = buildSteepAutoEditParamsFeatures(photo, mode, input, *result, look, preview);
+            computedHere = true;
+        });
+        // Keep framing, existing grain and all other source-dependent
+        // choices correct if the photo changed while the popup was open.
+        if (!computedHere && (!features.valid || *source != input)) {
+            return buildSteepAutoEditParamsFeatures(photo, mode, input, output, look);
+        }
+        output = *result;
+        return features;
+    }
+};
 
 FileBrowser::FileBrowser () :
     editExternal(nullptr),
@@ -2491,10 +2547,10 @@ FileBrowser::~FileBrowser ()
     recentTagsPopover_.reset();
     autoEditHoverTrackingConnection_.disconnect();
     cancelAutoEditHoverPreview(nullptr, false);
-    autoEditHoverPool_.reset();
     if (autoEditBatchCancel_) {
         autoEditBatchCancel_->store(true, std::memory_order_release);
     }
+    autoEditHoverPool_.reset();
     autoEditBatchPool_.reset();
     if (autoLevelCancel_) {
         autoLevelCancel_->store(true, std::memory_order_release);
@@ -2651,6 +2707,7 @@ void FileBrowser::showRecentPhotoTags_()
 
 void FileBrowser::rightClicked ()
 {
+    autoEditHoverRecipe_.reset();
     const bool hasRecentTags = !PhotoTags::instance().recentTags().empty();
     {
         MYREADERLOCK(l, entryRW);
@@ -2895,17 +2952,34 @@ void FileBrowser::startAutoEditHoverPreview(Gtk::MenuItem* item)
             const auto generationState = autoEditHoverGeneration_;
             autoEditHoverInFlight_ = true;
 
-            autoEditHoverPool_->push([this, generationState, generation, mode, desired, filename, thumbnail, look = steepAutoLook()]() {
+            const auto held = std::shared_ptr<Thumbnail>(thumbnail, [](Thumbnail* p) { p->decreaseRef(); });
+            autoEditHoverRecipe_ = std::make_shared<HoverRecipe>(*thumbnail, mode, steepAutoLook(), autoEditHoverRecipe_);
+            autoEditHoverPool_->push([this, generationState, generation, mode, desired, filename, held, recipe = autoEditHoverRecipe_]() {
                 if (generationState->load(std::memory_order_acquire) != generation) {
-                    thumbnail->decreaseRef();
                     return;
                 }
 
-                const rtengine::procparams::ProcParams sourceParams = thumbnail->getProcParamsCopy();
+                // Keep the full analysis base through the tile render.
+                // The captured reference outlives this guard on every exit.
+                Thumbnail::BaseHold keepBase(held.get());
                 rtengine::procparams::ProcParams params;
-                buildSteepAutoEditParamsFeatures(*thumbnail, mode, sourceParams, params, look);
+                try {
+                    const auto sourceParams = held->getProcParamsCopy();
+                    if (generationState->load(std::memory_order_acquire) != generation) {
+                        return;
+                    }
+                    recipe->resolve(*held, sourceParams, params, true);
+                } catch (...) {
+                    idle_register.add([this, generationState, generation]() {
+                        if (generationState->load(std::memory_order_acquire) == generation) {
+                            autoEditHoverInFlight_ = false;
+                            autoEditHoverItem_ = nullptr;
+                        }
+                        return false;
+                    });
+                    return;
+                }
                 if (generationState->load(std::memory_order_acquire) != generation) {
-                    thumbnail->decreaseRef();
                     return;
                 }
 
@@ -2937,10 +3011,12 @@ void FileBrowser::startAutoEditHoverPreview(Gtk::MenuItem* item)
                         return false;
                     });
 
+                if (generationState->load(std::memory_order_acquire) != generation) {
+                    return;
+                }
                 double scale = 1.0;
                 const int previewHeight = desired.first.scaleToDevice(desired.second).height;
-                rtengine::IImage8* image = thumbnail->processFullThumbImage(params, previewHeight, scale);
-                thumbnail->decreaseRef();
+                rtengine::IImage8* image = held->processFullThumbImage(params, previewHeight, scale);
 
                 if (!image || generationState->load(std::memory_order_acquire) != generation) {
                     delete image;
@@ -3398,46 +3474,37 @@ std::vector<FileBrowserEntry*> FileBrowser::delEntries (const std::set<Glib::ust
             ensureOriginalFamiliesCurrent_();
         }
 
-        // Remove matching entries from fd in a single pass
-        auto newEnd = std::stable_partition(fd.begin(), fd.end(),
-            [&fnames](ThumbBrowserEntryBase* e) {
-                return fnames.find(e->filename) == fnames.end();
-            });
-
-        for (auto it = newEnd; it != fd.end(); ++it) {
-            ThumbBrowserEntryBase* entry = *it;
-            entry->selected = false;
-
-            auto j = std::find(selected.begin(), selected.end(), entry);
-            if (j != selected.end()) {
-                if (checkFilter(*j)) {
-                    numFiltered--;
+        selectionChanged = steep::browser::detachEntries(fd, selected, lastClicked, anchor, fnames,
+            [&](ThumbBrowserEntryBase* entry) {
+                if (!entry->filtered) {
+                    --numFiltered;
                 }
-                selected.erase(j);
-                selectionChanged = true;
-            }
-
-            if (lastClicked == entry) {
-                lastClicked = nullptr;
-            }
-
-            const std::string entryKey = browserPathKeyForEntry(entry);
-            entryKeys_.erase(entryKey);
-            entriesByKey_.erase(entryKey);
-            if (originalFamiliesCurrent_) {
-                const std::string familyKey = originalFamilyKeyForEntry(static_cast<FileBrowserEntry*>(entry));
-                affectedFamilies.insert(familyKey);
-            }
-            removeOriginalFamilyEntry_(entry);
-            removed.push_back(static_cast<FileBrowserEntry*>(entry));
-        }
-
-        fd.erase(newEnd, fd.end());
+                const std::string entryKey = browserPathKeyForEntry(entry);
+                entryKeys_.erase(entryKey);
+                entriesByKey_.erase(entryKey);
+                if (originalFamiliesCurrent_) {
+                    affectedFamilies.insert(originalFamilyKeyForEntry(static_cast<FileBrowserEntry*>(entry)));
+                }
+                removeOriginalFamilyEntry_(entry);
+                removed.push_back(static_cast<FileBrowserEntry*>(entry));
+            });
         markEntryIndexDirty_();
 
         if (filter.showOriginal) {
             for (const auto& familyKey : affectedFamilies) {
+                const auto family = originalFamilies_.find(familyKey);
+                if (family == originalFamilies_.end()) {
+                    continue;
+                }
+                // Moving the original may unhide its remaining partner.
+                // Adjust the count without rescanning unaffected families.
+                const auto visible = [&]() {
+                    return static_cast<int>(std::count_if(family->second.begin(), family->second.end(),
+                        [](const ThumbBrowserEntryBase* e) { return !e->filtered; }));
+                };
+                const int before = visible();
                 refreshOriginalFamily_(familyKey);
+                numFiltered += visible() - before;
             }
         }
     }
@@ -3453,6 +3520,7 @@ std::vector<FileBrowserEntry*> FileBrowser::delEntries (const std::set<Glib::ust
 
 void FileBrowser::close ()
 {
+    autoEditHoverRecipe_.reset();
     ++session_id_;
     clearVisibleEntries_();
     clearDrawableEntries_();
@@ -3903,6 +3971,10 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
              : m == autoGrade
               ? AutoEditMode::Grade
               : AutoEditMode::Neutral;
+        // Only the worker's private list is reordered. The batch
+        // coordinator rebuilds one history session from the original
+        // selection. Equal-priority items stay in selection order.
+        steep::browser::visibleFirst(mselected, visibleEntries_);
         state->thumbnails.reserve(mselected.size());
         for (auto* entry : mselected) {
             entry->thumbnail->increaseRef();
@@ -3955,7 +4027,7 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
         // work off GTK's thread, then apply each completed recipe on GTK's
         // thread so listeners and thumbnail drawing remain correctly owned.
         autoEditBatchCancel_ = state->cancel;
-        autoEditBatchPool_->push([this, state, finishBatch]() {
+        autoEditBatchPool_->push([this, state, finishBatch, hover = std::move(autoEditHoverRecipe_)]() {
             // Background work: the editor and the thumbnail updater come first.
             ScopedLowThreadPriority lowPriority;
 
@@ -3972,7 +4044,10 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
 
                 try {
                     const rtengine::procparams::ProcParams sourceParams = thm->getProcParamsCopy();
-                    features = buildSteepAutoEditParamsFeatures(*thm, state->mode, sourceParams, pp, state->look);
+                    if (state->cancel->load(std::memory_order_acquire)) break;
+                    features = hover && hover->matches(*thm, state->mode, state->look)
+                        ? hover->resolve(*thm, sourceParams, pp)
+                        : buildSteepAutoEditParamsFeatures(*thm, state->mode, sourceParams, pp, state->look);
                 } catch (const std::exception& exception) {
                     succeeded = false;
                     error = exception.what();
@@ -3983,7 +4058,9 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
                     pp = thm->getProcParamsCopy();
                 }
 
+                if (state->cancel->load(std::memory_order_acquire)) return;
                 idle_register.add([this, state, finishBatch, thm, features, pp = std::move(pp), succeeded, error = std::move(error)]() mutable -> bool {
+                    if (state->cancel->load(std::memory_order_acquire)) return false;
                     if (!succeeded) {
                         fileBrowserPerfLog(
                             "[autoEditBatch] failed mode=%s error=%s file=%s\n",
@@ -4038,6 +4115,7 @@ void FileBrowser::menuItemActivated (Gtk::MenuItem* m)
                 });
             }
 
+            if (state->cancel->load(std::memory_order_acquire)) return;
             state->analysisFinished.store(true, std::memory_order_release);
             idle_register.add([finishBatch]() -> bool {
                 (*finishBatch)();
@@ -4992,6 +5070,51 @@ bool FileBrowser::checkFilter (ThumbBrowserEntryBase* entryb) const   // true ->
 
 namespace
 {
+// Existing profiles take the metadata-only path in createProcParamsForUpdate.
+// A first flag can install defaults or invoke the custom profile builder.
+class FlagBatch
+{
+public:
+    FlagBatch(BatchPParamsChangeListener* listener, const std::vector<FileBrowserEntry*>& entries)
+    {
+        if (listener && std::any_of(entries.begin(), entries.end(), [](const FileBrowserEntry* entry) {
+                return !entry->thumbnail->hasProcParams();
+            })) {
+            listener_ = listener;
+            deferred_.reserve(entries.size());
+            listener_->beginBatchPParamsChange(entries.size());
+        }
+    }
+
+    void persist(Thumbnail* thm)
+    {
+        if (!listener_) {
+            queueThumbnailParamsFlush(thm);
+            return;
+        }
+        // A filter may change the selection before the batch panel reads
+        // the new defaults. Keep the thumbnail alive across those callbacks.
+        thm->increaseRef();
+        deferred_.emplace_back(thm, [](Thumbnail* held) { held->decreaseRef(); });
+    }
+
+    void finish()
+    {
+        if (listener_) {
+            // Initialisation reads the selected params. Posting writes first
+            // would make GTK wait for the disk under the same thumbnail lock.
+            listener_->endBatchPParamsChange();
+            for (const auto& thm : deferred_) {
+                queueThumbnailParamsFlush(thm.get());
+            }
+        }
+    }
+
+private:
+    BatchPParamsChangeListener* listener_ = nullptr;
+    std::vector<std::unique_ptr<Thumbnail, void(*)(Thumbnail*)>> deferred_;
+};
+
 // Tell the folder tree which folders' rating / flag / label summaries changed.
 void notifyFolderFlags(const std::vector<FileBrowserEntry*>& tbe)
 {
@@ -5007,26 +5130,53 @@ void notifyFolderFlags(const std::vector<FileBrowserEntry*>& tbe)
 }
 }
 
+void FileBrowser::refreshAfterFlagChange_(const std::vector<FileBrowserEntry*>& entries)
+{
+    const auto sort = App::get().options().sortMethod;
+    bool relayout = filter.showOriginal || folderGrouping() || layoutPaused_() || redrawPending_
+        || relayoutConn_.connected() || sort == Options::SORT_BY_RANK || sort == Options::SORT_BY_LABEL;
+    if (!relayout) {
+        MyMutex::MyLock lock(pendingMutex_);
+        relayout = !pendingInserts_.empty();
+    }
+    if (!relayout) {
+        MYREADERLOCK(l, entryRW);
+        for (auto* entry : entries) {
+            const bool passes = filterPassThrough_ || checkFilter(entry);
+            if (passes != !entry->filtered) {
+                relayout = true;
+                break;
+            }
+        }
+    }
+
+    if (relayout) {
+        applyFilter(filter);
+        return;
+    }
+
+    // No visibility or order change. Keep the grid, scroll position, counts
+    // and selection intact and repaint the overlays without walking the folder.
+    tbl->filterApplied();
+    queue_draw();
+}
+
 void FileBrowser::toTrashRequested (std::vector<FileBrowserEntry*> tbe)
 {
 
     for (size_t i = 0; i < tbe.size(); i++) {
-        // try to load the last saved parameters from the cache or from the paramfile file
-        tbe[i]->thumbnail->createProcParamsForUpdate(false, false, true);  // this can execute customprofilebuilder to generate param file in "flagging" mode
-
-        // no need to notify listeners as item goes to trash, likely to be deleted
-
         if (tbe[i]->thumbnail->getTrashed()) {
             continue;
         }
 
+        tbe[i]->thumbnail->createProcParamsForUpdate(false, false, true, false);
         tbe[i]->thumbnail->setTrashed (true);
 
         if (tbe[i]->getThumbButtonSet()) {
             tbe[i]->getThumbButtonSet()->setRank (tbe[i]->thumbnail->getRank());
             tbe[i]->getThumbButtonSet()->setColorLabel (tbe[i]->thumbnail->getColorLabel());
-            tbe[i]->thumbnail->updateCache (); // needed to save the colorlabel to disk in the procparam file(s) and the cache image data file
         }
+        queueThumbnailPersist(tbe[i]->thumbnail);
     }
 
     trash_changed().emit();
@@ -5049,8 +5199,8 @@ void FileBrowser::fromTrashRequested (std::vector<FileBrowserEntry*> tbe)
         if (tbe[i]->getThumbButtonSet()) {
             tbe[i]->getThumbButtonSet()->setRank (tbe[i]->thumbnail->getRank());
             tbe[i]->getThumbButtonSet()->setColorLabel (tbe[i]->thumbnail->getColorLabel());
-            tbe[i]->thumbnail->updateCache (); // needed to save the colorlabel to disk in the procparam file(s) and the cache image data file
         }
+        queueThumbnailPersist(tbe[i]->thumbnail);
     }
 
     trash_changed().emit();
@@ -5114,8 +5264,8 @@ void FileBrowser::requestRotateSelected (int degrees)
     }
 
     for (auto* entry : mselected) {
-        entry->thumbnail->createProcParamsForUpdate(false, false, true);
-        rtengine::procparams::ProcParams pp = entry->thumbnail->getProcParams();
+        entry->thumbnail->createProcParamsForUpdate(false, false, true, false);
+        rtengine::procparams::ProcParams pp = entry->thumbnail->getProcParamsCopy();
         pp.coarse.rotate = ((pp.coarse.rotate + degrees) % 360 + 360) % 360;
         entry->thumbnail->setProcParams(pp, nullptr, FILEBROWSER, false);
         queueThumbnailPersist(entry->thumbnail);
@@ -5141,15 +5291,13 @@ void FileBrowser::queueThumbnailPersist (Thumbnail* thm)
 void FileBrowser::rankingRequested (std::vector<FileBrowserEntry*> tbe, int rank)
 {
 
-    if (!tbe.empty() && bppcl) {
-        bppcl->beginBatchPParamsChange(tbe.size());
-    }
+    FlagBatch batch(bppcl, tbe);
 
     for (size_t i = 0; i < tbe.size(); i++) {
 
         // try to load the last saved parameters from the cache or from the paramfile file
         bool paramsMayHaveChanged = false;
-        tbe[i]->thumbnail->createProcParamsForUpdate(false, false, true, true, &paramsMayHaveChanged);  // this can execute customprofilebuilder to generate param file in "flagging" mode
+        tbe[i]->thumbnail->createProcParamsForUpdate(false, false, true, false, &paramsMayHaveChanged);  // this can execute customprofilebuilder to generate param file in "flagging" mode
 
         // Only when a custom profile builder actually rewrote the params.
         // Notifying unconditionally dropped the rendered preview and forced
@@ -5160,9 +5308,8 @@ void FileBrowser::rankingRequested (std::vector<FileBrowserEntry*> tbe, int rank
         }
 
         tbe[i]->thumbnail->setRank (rank);
-        // Persistence is deferred to idle chunks: the rank applies (and
-        // renders) instantly even for large selections.
-        queueThumbnailPersist (tbe[i]->thumbnail);
+        // The serial writer saves the profile and rank together.
+        batch.persist(tbe[i]->thumbnail);
 
         auto* thumbButtonSet = rank > 0 ? tbe[i]->ensureThumbButtonSet(this) : tbe[i]->getThumbButtonSet();
         if (thumbButtonSet) {
@@ -5173,25 +5320,21 @@ void FileBrowser::rankingRequested (std::vector<FileBrowserEntry*> tbe, int rank
         tbe[i]->startRatingAnimation();
     }
 
-    applyFilter (filter);
+    refreshAfterFlagChange_(tbe);
     notifyFolderFlags(tbe);
 
-    if (!tbe.empty() && bppcl) {
-        bppcl->endBatchPParamsChange();
-    }
+    batch.finish();
 }
 
 void FileBrowser::colorlabelRequested (std::vector<FileBrowserEntry*> tbe, int colorlabel)
 {
 
-    if (!tbe.empty() && bppcl) {
-        bppcl->beginBatchPParamsChange(tbe.size());
-    }
+    FlagBatch batch(bppcl, tbe);
 
     for (size_t i = 0; i < tbe.size(); i++) {
         // try to load the last saved parameters from the cache or from the paramfile file
         bool paramsMayHaveChanged = false;
-        tbe[i]->thumbnail->createProcParamsForUpdate(false, false, true, true, &paramsMayHaveChanged);  // this can execute customprofilebuilder to generate param file in "flagging" mode
+        tbe[i]->thumbnail->createProcParamsForUpdate(false, false, true, false, &paramsMayHaveChanged);  // this can execute customprofilebuilder to generate param file in "flagging" mode
 
         // See rankRequested: a colour label changes no pixels, so only a
         // profile builder that really rewrote the params justifies the
@@ -5201,7 +5344,7 @@ void FileBrowser::colorlabelRequested (std::vector<FileBrowserEntry*> tbe, int c
         }
 
         tbe[i]->thumbnail->setColorLabel (colorlabel);
-        queueThumbnailPersist (tbe[i]->thumbnail);
+        batch.persist(tbe[i]->thumbnail);
         auto* thumbButtonSet = colorlabel > 0 ? tbe[i]->ensureThumbButtonSet(this) : tbe[i]->getThumbButtonSet();
         if (thumbButtonSet) {
             thumbButtonSet->setColorLabel (tbe[i]->thumbnail->getColorLabel());
@@ -5211,12 +5354,10 @@ void FileBrowser::colorlabelRequested (std::vector<FileBrowserEntry*> tbe, int c
         tbe[i]->startColorLabelAnimation();
     }
 
-    applyFilter (filter);
+    refreshAfterFlagChange_(tbe);
     notifyFolderFlags(tbe);
 
-    if (!tbe.empty() && bppcl) {
-        bppcl->endBatchPParamsChange();
-    }
+    batch.finish();
 }
 
 void FileBrowser::requestRanking(int rank)
@@ -5649,33 +5790,29 @@ void FileBrowser::showAutoCullResults()
 
 void FileBrowser::pickRequested (std::vector<FileBrowserEntry*> tbe, int pick)
 {
-    if (!tbe.empty() && bppcl) {
-        bppcl->beginBatchPParamsChange(tbe.size());
-    }
+    FlagBatch batch(bppcl, tbe);
 
     for (size_t i = 0; i < tbe.size(); i++) {
         // A pick flag changes no pixels: notifying unconditionally dropped
         // the rendered preview and forced a re-render, which is why the
         // thumbnail vanished for a moment on every flag/unflag.
         bool paramsMayHaveChanged = false;
-        tbe[i]->thumbnail->createProcParamsForUpdate(false, false, true, true, &paramsMayHaveChanged);
+        tbe[i]->thumbnail->createProcParamsForUpdate(false, false, true, false, &paramsMayHaveChanged);
 
         if (paramsMayHaveChanged) {
             tbe[i]->thumbnail->notifylisterners_procParamsChanged(FILEBROWSER);
         }
 
         tbe[i]->thumbnail->setPick (pick);
-        queueThumbnailPersist (tbe[i]->thumbnail);
+        batch.persist(tbe[i]->thumbnail);
         tbe[i]->startPickAnimation();
     }
 
     if (pick != -1 && !autoCullUndo_.empty()) discardChangedCullDecisions();
-    applyFilter (filter);
+    refreshAfterFlagChange_(tbe);
     notifyFolderFlags(tbe);
 
-    if (!tbe.empty() && bppcl) {
-        bppcl->endBatchPParamsChange();
-    }
+    batch.finish();
 }
 
 void FileBrowser::requestPick(int pick)

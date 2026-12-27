@@ -29,6 +29,7 @@
 #include <gtkmm.h>
 
 #include "albumbrowser.h"
+#include "browserwork.h"
 #include "exportpanel.h"
 #include "filecatalog.h"
 #include "fileselectionlistener.h"
@@ -208,8 +209,14 @@ private:
     unsigned recentDirectionalSelectionRunLength_;
     bool recentDirectionalSelectionWasRaw_;
     unsigned recentDirectionalRawSelectionRunLength_;
+    steep::browser::RawSelectionBurst rawSelectionBurst_;
 
 public:
+    bool scrubbingRaw() const
+    {
+        return rawSelectionBurst_.active(std::chrono::steady_clock::now());
+    }
+
     void preloadAdjacent(
         const Glib::ustring& fname,
         eRTNav preferredDirection = NAV_NONE,

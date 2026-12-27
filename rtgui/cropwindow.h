@@ -29,6 +29,7 @@
 #include "editcoordsys.h"
 #include "editenums.h"
 #include "hidpi.h"
+#include "previewregions.h"
 #include "widgets/basic/lwbutton.h"
 #include "widgets/basic/lwbuttonset.h"
 
@@ -143,14 +144,16 @@ class CropWindow final : public LWButtonListener, public CropDisplayHandler, pub
     bool observedFrameVisible      () const;
     /// Visible part of the image, in logical widget coordinates.
     bool visibleImageRect          (double& x, double& y, double& w, double& h);
-    /// Paints a sharp frame rendered for another position/zoom where it
-    /// belongs now. Returns false when the frame can't be placed (none, or
-    /// the image geometry changed); *covers says whether it fills the whole
-    /// visible image. dryRun answers both without painting.
+    struct FrameCoverage {
+        bool full = false;
+        steep::preview::CoveredPixels pixels;
+    };
+    /// Paint a retained frame at its current position or, with a coverage
+    /// argument, just measure its overlap. False if it cannot be placed.
     bool drawShiftedFrame          (const Cairo::RefPtr<Cairo::Context>& cr,
                                     const Glib::RefPtr<Gdk::Pixbuf>& frame,
                                     const CropHandler::FrameGeometry& geometry,
-                                    bool* covers = nullptr, bool dryRun = false);
+                                    FrameCoverage* coverage = nullptr);
     void refreshEditObjectAt       (int x, int y);
     void changeZoom                (int zoom, bool notify = true, int centerx = -1, int centery = -1, bool needsRedraw = true);
     void updateHoveredPicker       (rtengine::Coord *imgPos = nullptr);
@@ -182,9 +185,10 @@ public:
     // (main window only; empty when that expose painted anything fancier).
     // ImageArea cross-fades from it when the photo changes.
     struct PaintedFrame {
-        Glib::RefPtr<Gdk::Pixbuf> pixbuf;
+        Cairo::RefPtr<Cairo::ImageSurface> surface;
         double x = 0.0, y = 0.0, w = 0.0, h = 0.0;   // logical px in the image area widget
         int deviceScale = 1;
+        int viewportWidth = 0, viewportHeight = 0;
     };
     PaintedFrame takeLastPaintedFrame ()
     {

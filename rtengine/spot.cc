@@ -30,6 +30,8 @@
 #include <glib/gstdio.h>
 #include "rt_math.h"
 #include "repairmath.h"
+#include "repaircolor.h"
+#include "repairblend.h"
 #include "repairtexture.h"
 #include "memguard.h"
 #include "gauss.h"
@@ -2560,20 +2562,6 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
 
     // Run the model in linear sRGB, not camera primaries (greenish fills).
     std::vector<float> mappedR, mappedG, mappedB;
-    const auto transformPlanes = [w, h](cmsHTRANSFORM transform, std::vector<float>& r, std::vector<float>& g, std::vector<float>& b) {
-        Imagefloat image(w, h);
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-                const size_t i = size_t(y) * w + x;
-                image.r(y, x) = r[i] / 65535.f; image.g(y, x) = g[i] / 65535.f; image.b(y, x) = b[i] / 65535.f;
-            }
-        image.ExecCMSTransform(transform);
-        for (int y = 0; y < h; ++y)
-            for (int x = 0; x < w; ++x) {
-                const size_t i = size_t(y) * w + x;
-                r[i] = image.r(y, x) * 65535.f; g[i] = image.g(y, x) * 65535.f; b[i] = image.b(y, x) * 65535.f;
-            }
-    };
     if (!texture.valid && colorMapped) {
         mappedR.resize(pixels);
         mappedG.resize(pixels);
@@ -2586,8 +2574,13 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
         }
     }
     if (!texture.valid && profile.forward) {
-        mappedR = inR; mappedG = inG; mappedB = inB;
-        transformPlanes(profile.forward, mappedR, mappedG, mappedB);
+        mappedR.resize(pixels);
+        mappedG.resize(pixels);
+        mappedB.resize(pixels);
+        if (!repaircolor::transform(profile.forward, w, h, inR.data(), inG.data(), inB.data(),
+                                    mappedR.data(), mappedG.data(), mappedB.data())) {
+            return nullptr;
+        }
     }
     const std::vector<float>& srcR = colorMapped || profile.forward ? mappedR : inR;
     const std::vector<float>& srcG = colorMapped || profile.forward ? mappedG : inG;
@@ -2684,7 +2677,11 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
         }
     }
 
-    if (!texture.valid && profile.inverse) transformPlanes(profile.inverse, fillR, fillG, fillB);
+    if (!texture.valid && profile.inverse
+            && !repaircolor::transform(profile.inverse, w, h, fillR.data(), fillG.data(), fillB.data(),
+                                       fillR.data(), fillG.data(), fillB.data())) {
+        return nullptr;
+    }
 
     // Grain matching at full resolution — it then downsamples into every
     // view exactly the way the surrounding real grain does.
@@ -2731,7 +2728,6 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
     patch->fullH = fh;
     if (entry.repairVersion >= 2) {
         if (job) job->setStage(SmartRepairStage::Blending);
-        Imagefloat original(w, h), repaired(w, h);
         for (int y = 0; y < h; ++y) {
             for (int x = 0; x < w; ++x) {
                 const size_t i = size_t(y) * w + x;
@@ -2739,27 +2735,18 @@ std::shared_ptr<const AIPatch> getOrComputeAIPatch(
                     && object->protectedCells[size_t(std::min(object->h-1,(by0+y)/object->skip))*object->w
                         + std::min(object->w-1,(bx0+x)/object->skip)];
                 const float m = keep ? 0.f : mask[i] * LIM01(entry.opacity);
-                original.r(y, x) = inR[i]; original.g(y, x) = inG[i]; original.b(y, x) = inB[i];
                 fillR[i] = m * (fillR[i] - inR[i]);
                 fillG[i] = m * (fillG[i] - inG[i]);
                 fillB[i] = m * (fillB[i] - inB[i]);
-                repaired.r(y, x) = inR[i] + fillR[i];
-                repaired.g(y, x) = inG[i] + fillG[i];
-                repaired.b(y, x) = inB[i] + fillB[i];
             }
         }
-        // Transform the original and composite, not a color-space delta:
-        // input profiles may contain nonlinear tables.
-        imgsrc->convertColorSpace(&original, params->icm, currWB);
-        imgsrc->convertColorSpace(&repaired, params->icm, currWB);
         patch->workR.resize(pixels); patch->workG.resize(pixels); patch->workB.resize(pixels);
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                const size_t i = size_t(y) * w + x;
-                patch->workR[i] = repaired.r(y, x) - original.r(y, x);
-                patch->workG[i] = repaired.g(y, x) - original.g(y, x);
-                patch->workB[i] = repaired.b(y, x) - original.b(y, x);
-            }
+        const bool pointwise = dynamic_cast<StdImageSource*>(imgsrc) != nullptr;
+        if (!repaircolor::workingDelta(w, h, pointwise,
+                {inR.data(), inG.data(), inB.data()}, {fillR.data(), fillG.data(), fillB.data()},
+                {patch->workR.data(), patch->workG.data(), patch->workB.data()},
+                [&](Imagefloat& image) { imgsrc->convertColorSpace(&image, params->icm, currWB); })) {
+            return nullptr;
         }
         patch->delta = true;
         mask.clear();

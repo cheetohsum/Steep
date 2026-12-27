@@ -110,6 +110,7 @@ void BatchToolPanelCoordinator::closeSession (bool save)
         }
     }
 
+    somethingChanged = false;
     for (size_t i = 0; i < paramcListeners.size(); i++) {
         paramcListeners[i]->clearParamChanges ();
     }
@@ -123,7 +124,7 @@ void BatchToolPanelCoordinator::initSession ()
     initialPP.resize (selected.size());
 
     for (size_t i = 0; i < selected.size(); i++) {
-        initialPP[i] = selected[i]->getProcParams ();
+        initialPP[i] = selected[i]->getProcParamsCopy ();
         selected[i]->applyAutoExp (initialPP[i]);
         selected[i]->addThumbnailListener (this);
     }
@@ -147,7 +148,7 @@ void BatchToolPanelCoordinator::initSession ()
     if (!selected.empty()) {
 
         // The first selected image (in the thumbnail list, not the click list) is used to populate the EditorPanel and set the default values
-        pparams = selected[0]->getProcParams ();
+        pparams = selected[0]->getProcParamsCopy ();
 
         coarse->initBatchBehavior ();
 
@@ -714,8 +715,12 @@ void BatchToolPanelCoordinator::beginBatchPParamsChange (int numberOfEntries)
 void BatchToolPanelCoordinator::endBatchPParamsChange()
 {
     //printf("BatchToolPanelCoordinator::endBatchPParamsChange  /  Nouvelle session!\n");
-    closeSession (false);
-    initSession ();
+    // A filter can change selection during the batch. In that case the old
+    // session is already closed and the idle will initialise the new one once.
+    if (!initSessionConn_.connected()) {
+        closeSession (false);
+        initSession ();
+    }
     blockedUpdate = false;
     parent->set_sensitive (true);
 }

@@ -196,6 +196,9 @@ protected:
 
     void arrangeFiles (ThumbBrowserEntryBase* entry = nullptr, bool filterStateCurrent = false);
     void zoomChanged (bool zoomIn);
+    // GTK thread, entryRW held for reading. Indices bound the visible
+    // range in drawableEntries_ and are inclusive when nonempty.
+    virtual void updateViewportPreviews_(std::size_t, std::size_t) {}
     virtual void entriesOrderChanged_() {}
     virtual void entriesInserted_(const std::vector<ThumbBrowserEntryBase*>& entries) {}
 

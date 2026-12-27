@@ -40,10 +40,20 @@
     along with darktable.  If not, see <http://www.gnu.org/licenses/>.
 */
 
+#include <atomic>
 #include <cstring>
 #include "imagefloat.h"
 #include "improcfun.h"
 #include "graincharacter.h"
+#include "grainpreview.h"
+#include "labimage.h"
+#include "procparams.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#include "edittrace.h"
+#include <chrono>
+#include <cstdlib>
 #include "rt_math.h"
 #include <cstdint>
 #include <deque>
@@ -480,6 +490,9 @@ void splat(float* out, int W, int y0, int rows, const Lattice& lattice, double s
     const int32_t gx0 = int32_t(std::floor((ox - reach) / cell));
     const int32_t gx1 = int32_t(std::floor((ox + W * s + reach) / cell));
 
+    // At fit zoom most lattices touch only the two nearest pixel centres
+    // per axis. The exact radial test below still decides every contribution.
+    const bool compact = reach < s;
     for (int32_t gy = gy0; gy <= gy1; ++gy) {
         for (int32_t gx = gx0; gx <= gx1; ++gx) {
             for (uint32_t k = 0; k < GRAINS_PER_CELL; ++k) {
@@ -497,12 +510,22 @@ void splat(float* out, int W, int y0, int rows, const Lattice& lattice, double s
                 const float t = u3 * 2.f - 1.f;
                 const float amp = float(lattice.amp) * (t + .35f * t * std::fabs(t));
                 const double r2 = rad * rad + widen;
-                const double rr = std::sqrt(r2);
                 const float keep = float(rad * rad / r2);   // integral preserved when widened
-                const int i0 = std::max(0, int(std::ceil((px - rr - ox) / s - .5)));
-                const int i1 = std::min(W - 1, int(std::floor((px + rr - ox) / s - .5)));
-                const int j0 = std::max(y0, int(std::ceil((py - rr - oy) / s - .5)));
-                const int j1 = std::min(y0 + rows - 1, int(std::floor((py + rr - oy) / s - .5)));
+                int i0, i1, j0, j1;
+                if (compact) {
+                    const int x = int(std::floor((px - ox) / s - .5));
+                    const int y = int(std::floor((py - oy) / s - .5));
+                    i0 = std::max(0, x);
+                    i1 = std::min(W - 1, x + 1);
+                    j0 = std::max(y0, y);
+                    j1 = std::min(y0 + rows - 1, y + 1);
+                } else {
+                    const double rr = std::sqrt(r2);
+                    i0 = std::max(0, int(std::ceil((px - rr - ox) / s - .5)));
+                    i1 = std::min(W - 1, int(std::floor((px + rr - ox) / s - .5)));
+                    j0 = std::max(y0, int(std::ceil((py - rr - oy) / s - .5)));
+                    j1 = std::min(y0 + rows - 1, int(std::floor((py + rr - oy) / s - .5)));
+                }
                 if (i0 > i1 || j0 > j1) continue;
                 const float inv = float(1. / r2);
                 for (int j = j0; j <= j1; ++j) {
@@ -570,13 +593,24 @@ struct FieldKey {
     }
 };
 
+// Per-pixel terms before multiplying by strength. Only lightness enters
+// these terms. Colour conversion still reads the current a and b every time.
+struct GrainTerms {
+    float lightness, factor, noise[3];
+};
+
 struct GrainField {
     FieldKey key;
+    std::mutex termsMutex;
+    std::unique_ptr<GrainTerms[]> terms;
+    int style = -1;
+    float peak = 0.f, clumping = 0.f, independence = 0.f;
+    bool valid = false;
     std::vector<float> data;   // `fields` planes of width x height
 };
 
 std::mutex fieldCacheMutex;
-std::deque<std::shared_ptr<const GrainField>> fieldCache;
+std::deque<std::shared_ptr<GrainField>> fieldCache;
 
 bool fieldCacheable(int width, int height, int fields)
 {
@@ -586,7 +620,7 @@ bool fieldCacheable(int width, int height, int fields)
 
 // The planes exactly as the banded loop draws them (same bands, so every
 // pixel sums its blobs in the same order: bit-identical).
-std::shared_ptr<const GrainField> grainField(const FieldKey& key, bool multiThread)
+std::shared_ptr<GrainField> grainField(const FieldKey& key, bool multiThread)
 {
     {
         std::lock_guard<std::mutex> lock(fieldCacheMutex);
@@ -747,13 +781,14 @@ void ImProcFunctions::filmGrainV2(Imagefloat *lab, int isogr, int strengr, int s
                     isogr, strengr, scalegr, colorgr, originX, originY, oscale, fullW, fullH, character);
 }
 
-void ImProcFunctions::filmGrainPlanes(float **planeL, float **planeA, float **planeB, int W, int H, bool chroma,
-                                      int isogr, int strengr, int scalegr, int colorgr,
-                                      int originX, int originY, double oscale, int fullW, int fullH,
-                                      const GrainCharacter &character)
+static bool renderGrainPlanes(float **planeL, float **planeA, float **planeB, int W, int H, bool chroma,
+                              int isogr, int strengr, int scalegr, int colorgr,
+                              int originX, int originY, double oscale, int fullW, int fullH,
+                              const GrainCharacter& character, bool multiThread, bool keepTerms,
+                              const std::function<bool()>& superseded)
 {
     using namespace grainv3;
-    if (W <= 0 || H <= 0 || strengr <= 0) return;
+    if (W <= 0 || H <= 0 || strengr <= 0) return true;
     const double s = std::max(oscale, 1.);
     const double wd = std::max(1, std::min(fullW, fullH));
 
@@ -798,7 +833,7 @@ void ImProcFunctions::filmGrainPlanes(float **planeL, float **planeA, float **pl
                 }
             }
         }
-        return;
+        return true;
     }
 
     const double cell = std::max(.75, micrometres * shape.size * wd / 24000.);
@@ -841,7 +876,10 @@ void ImProcFunctions::filmGrainPlanes(float **planeL, float **planeA, float **pl
     const int bands = (H + BAND - 1) / BAND;
     const int fields = colour ? 7 : 4;
 
-    std::shared_ptr<const GrainField> cached;
+    const bool trace = edittrace::enabled();
+    using Clock = std::chrono::steady_clock;
+    const auto start = trace ? Clock::now() : Clock::time_point{};
+    std::shared_ptr<GrainField> cached;
     if (fieldCacheable(W, H, fields)) {
         FieldKey key;
         key.width = W;
@@ -856,10 +894,35 @@ void ImProcFunctions::filmGrainPlanes(float **planeL, float **planeA, float **pl
         }
         cached = grainField(key, multiThread);
     }
+    const auto built = trace ? Clock::now() : Clock::time_point{};
     const size_t fieldPlane = size_t(W) * H;
+    // Never wait behind another renderer or retain full-resolution terms.
+    // Limit to 32 MiB per preview in the existing two-entry field cache.
+    std::unique_lock<std::mutex> lease;
+    GrainTerms* terms = nullptr;
+    bool reuse = false;
+    if (keepTerms && cached && s > 1. && fieldPlane * sizeof(GrainTerms) <= 32 * 1024 * 1024
+            && !std::getenv("STEEP_NO_GRAIN_TERMS")) {
+        lease = std::unique_lock<std::mutex>(cached->termsMutex, std::try_to_lock);
+        if (lease) {
+            if (!cached->terms) {
+                cached->terms.reset(new (std::nothrow) GrainTerms[fieldPlane]);
+            }
+            terms = cached->terms.get();
+            reuse = terms && cached->valid && cached->peak == peak && cached->clumping == clumping
+                && cached->style == character.style && cached->independence == independence;
+            cached->valid = false;
+            cached->peak = peak;
+            cached->clumping = clumping;
+            cached->style = character.style;
+            cached->independence = independence;
+        }
+    }
 
+    std::atomic<bool> cancelled{false};
+    size_t hits = 0;
 #ifdef _OPENMP
-#   pragma omp parallel if (multiThread)
+#   pragma omp parallel if (multiThread) reduction(+:hits)
 #endif
     {
         std::vector<float> buffer(cached ? 0 : size_t(fields) * BAND * W);
@@ -867,6 +930,17 @@ void ImProcFunctions::filmGrainPlanes(float **planeL, float **planeA, float **pl
 #       pragma omp for schedule(dynamic)
 #endif
         for (int band = 0; band < bands; ++band) {
+            // Only the calling thread may inspect the coordinator. Other
+            // workers read its decision at the same band boundaries.
+            if (superseded) {
+#ifdef _OPENMP
+                if (omp_get_thread_num() == 0)
+#endif
+                {
+                    if (superseded()) cancelled.store(true, std::memory_order_relaxed);
+                }
+                if (cancelled.load(std::memory_order_relaxed)) continue;
+            }
             const int y0 = band * BAND, rows = std::min(BAND, H - y0);
             const float* fieldCrystal;
             const float* fieldFine;
@@ -918,59 +992,112 @@ void ImProcFunctions::filmGrainPlanes(float **planeL, float **planeA, float **pl
                 const size_t row = size_t(j - y0) * W;
                 for (int i = 0; i < W; ++i) {
                     const float L = lab_L[j][i];
-                    const float lstar = LIM(L / 32768.f, 0.f, 1.2f);
-                    const float tone = std::min(lstar, 1.f);
-                    const float g = (shape.toneFloor + (1.f - shape.toneFloor) * granularity(lstar, peak)) * sigma;
+                    auto* item = terms ? &terms[size_t(j) * W + i] : nullptr;
+                    GrainTerms local{};
+                    if (!item) {
+                        item = &local;
+                    }
+                    if (!reuse || std::memcmp(&item->lightness, &L, sizeof(float)) != 0) {
+                        item->lightness = L;
+                        const float lstar = LIM(L / 32768.f, 0.f, 1.2f);
+                        const float tone = std::min(lstar, 1.f);
+                        item->factor = shape.toneFloor + (1.f - shape.toneFloor) * granularity(lstar, peak);
 
-                    // Coarse and gathered in the shadows, fine in the highlights.
-                    const float wCrystal = (.75f + .7f * tone) * shape.crystal;
-                    const float wClump = clumping * (.6f - .3f * tone) * shape.clump;
-                    const float wGather = (.08f + .25f * clumping) * (1.2f - .4f * tone) * shape.gather;
-                    const float wMottle = .08f * (1.3f - .6f * tone);
-                    const float c = fieldClump[row + i];
-                    const float gather = std::max(shape.gatherFloor, 1.f + wGather * c);
-                    const float texture = (wCrystal * fieldCrystal[row + i] + fieldFine[row + i])
-                                          / std::sqrt(1.f + wCrystal * wCrystal);
-                    const float norm = 1.f / std::sqrt(1.f + wGather * wGather + wClump * wClump + wMottle * wMottle);
-                    float n = (texture * gather + wClump * c + wMottle * fieldMottle[row + i]) * norm;
-                    // Lone light grains in the shadows, dark gaps in the highlights.
-                    const float skew = (.055f * (1.f - 2.f * tone) - .02f) * shape.skew;
+                        // Coarse and gathered in the shadows, fine in the highlights.
+                        const float wCrystal = (.75f + .7f * tone) * shape.crystal;
+                        const float wClump = clumping * (.6f - .3f * tone) * shape.clump;
+                        const float wGather = (.08f + .25f * clumping) * (1.2f - .4f * tone) * shape.gather;
+                        const float wMottle = .08f * (1.3f - .6f * tone);
+                        const float c = fieldClump[row + i];
+                        const float gather = std::max(shape.gatherFloor, 1.f + wGather * c);
+                        const float texture = (wCrystal * fieldCrystal[row + i] + fieldFine[row + i])
+                                              / std::sqrt(1.f + wCrystal * wCrystal);
+                        const float norm = 1.f / std::sqrt(1.f + wGather * wGather + wClump * wClump + wMottle * wMottle);
+                        float n = (texture * gather + wClump * c + wMottle * fieldMottle[row + i]) * norm;
+                        // Lone light grains in the shadows, dark gaps in the highlights.
+                        const float skew = (.055f * (1.f - 2.f * tone) - .02f) * shape.skew;
 
-                    if (character.style == GRAIN_RETICULATED) {
-                        // Gelatin that has wrinkled: plates of even density
-                        // divided by dark creases, which run where the clump
-                        // field crosses zero. The grain rides on top.
-                        const float crease = 1.f - std::min(1.f, std::fabs(c) * 1.5f);
-                        n = .55f * n - 2.6f * (crease * crease * crease - .22f);
-                    } else if (character.style == GRAIN_STIPPLE) {
-                        // Two tones only: every grain fully developed or not at all.
-                        n = 2.2f * std::tanh(n * 2.5f);
+                        if (character.style == GRAIN_RETICULATED) {
+                            // Gelatin that has wrinkled: plates of even density
+                            // divided by dark creases, which run where the clump
+                            // field crosses zero. The grain rides on top.
+                            const float crease = 1.f - std::min(1.f, std::fabs(c) * 1.5f);
+                            n = .55f * n - 2.6f * (crease * crease * crease - .22f);
+                        } else if (character.style == GRAIN_STIPPLE) {
+                            // Two tones only: every grain fully developed or not at all.
+                            n = 2.2f * std::tanh(n * 2.5f);
+                        }
+
+                        if (!colour) {
+                            item->noise[0] = soften(n + skew * (n * n - 1.f));
+                        } else {
+                            const float own[3] = {fieldR[row + i], fieldG[row + i], fieldB[row + i]};
+                            const float dyeNorm = std::sqrt(1.f + wGather * wGather);
+                            const float common = shared * n;
+                            for (int k = 0; k < 3; ++k) {
+                                const float v = common + independence * own[k] * gather / dyeNorm;
+                                item->noise[k] = soften(v + skew * (v * v - 1.f));
+                            }
+                        }
+                    } else if (trace) {
+                        ++hits;
                     }
 
+                    const float g = item->factor * sigma;
                     if (!colour) {
                         const float Y = labToY(L);
                         if (Y > 0.f) {
-                            n = soften(n + skew * (n * n - 1.f));
-                            lab_L[j][i] = yToLab(Y * std::exp(n * g));
+                            lab_L[j][i] = yToLab(Y * std::exp(item->noise[0] * g));
                         }
                         continue;
                     }
 
                     float layer[3];
                     labToLayers(L, lab_a[j][i], lab_b[j][i], layer[0], layer[1], layer[2]);
-                    const float own[3] = {fieldR[row + i], fieldG[row + i], fieldB[row + i]};
                     // The blue-sensitive layer is the fastest and the grainiest.
                     constexpr float layerGain[3] = {1.f, 1.f, 1.25f};
                     for (int k = 0; k < 3; ++k) {
-                        float v = shared * n + independence * own[k] * gather / std::sqrt(1.f + wGather * wGather);
-                        v = soften(v + skew * (v * v - 1.f));
-                        layer[k] *= std::exp(v * g * layerGain[k]);
+                        layer[k] *= std::exp(item->noise[k] * g * layerGain[k]);
                     }
                     layersToLab(layer[0], layer[1], layer[2], lab_L[j][i], lab_a[j][i], lab_b[j][i]);
                 }
             }
         }
     }
+    if (cancelled.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (terms) {
+        cached->valid = true;
+    }
+    if (trace) {
+        using Ms = std::chrono::duration<double, std::milli>;
+        edittrace::logf("grain size=%dx%d field=%.2fms apply=%.2fms terms=%d hits=%llu/%llu", W, H,
+                        Ms(built - start).count(), Ms(Clock::now() - built).count(), int(reuse),
+                        static_cast<unsigned long long>(hits), static_cast<unsigned long long>(fieldPlane));
+    }
+    return true;
+}
+
+void ImProcFunctions::filmGrainPlanes(float **planeL, float **planeA, float **planeB, int W, int H, bool chroma,
+                                      int isogr, int strengr, int scalegr, int colorgr,
+                                      int originX, int originY, double oscale, int fullW, int fullH,
+                                      const GrainCharacter &character)
+{
+    renderGrainPlanes(planeL, planeA, planeB, W, H, chroma, isogr, strengr, scalegr, colorgr,
+                      originX, originY, oscale, fullW, fullH, character, multiThread, true, {});
+}
+
+bool applyGrainEffect(LabImage& lab, const procparams::GrainParams& params, int fw, int fh,
+                      int originX, int originY, double oscale, const procparams::FilmPresetsParams* film,
+                      bool multiThread, bool keepTerms, const std::function<bool()>& superseded)
+{
+    if (!params.enabled || params.strength == 0) return true;
+    GrainCharacter character = film ? filmGrainCharacter(*film) : GrainCharacter();
+    character.style = grainStyleFromName(params.style.c_str());
+    return renderGrainPlanes(lab.L, lab.a, lab.b, lab.W, lab.H, params.color > 0, params.iso, params.strength,
+                             params.scale, params.color, originX, originY, oscale, fw, fh, character,
+                             multiThread, keepTerms, superseded);
 }
 
 } // namespace rtengine

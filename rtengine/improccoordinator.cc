@@ -32,6 +32,8 @@
 
 #include "filmlaboptics.h"
 #include "improccoordinator.h"
+#include "rawimagesource.h"
+#include "rawpipeline.h"
 #include "editpacing.h"
 #include "maskframe.h"
 #include "aidenoise.h"
@@ -52,11 +54,13 @@
 #include "improcfun.h"
 #include "metadata.h"
 #include "labimage.h"
+#include "localpreview.h"
 #include "lcp.h"
 #include "procparams.h"
 #include "previewquality.h"
 #include "tweakoperator.h"
 #include "refreshmap.h"
+#include "previewrefresh.h"
 #include "utils.h"
 #include "rt_algo.h"
 #include "rtgui/labgrid.h"
@@ -69,6 +73,7 @@
 
 #include "aiidlereaper.h"
 #include "memguard.h"
+#include "stdimagesource.h"
 // Always built: lens blur reads scene depth with or without AI masking.
 #include "partnerdepthstore.h"
 #ifdef RT_AI_MASKING
@@ -104,7 +109,7 @@ public:
     // old single worker made safe. Tasks of different coordinators (the
     // after and before panes) may now run side by side.
     TaskHandle enqueue(std::function<void()> work, const char* label = "task",
-                       const void* owner = nullptr, bool background = false)
+                       const void* owner = nullptr, bool background = false, bool afterOwner = false)
     {
         auto task = std::make_shared<TaskState>(std::move(work), label);
         task->owner = owner;
@@ -123,7 +128,15 @@ public:
                     ++it;
                 }
             }
-            tasks_.emplace_front(task);
+            // Source snapshots must follow any queued changes for the
+            // same photo. Preserve newest-first scheduling otherwise.
+            auto position = tasks_.begin();
+            if (afterOwner && owner) {
+                position = std::find_if(tasks_.rbegin(), tasks_.rend(), [owner](const auto& queued) {
+                    return queued->owner == owner;
+                }).base();
+            }
+            tasks_.insert(position, task);
         }
         ready_.notify_one();
         return {result, [task]() { task->cancel(); }};
@@ -442,9 +455,9 @@ ImProcCoordinator::ImProcCoordinator() :
     lhist16CCAM(65536),
     lhist16RETI(),
     lhist16LClad(65536),
-    histRed(256), histRedRaw(256),
-    histGreen(256), histGreenRaw(256),
-    histBlue(256), histBlueRaw(256),
+    histRed(256),
+    histGreen(256),
+    histBlue(256),
     histLuma(256),
     histToneCurve(256),
     histToneCurveBW(256),
@@ -461,7 +474,6 @@ ImProcCoordinator::ImProcCoordinator() :
     histLRETI(256),
 
     hist_lrgb_dirty(false),
-    hist_raw_dirty(false),
 
     vectorscopeScale(0),
     vectorscope_hc_dirty(false),
@@ -645,6 +657,18 @@ ImProcCoordinator::~ImProcCoordinator()
 
 }
 
+void ImProcCoordinator::convertPreviewInput(Imagefloat* image, PreviewColorCache& cache)
+{
+    if (params->dehaze.enabled || params->fattal.enabled) {
+        if (auto* source = dynamic_cast<StdImageSource*>(imgsrc)) {
+            source->convertPreviewColorSpace(image, params->icm, cache);
+            return;
+        }
+    }
+    cache.clear();
+    imgsrc->convertColorSpace(image, params->icm, currWB);
+}
+
 void ImProcCoordinator::dropFattalCache()
 {
     delete fattal_11_dcrop_cache;
@@ -680,6 +704,8 @@ void ImProcCoordinator::trimIdleCaches(int)
         }
         if (coordinator->cropRenderMutex.trylock()) {
             coordinator->dropFattalCache();
+            coordinator->overviewConversion_.clear();
+            coordinator->cropConversion_.clear();
             coordinator->cropRenderMutex.unlock();
         }
         coordinator->mProcessing.unlock();
@@ -710,7 +736,7 @@ bool ImProcCoordinator::standDownForNewerChange(int resumeTodo, int ignoreMask)
     const bool newer = (changeSinceLast & ~(M_VOID | ignoreMask)) != 0;
 
     if (newer) {
-        changeSinceLast |= resumeTodo;
+        changeSinceLast = mergePreviewRefresh(changeSinceLast, resumeTodo);
         resumeAbandonedPass_ = true;
 
         // The edits this pass had claimed are still unrendered.
@@ -728,6 +754,10 @@ bool ImProcCoordinator::standDownForNewerChange(int resumeTodo, int ignoreMask)
 
 void ImProcCoordinator::assign(ImageSource* imgsrc)
 {
+    overviewConversion_.clear();
+    cropConversion_.clear();
+    rawHistogramReader_ = {};
+    std::atomic_store(&rawHistogram_, std::shared_ptr<const RawHistogram>{});
     this->imgsrc = imgsrc;
 }
 
@@ -897,7 +927,9 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
 
     // The overview can run a provisional grade during a fit-zoom drag.
     // Rebuild from oprevl on release, even for a monitor-only refinement.
-    if ((todo & M_HIGHQUAL) && filmOverviewDegraded_) {
+    const bool overviewReplay = filmOverviewDegraded_ && (todo & (M_HIGHQUAL | M_MONITOR))
+        && !(todo & (ALL | M_EFFECTS));
+    if (overviewReplay) {
         todo |= LUMINANCECURVE;
     }
 
@@ -915,8 +947,22 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             || (resultValid && smartMaskAnalysisWanted_.load(std::memory_order_relaxed)
                 && settings->smartMaskAutoAnalyze);
         const bool depthLens = ImProcFunctions::lensBlurSceneNeedsDepth(params->lensBlur);
-        if (depthLens || ((active || requested)
-                && !AIMaskCache::getInstance().hasCachedMasks(imgsrc->getFileName().raw(), aiMaskGeometryKey(*params)))) {
+        bool needInput = depthLens;
+        if (!needInput && (active || requested)) {
+            const auto key = aiMaskGeometryKey(*params);
+            const auto imageId = imgsrc->getFileName().raw();
+            auto& cache = AIMaskCache::getInstance();
+            // A revisit can use the archived guide and maps even before
+            // demosaic. Defer the probe if frame choice or a custom RAW
+            // border could change the dimensions during source preparation.
+            const bool stableFrame = imgsrc->getFrameCount() <= 1
+                && (imgsrc->getSensorType() != ST_BAYER || params->raw.bayersensor.border == 4)
+                && (imgsrc->getSensorType() != ST_FUJI_XTRANS || params->raw.xtranssensor.border == 7);
+            const bool haveMasks = cache.hasCachedMasks(imageId, key)
+                || (stableFrame && restoreArchivedAIMasks(imgsrc, *params, key));
+            needInput = !haveMasks || (active && aiMasksNeedDepth(*params) && !cache.hasDepthClasses(imageId, key));
+        }
+        if (needInput) {
             fullRaw = true;
             if (!highDetailRawComputed) {
                 todo |= DEMOSAIC;
@@ -930,13 +976,24 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
     const bool measureEdit = resultValid && !highDetailNeeded && !smartRepairPass_
         && !(todo & (M_HIGHQUAL | M_PREPROC | M_RAW | M_INIT));
 
-    // Pure Film Lab edits need the same full overview replay on release.
+    // Creative edits need the same full overview replay on release.
     // Deliver the visible crop first and owe the navigator a complete Lab
     // pass at release. Never suppress merged work, repairs or the first frame.
-    const bool deferFilmOverview = filmOnly && todo == EFFECTS && resultValid && !smartRepairPass_
-        && !highDetailNeeded && !std::getenv("STEEP_LIVE_SIZE_OVERVIEW")
+    const bool expensiveEffects = params->filmPresets.enabled || (params->grain.enabled && params->grain.strength > 0);
+    const bool toneOrLab = todo == TONE || todo == LUMINANCECURVE;
+    const bool canDefer = (toneOrLab || todo == EFFECTS) && expensiveEffects && resultValid
+        // CIECAM derives shared adaptation curves from the finished overview.
+        && !params->colorappearance.enabled && !smartRepairPass_ && !highDetailNeeded
+        && !isShowingMaskView() && !tweakOperator
+        && !std::getenv("STEEP_LIVE_SIZE_OVERVIEW")
         && std::any_of(crops.begin(), crops.end(), [](Crop* c) { return c->hasListener(); });
-    if (deferFilmOverview) {
+    const bool deferFilmOverview = canDefer && todo == EFFECTS
+        && (filmOnly || params->grain.enabled || params->lightEffects.enabled || params->softlight.enabled);
+    // A tone edit still needs overview metering, RGB curves and Lab LUTs.
+    // Keep the last complete navigator image until release. Do not feed
+    // incomplete pixels to the histogram or overwrite the last Lab result.
+    const bool deferToneTail = canDefer && toneOrLab && panningRelatedChange;
+    if (deferFilmOverview || deferToneTail) {
         filmOverviewDegraded_ = true;
         traceStage("defer-film-overview");
     }
@@ -965,6 +1022,11 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             todo |= TRANSFORM;    // Change about Crop does affect TRANSFORM
         }
 
+        // Invalidate upstream changes before modifying the RAW source.
+        // M_INIT alone also covers downstream edits such as spot repairs.
+        if (denoiseSource_ && !denoiseSource_->matches(currWB, *params)) {
+            denoiseSource_.reset();
+        }
         RAWParams rp = params->raw;
         ColorManagementParams cmp = params->icm;
         LCurveParams  lcur = params->labCurve;
@@ -1044,10 +1106,6 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
         }
 
         // raw auto CA is bypassed if no high detail is needed, so we have to compute it when high detail is needed
-        float reddeha = 0.f;//initialize black red, blue, green for dehaze
-        float greendeha = 0.f;
-        float bluedeha = 0.f;
-
         // The settled pass reran preprocess because the interactive one used
         // the fast demosaic method. Preprocess reads the method only for
         // Bayer green equilibration (rawimagesource.cc), so on X-Trans the
@@ -1066,25 +1124,21 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
 
         if (usePrecomputed || (todo & M_PREPROC) || (!highDetailPreprocessComputed && fullRaw)) {
             imgsrc->setCurrentFrame(params->raw.bayersensor.imageNum);
-            if (usePrecomputed) {
-                reddeha = precomputedRedDeha;
-                greendeha = precomputedGreenDeha;
-                bluedeha = precomputedBlueDeha;
-            } else {
-                imgsrc->preprocess(rp, params->lensProf, params->coarse, reddeha, greendeha, bluedeha, true);
-            }
+            const auto black = usePrecomputed
+                ? std::array<float, 3>{{precomputedRedDeha, precomputedGreenDeha, precomputedBlueDeha}}
+                : RawPipeline::preprocess(*imgsrc, rp, params->lensProf, params->coarse, params->dirpyrDenoise.enabled);
             if(imgsrc->getSensorType() == ST_BAYER) {//Bayer
                 AutoBlackListener* const abl = ablListener;
                 if (!destroying && abl) {
                     if(rp.bayersensor.Dehablack) {
-                        abl->autoBlackChanged(reddeha, greendeha, bluedeha);
+                        abl->autoBlackChanged(black[0], black[1], black[2]);
                     }
                 }
             } else if(imgsrc->getSensorType() == ST_FUJI_XTRANS) {//X trans
                 AutoBlackxListener* const ablx = ablxListener;
                 if (!destroying && ablx) {
                     if(rp.xtranssensor.Dehablackx) {
-                        ablx->autoBlackxChanged(reddeha, greendeha, bluedeha);
+                        ablx->autoBlackxChanged(black[0], black[1], black[2]);
                     }
                 }
             }
@@ -1093,9 +1147,14 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
                 flatFieldClip->flatFieldAutoClipValueChanged(imgsrc->getFlatFieldAutoClipValue());
             }
 
-            imgsrc->getRAWHistogram(histRedRaw, histGreenRaw, histBlueRaw);
-            HistogramListener* const rawHistListener = hListener;
-            hist_raw_dirty = !(rawHistListener && !destroying && rawHistListener->updateHistogramRaw());
+            // Save the sensor inputs now, before demosaic sets its border.
+            // Only a visible RAW scope needs the full sensor scan.
+            std::atomic_store(&rawHistogram_, std::shared_ptr<const RawHistogram>{});
+            if (auto* rawSource = dynamic_cast<RawImageSource*>(imgsrc)) {
+                rawHistogramReader_ = rawSource->rawHistogramReader();
+            } else {
+                rawHistogramReader_ = {};
+            }
 
             highDetailPreprocessComputed = fullRaw;
             preprocessDone_ = true;
@@ -1142,6 +1201,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
                 // || (!params->toneCurve.hrenabled && params->toneCurve.method == "Color" && imgsrc->isRGBSourceModified())) {
                 || (params->toneCurve.hrenabled && !iscolor && imgsrc->isRGBSourceModified())
                 || (!params->toneCurve.hrenabled && iscolor && imgsrc->isRGBSourceModified())) {
+            denoiseSource_.reset();
             if (settings->verbose) {
                 if (imgsrc->getSensorType() == ST_BAYER) {
                     printf("Demosaic Bayer image n.%d using method: %s\n", rp.bayersensor.imageNum + 1, rp.bayersensor.method.c_str());
@@ -1478,15 +1538,18 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             ipf.setScale(scale);
             imgsrc->getImage(currWB, tr, orig_prev, pp, params->toneCurve, params->raw);
 
+            // Only now is the effective white balance known.
+            if (denoiseSource_ && !denoiseSource_->matches(currWB, *params)) {
+                denoiseSource_.reset();
+            }
+
             // AI Denoise, at the same point the detail crop and the export
             // blend it, so the fit view and navigator show it too.
             if (params->aiDenoise.enabled && params->aiDenoise.blend > 0) {
                 auto& aidm = AIDenoiseManager::getInstance();
-                if (aidm.isCacheValid(imgsrc->getFileName(), params->aiDenoise.isoConditioning)) {
-                    if (const auto dn = aidm.getCachedResult()) {
-                        ImProcFunctions::blendAIDenoise(orig_prev, dn.get(),
-                            params->aiDenoise.blend / 100.0, 0, 0, scale);
-                    }
+                if (const auto dn = aidm.getCachedResult(imgsrc->getFileName(), *params, currWB)) {
+                    ImProcFunctions::blendAIDenoise(orig_prev, dn.get(),
+                        params->aiDenoise.blend / 100.0, 0, 0, scale);
                 }
             }
 
@@ -1553,7 +1616,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
 
                 // Process film negative AFTER colorspace conversion
                 if (params->filmNegative.colorSpace != FilmNegativeParams::ColorSpace::INPUT) {
-                    imgsrc->convertColorSpace(orig_prev, params->icm, currWB);
+                    convertPreviewInput(orig_prev, overviewConversion_);
                 }
 
                 // Perform negative inversion. If needed, upgrade filmNegative params for backwards compatibility with old profiles
@@ -1564,11 +1627,11 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
 
                 // Process film negative BEFORE colorspace conversion (legacy mode)
                 if (params->filmNegative.colorSpace == FilmNegativeParams::ColorSpace::INPUT) {
-                    imgsrc->convertColorSpace(orig_prev, params->icm, currWB);
+                    convertPreviewInput(orig_prev, overviewConversion_);
                 }
 
             } else {
-                imgsrc->convertColorSpace(orig_prev, params->icm, currWB);
+                convertPreviewInput(orig_prev, overviewConversion_);
             }
 
             // Double exposure: fold partner frames into the scene-linear base
@@ -1998,7 +2061,6 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
 
             ipf.rgb2lab(*oprevi, *oprevl, params->icm.workingProfile);
 
-            nprevl->CopyFrom(oprevl);
             //  int maxspot = 1;
             //*************************************************************
             // locallab
@@ -2025,7 +2087,6 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
              *  2019 Pierre Cabrera <pierre.cab@gmail.com>
              */
             const std::unique_ptr<LabImage>& reserv = reuseLabCopy(locallabReservBuf_, *oprevl);
-            const std::unique_ptr<LabImage>& lastorigimp = reuseLabCopy(locallabLastOrigBuf_, *oprevl);
             std::unique_ptr<LabImage> savenormdr;
             std::unique_ptr<LabImage> savenormtm;
             std::unique_ptr<LabImage> savenormreti;
@@ -2090,7 +2151,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             const bool canReuse = selected > 0 && selected < sizespot && !isShowingMaskView()
                 && !std::getenv("STEEP_NO_LOCALLAB_PREFIX") && !std::getenv("STEEP_NO_OVERVIEW_PREFIX")
                 && size_t(pW) * pH <= 4000000;
-            std::uint64_t source = 1469598103934665603ULL;
+            std::uint64_t source = 0;
             std::uint64_t generation = 0;
             int firstSpot = 0;
             const auto references = [&]() {
@@ -2103,15 +2164,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             };
             std::unique_ptr<procparams::ProcParams> key;
             if (canReuse) {
-                for (const auto plane : {oprevl->L, oprevl->a, oprevl->b}) {
-                    for (int y = 0; y < pH; ++y) {
-                        for (int x = 0; x < pW; ++x) {
-                            std::uint32_t bits;
-                            std::memcpy(&bits, plane[y] + x, sizeof(bits));
-                            source = (source ^ bits) * 0x100000001b3ULL;
-                        }
-                    }
-                }
+                source = localPreviewFingerprint(*oprevl);
 #ifdef RT_AI_MASKING
                 generation = AIMaskCache::getInstance().getGeneration();
 #endif
@@ -2122,8 +2175,6 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
                     if (c.count == sizespot && c.skip == scale && c.fullW == fw && c.fullH == fh
                             && c.pixels->W == pW && c.pixels->H == pH && c.source == source
                             && c.generation == generation && c.key == *key && c.refs == references()) {
-                        nprevl->CopyFrom(c.pixels.get());
-                        lastorigimp->CopyFrom(c.pixels.get());
                         std::copy(c.hue.begin(), c.hue.end(), huerefp);
                         std::copy(c.chroma.begin(), c.chroma.end(), chromarefp);
                         std::copy(c.luminance.begin(), c.luminance.end(), lumarefp);
@@ -2143,6 +2194,11 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             if (!firstSpot) {
                 overviewPrefix_.reset();
             }
+            LabImage* startImage = firstSpot ? overviewPrefix_->pixels.get() : oprevl;
+            nprevl->CopyFrom(startImage);
+            // Lab_Local only reads lastorig for Merge with previous (mfou).
+            // The first spot already has an immutable input, including on a hit.
+            LabImage* lastorigimp = startImage;
             for (int sp = firstSpot; sp < sizespot; ++sp) {
                 if (canReuse && !firstSpot && sp == selected) {
                     // Some legacy local tools rewrite their own parameters
@@ -2410,7 +2466,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
                 float slopeg = 1.f;
                 bool linkrgb = true;
                     
-                ipf.Lab_Local(3, sp, (float**)shbuffer, nprevl, nprevl, reserv.get(), savenormtm.get(), savenormreti.get(), lastorigimp.get(), fw, fh, 0, 0, pW, pH, pW, pH, pW, pH,  scale, locRETgainCurve, locRETtransCurve,
+                ipf.Lab_Local(3, sp, (float**)shbuffer, nprevl, nprevl, reserv.get(), savenormtm.get(), savenormreti.get(), lastorigimp, fw, fh, 0, 0, pW, pH, pW, pH, pW, pH,  scale, locRETgainCurve, locRETtransCurve,
                               lllocalcurve, locallutili,
                               cllocalcurve, localclutili,
                               lclocalcurve, locallcutili,
@@ -2541,9 +2597,9 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
                 }
 
 
-                if (sp + 1u < params->locallab.spots.size()) {
-                    // do not copy for last spot as it is not needed anymore
-                    lastorigimp->CopyFrom(nprevl);
+                if (sp + 1u < params->locallab.spots.size()
+                        && params->locallab.spots[sp + 1].merMethod == "mfou") {
+                    lastorigimp = reuseLabCopy(locallabLastOrigBuf_, *nprevl).get();
                 }
 
                 // Save Locallab Retinex min/max for current spot
@@ -2938,7 +2994,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             return;
         }
 
-        if ((todo & (M_LUMINANCE + M_COLOR)) || (todo & M_AUTOEXP)) {
+        if (!deferToneTail && ((todo & (M_LUMINANCE + M_COLOR)) || (todo & M_AUTOEXP))) {
             nprevl->CopyFrom(oprevl);
             histCCurve.clear();
             histLCurve.clear();
@@ -2947,7 +3003,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
                 ipf.colorToningLabGrid(nprevl, 0, nprevl->W, 0, nprevl->H, false);
             }
 
-            ipf.colorGrading(nprevl, 0, nprevl->W, 0, nprevl->H, false);
+            ipf.colorGrading(nprevl, 0, nprevl->W, 0, nprevl->H, true);
 
             ipf.shadowsHighlights(nprevl, params->sh.enabled, params->sh.lab, params->sh.highlights, params->sh.shadows, params->sh.radius, scale, params->sh.htonalwidth, params->sh.stonalwidth);
 
@@ -3762,6 +3818,29 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
         };
     }
 
+    // For expensive fit-view edits, a newer pixel change can interrupt
+    // the creative tail. Let the first frame through. Thereafter bound
+    // cancellation to every other pass so continuous drags make progress.
+    if (!highDetailNeeded && mayStandDown && measureEdit && expensiveEffects
+            && (todo == TONE || todo == EFFECTS) && crops.size() == 1
+            && !std::getenv("STEEP_KEEP_INTERMEDIATE")) {
+        superseded = [&]() {
+            if (!cropsAbandoned && !destroying
+                    && traceStart - lastCreativeCrop_ < std::chrono::milliseconds(250)
+                    && standDownForNewerChange(0, ~(ALL | M_EFFECTS))) {
+                cropsAbandoned = true;
+                abandonedLastPass_ = true;
+                traceStage("superseded-creative-tail");
+            }
+            return cropsAbandoned;
+        };
+    }
+
+    // An overview-only refinement must not force an unchanged detail
+    // crop through the entire Lab pipeline. Crop::update tracks any
+    // provisional source, optics or lens work independently.
+    const int cropTodo = overviewReplay && !params->colorappearance.enabled && !(todo & (ALL & ~LUMINANCECURVE))
+        ? todo & ~LUMINANCECURVE : todo;
     for (size_t i = 0; i < crops.size(); i++) {
         if (!cropsAbandoned && ((superseded && superseded()) || standDown("stood-down-before-crop", true))) {
             cropsAbandoned = true;
@@ -3778,7 +3857,8 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             || crops[i]->get_skip() == 1;
 
         if (listening && wanted) {
-            crops[i]->update(todo, superseded);     // may call ourselves
+            crops[i]->update(cropTodo, superseded, progressiveInitialPreview && !highDetailNeeded
+                             && imgsrc->isRAW() && !highDetailRawComputed && !smartRepairPass_);     // may call ourselves
             if (!cropsAbandoned) {
                 ++settledCropsRendered;
             }
@@ -3789,6 +3869,11 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
         }
     }
 
+    if (settledCropsRendered && measureEdit && expensiveEffects && !cropsAbandoned) {
+        lastCreativeCrop_ = PreviewClock::now();
+    } else if (!measureEdit || !expensiveEffects) {
+        lastCreativeCrop_ = {};
+    }
     traceStage("crops-done");
 
 #ifdef RT_AI_MASKING
@@ -3835,7 +3920,7 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
             nowSteady - lastAnalysisPublish).count();
 
     const bool analysisSupersededSoon =
-        deferFilmOverview || cropsAbandoned
+        deferFilmOverview || deferToneTail || cropsAbandoned
         || (resultValid && !highDetailNeeded
             && (hasPendingChange() || sinceLastAnalysisUs < kAnalysisMinIntervalUs));
 
@@ -3965,6 +4050,10 @@ void ImProcCoordinator::updatePreviewImage(int todo, bool panningRelatedChange, 
         if (histListener && !destroying) {
             if (histListener->updateHistogram()) {
                 updateLRGBHistograms();
+            }
+
+            if (!destroying && rawHistogramReader_ && histListener->updateHistogramRaw()) {
+                updateRawHistogram();
             }
 
             if (!destroying && histListener->updateVectorscopeHC()) {
@@ -4484,6 +4573,11 @@ void ImProcCoordinator::notifyHistogramChanged()
 {
     HistogramListener* const histListener = hListener;
     if (!destroying && histListener) {
+        // Scope changes can request a different histogram on the GUI
+        // thread while a new RAW histogram is being computed.
+        static const RawHistogram empty;
+        const auto snapshot = std::atomic_load(&rawHistogram_);
+        const auto& raw = snapshot ? *snapshot : empty;
         histListener->histogramChanged(
             histRed,
             histGreen,
@@ -4494,9 +4588,9 @@ void ImProcCoordinator::notifyHistogramChanged()
             histCCurve,
             histLCAM,
             histCCAM,
-            histRedRaw,
-            histGreenRaw,
-            histBlueRaw,
+            raw.red,
+            raw.green,
+            raw.blue,
             histChroma,
             histLRETI,
             vectorscopeScale,
@@ -5043,10 +5137,7 @@ void ImProcCoordinator::saveInputICCReference(const Glib::ustring& fname, bool a
     ppar.toneCurve.hrenabled = false;
     ppar.icm.inputProfile = "(none)";
     Imagefloat* im = new Imagefloat(fW, fH);
-    float reddeha = 0.f;
-    float greendeha = 0.f;
-    float bluedeha = 0.f;
-    imgsrc->preprocess(ppar.raw, ppar.lensProf, ppar.coarse,reddeha, greendeha, bluedeha, true);
+    RawPipeline::preprocess(*imgsrc, ppar.raw, ppar.lensProf, ppar.coarse, false);
     double dummy = 0.0;
     imgsrc->demosaic(ppar.raw, false, dummy);
     ColorTemp currWB = ColorTemp(validParams->wb.temperature, validParams->wb.green, validParams->wb.equal, validParams->wb.method, validParams->wb.observer);
@@ -5147,9 +5238,91 @@ void ImProcCoordinator::saveInputICCReference(const Glib::ustring& fname, bool a
     //im->saveJPEG (fname, 85);
 }
 
+void requestAIDenoise(StagedImageProcessor* processor, const std::shared_ptr<AIDenoiseRequest>& request)
+{
+    if (auto* coordinator = dynamic_cast<ImProcCoordinator*>(processor)) {
+        coordinator->requestAIDenoise(request);
+    } else {
+        request->done(false, {});
+    }
+}
+
+void ImProcCoordinator::requestAIDenoise(const std::shared_ptr<AIDenoiseRequest>& request, bool allowRefine)
+{
+    // Use the coordinator's serialized executor. Closing a photo cancels
+    // queued tasks and waits for any active source reader, as for dust scans.
+    MyMutex::MyLock startLock(updaterThreadStart);
+    if (destroying) {
+        request->done(false, {});
+        return;
+    }
+    auto task = PreviewProcessingExecutor::instance().enqueue([this, request, allowRefine]() {
+        if (request->cancelled || destroying) {
+            return;
+        }
+        try {
+            // This runs on the serialized owner executor. Never seed a
+            // long-lived denoise from a provisional demosaic. Coalesce
+            // with the pending refinement, then queue one retry behind it.
+            if (allowRefine && imgsrc && imgsrc->isRAW() && !highDetailRawComputed) {
+                startProcessing(M_HIGHQUAL);
+                requestAIDenoise(request, false);
+                return;
+            }
+            const long long start = edittrace::enabled() ? edittrace::nowUs() : 0;
+            auto& manager = AIDenoiseManager::getInstance();
+            std::shared_ptr<const AIDenoiseSource> source;
+            std::unique_ptr<Imagefloat> input;
+            int iso = 0;
+            bool reused = false;
+            {
+                MyMutex::MyLock lock(mProcessing);
+                if (request->cancelled || destroying) {
+                    return;
+                }
+                if (imgsrc && imgsrc->getFileName() == request->path && params
+                        && (!imgsrc->isRAW() || highDetailRawComputed)) {
+                    if (!denoiseSource_ || !denoiseSource_->matches(currWB, *params)) {
+                        denoiseSource_ = std::make_shared<AIDenoiseSource>(currWB, *params);
+                    }
+                    source = denoiseSource_;
+                    reused = manager.canReuse(*request, source);
+                    if (!reused) {
+                        input = createDemosaicedImageLocked();
+                        if (const auto* md = imgsrc->getMetaData()) {
+                            iso = md->getISOSpeed();
+                        }
+                    }
+                }
+            }
+            if (request->cancelled || destroying) {
+                return;
+            }
+            if (edittrace::enabled()) {
+                edittrace::logf("aiDenoise prepare=%.1fms reused=%d", (edittrace::nowUs()-start)/1000., int(reused));
+            }
+            if (reused) {
+                request->done(true, {});
+            } else if (input && input->getWidth() > 0 && input->getHeight() > 0) {
+                manager.startDenoising(request, source, std::move(input), iso);
+            } else {
+                request->done(false, {});
+            }
+        } catch (...) {
+            request->done(false, {});
+        }
+    }, "denoiseInput", this, backgroundPriority_, true);
+    rememberProcessingTask(std::move(task.completion), std::move(task.cancel));
+}
+
 std::unique_ptr<Imagefloat> ImProcCoordinator::createDemosaicedImage()
 {
     MyMutex::MyLock lock(mProcessing);
+    return createDemosaicedImageLocked();
+}
+
+std::unique_ptr<Imagefloat> ImProcCoordinator::createDemosaicedImageLocked()
+{
 
     if (destroying || !imgsrc || !params) {
         return nullptr;
@@ -5268,7 +5441,7 @@ bool ImProcCoordinator::scheduleCropUpdate(Crop* crop)
 void ImProcCoordinator::startProcessing(int changeCode)
 {
     paramsUpdateMutex.lock();
-    changeSinceLast |= changeCode;
+    changeSinceLast = mergePreviewRefresh(changeSinceLast, changeCode);
     paramsUpdateMutex.unlock();
 
     startProcessing();
@@ -5384,6 +5557,10 @@ void ImProcCoordinator::process()
             || params->pointcolor != nextParams->pointcolor
             || params->filmSimulation != nextParams->filmSimulation
             || params->filmPresets != nextParams->filmPresets
+            // In particular, disabling the last effect needs to remove
+            // it from the navigator even when no other slider moved.
+            || params->grain != nextParams->grain
+            || params->lightEffects != nextParams->lightEffects
             || params->softlight != nextParams->softlight
             || params->raw != nextParams->raw
             || params->retinex != nextParams->retinex
@@ -5549,7 +5726,7 @@ void ImProcCoordinator::endUpdateParams(ProcEvent change)
 void ImProcCoordinator::endUpdateParams(int changeFlags)
 {
     updateSmartRepairRequest();
-    changeSinceLast |= changeFlags;
+    changeSinceLast = mergePreviewRefresh(changeSinceLast, changeFlags);
 
     // Stamp the edit so a single slider tick can be followed from here to the
     // painted pixels. Two serials are kept per batch: the oldest edit still
@@ -5691,19 +5868,40 @@ void ImProcCoordinator::requestUpdateHistogram()
     }
 }
 
+// Run only under mProcessing on the serialized owner executor. Consume the
+// latest pending inputs once and publish all three channels together.
+void ImProcCoordinator::updateRawHistogram()
+{
+    if (rawHistogramReader_) {
+        auto result = std::make_shared<RawHistogram>();
+        rawHistogramReader_(result->red, result->green, result->blue);
+        rawHistogramReader_ = {};
+        std::atomic_store(&rawHistogram_, std::shared_ptr<const RawHistogram>(std::move(result)));
+    }
+}
+
 void ImProcCoordinator::requestUpdateHistogramRaw()
 {
-    HistogramListener* const histListener = hListener.load();
-    if (!histListener) {
+    // Scope switches originate on GTK. Queue behind pending photo changes
+    // without forcing another preview pass or waiting for a render lock.
+    MyMutex::MyLock startLock(updaterThreadStart);
+    if (destroying || !hListener.load() || rawHistogramQueued_.exchange(true)) {
         return;
     }
 
-    // Don't need to actually update histogram because it is always
-    // up-to-date.
-    if (hist_raw_dirty) {
-        hist_raw_dirty = false;
-        notifyHistogramChanged();
-    }
+    auto task = PreviewProcessingExecutor::instance().enqueue([this]() {
+        MyMutex::MyLock lock(mProcessing);
+        rawHistogramQueued_ = false;
+        auto* listener = hListener.load();
+        if (destroying || !listener || !listener->updateHistogramRaw()) {
+            return;
+        }
+        updateRawHistogram();
+        if (!destroying && hListener.load() == listener && listener->updateHistogramRaw()) {
+            notifyHistogramChanged();
+        }
+    }, "rawHistogram", this, backgroundPriority_, true);
+    rememberProcessingTask(std::move(task.completion), std::move(task.cancel));
 }
 
 void ImProcCoordinator::requestUpdateVectorscopeHC()

@@ -1066,6 +1066,33 @@ void ImProcFunctions::transformLuminanceOnly (Imagefloat* original, Imagefloat* 
         calcPCVignetteParams (fW, fH, oW, oH, params->pcvignette, params->crop, pcv);
     }
 
+    // An axis-aligned gradient uses exactly one value per row or column.
+    // Keep the existing double-precision multiplication and crop coordinates.
+    if (applyGradient && gp.angle_is_zero && !applyVignetting && !applyPCVignetting) {
+        const int w = transformed->getWidth();
+        const int h = transformed->getHeight();
+        std::vector<double> columns;
+        if (gp.transpose) {
+            columns.resize(w);
+            for (int x = 0; x < w; ++x) {
+                columns[x] = calcGradientFactor(gp, cx + x, cy);
+            }
+        }
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (multiThread)
+#endif
+        for (int y = 0; y < h; ++y) {
+            const double row = gp.transpose ? 0. : calcGradientFactor(gp, cx, cy + y);
+            for (int x = 0; x < w; ++x) {
+                const double factor = gp.transpose ? columns[x] : row;
+                transformed->r(y, x) = static_cast<double>(original->r(y, x)) * factor;
+                transformed->g(y, x) = static_cast<double>(original->g(y, x)) * factor;
+                transformed->b(y, x) = static_cast<double>(original->b(y, x)) * factor;
+            }
+        }
+        return;
+    }
+
     bool darkening = (params->vignetting.amount <= 0.0);
 #ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic,16) if (multiThread)
@@ -1205,6 +1232,18 @@ void ImProcFunctions::transformGeneral(bool highQuality, Imagefloat *original, I
     const double ascale = params->commonTrans.autofill && params->perspective.render ? getTransformAutoFill(oW, oH, pLCPMap) : 1.0 / params->commonTrans.getScale();
     const double hscale = ascale / params->commonTrans.getScaleHorizontally();
     const double vscale = ascale / params->commonTrans.getScaleVertically();
+
+    // Automatic lens matching requests this path even when no modifier
+    // exists. Only replace bilinear sampling at exact integer coordinates.
+    if (!highQuality && enableGradient && !enableVignetting && !enablePCVignetting
+        && !enableLCPDist && !doCACorrection && !enableDistortion
+        && perspectiveType == PerspType::NONE && params->perspective.mesh_grid_size == 0
+        && params->rotate.degree == 0. && hscale == 1. && vscale == 1.
+        && sx == cx && sy == cy && original->getWidth() == transformed->getWidth()
+        && original->getHeight() == transformed->getHeight()) {
+        transformLuminanceOnly(original, transformed, cx, cy, oW, oH, fW, fH);
+        return;
+    }
 
     const bool darkening = (params->vignetting.amount <= 0.0);
     const bool useLog = params->commonTrans.method == "log" && highQuality;

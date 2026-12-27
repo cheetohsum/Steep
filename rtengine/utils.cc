@@ -19,7 +19,9 @@
 #include <cmath>
 #include <cstring>
 #include <cstdio>
-#include <fstream>
+#include <memory>
+#include <glib/gstdio.h>
+#include "filebytes.h"
 #include <glibmm/convert.h>
 #include "rt_math.h"
 
@@ -228,14 +230,14 @@ std::vector<std::uint8_t> getFileData(const Glib::ustring &filename)
 {
     try {
         const std::string fn = Glib::filename_from_utf8(filename);
-        std::ifstream instream(fn, std::ios::in | std::ios::binary);
-
-        std::vector<std::uint8_t> contents(
-            (std::istreambuf_iterator<char>(instream)),
-            std::istreambuf_iterator<char>());
-
-        instream.close();
-        return contents;
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(g_fopen(fn.c_str(), "rb"), &std::fclose);
+        if (!file) {
+            return {};
+        }
+        GStatBuf info{};
+        const auto hint = g_stat(fn.c_str(), &info) == 0 && info.st_size > 0
+            ? static_cast<std::uint64_t>(info.st_size) : 0;
+        return fileio::readBytes(file.get(), hint);
     } catch (...) {
         return {};
     }

@@ -112,7 +112,7 @@ struct AutoEditRender {
     double chimpMove = 0.0;          // EV the render-space correction applied
 };
 
-// Owned by one editor session and used only by its serial Auto Edit worker.
+// Owned by one editor session or browser popup, used only by its serial worker.
 // Cache the unframed tonal result. Every look still gets its own verification.
 struct SteepAutoPreview {
     SteepAutoLook look;
@@ -155,4 +155,4 @@ AutoGradeFeatures buildSteepAutoEditParamsFeatures(
     Thumbnail& thumbnail,
     SteepAutoEditMode mode,
     const rtengine::procparams::ProcParams& source,
-    rtengine::procparams::ProcParams& result, SteepAutoLook look = {});
+    rtengine::procparams::ProcParams& result, SteepAutoLook look = {}, SteepAutoPreview* preview = nullptr);

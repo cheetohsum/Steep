@@ -19,6 +19,8 @@
  */
 
 #include "metadatapanel.h"
+
+#include <utility>
 #include "eventmapper.h"
 #include "rtengine/procparams.h"
 
@@ -84,12 +86,29 @@ void MetaDataPanel::read(const rtengine::procparams::ProcParams* pp, const Param
         iptcpanel->read(pp, pedited);
     }
     
+    pendingRead_.reset();
+    current_ = true;
     enableListener();
+}
+
+
+void MetaDataPanel::deferRead(std::shared_ptr<const ProcParams> params)
+{
+    pendingRead_ = std::move(params);
+    current_ = false;
 }
 
 
 void MetaDataPanel::write(rtengine::procparams::ProcParams* pp, ParamsEdited* pedited)
 {
+    // Unrelated edits can reach us before the deferred photo/profile
+    // refresh. Never write the previous tree or IPTC fields over them.
+    if (!current_ && !batchMode) {
+        if (pendingRead_) {
+            pp->metadata = pendingRead_->metadata;
+        }
+        return;
+    }
     pp->metadata.mode = static_cast<MetaDataParams::Mode>(min(metadataMode->get_active_row_number(), 2));
     
     if (pedited) {
@@ -112,6 +131,8 @@ void MetaDataPanel::setDefaults(const rtengine::procparams::ProcParams* defParam
 
 void MetaDataPanel::setImageData(const rtengine::FramesMetaData* id)
 {
+    pendingRead_.reset();
+    current_ = false;
     exifpanel->setImageData(id);
     iptcpanel->setImageData(id);
 }

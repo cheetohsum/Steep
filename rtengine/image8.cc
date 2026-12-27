@@ -65,24 +65,41 @@ void Image8::setScanline (int row, const unsigned char* buffer, int bps, unsigne
         return;
     }
 
+    auto* dst = data + static_cast<size_t>(row) * width * 3;
     switch (sampleFormat) {
     case (IIOSF_UNSIGNED_CHAR):
-        if(numSamples == 1) {
-            for(size_t i = 0; i < static_cast<size_t>(width); ++i) {
-                data[row * width * 3 + 3 * i] = data[row * width * 3 + 3 * i + 1] = data[row * width * 3 + 3 * i + 2] = buffer[i];
+        if (numSamples == 1) {
+            for (int x = 0; x < width; ++x, dst += 3) {
+                dst[0] = dst[1] = dst[2] = buffer[x];
+            }
+        } else if (numSamples == 4) {
+            for (int x = 0; x < width; ++x, dst += 3, buffer += 4) {
+                dst[0] = buffer[0];
+                dst[1] = buffer[1];
+                dst[2] = buffer[2];
             }
         } else {
-            memcpy (data + (uint64_t)row * (uint64_t)width * (uint64_t)3u, buffer, width * 3);
+            memcpy(dst, buffer, static_cast<size_t>(width) * 3);
         }
         break;
 
     case (IIOSF_UNSIGNED_SHORT): {
-        const unsigned short* sbuffer = (const unsigned short*) buffer;
-
-        for (int i = 0, ix = row * width * 3; i < width * 3; ++i, ++ix) {
-            data[ix] = uint16ToUint8Rounded(sbuffer[i]);
+        const auto* src = reinterpret_cast<const unsigned short*>(buffer);
+        if (numSamples == 1) {
+            for (int x = 0; x < width; ++x, dst += 3) {
+                dst[0] = dst[1] = dst[2] = uint16ToUint8Rounded(src[x]);
+            }
+        } else if (numSamples == 4) {
+            for (int x = 0; x < width; ++x, dst += 3, src += 4) {
+                dst[0] = uint16ToUint8Rounded(src[0]);
+                dst[1] = uint16ToUint8Rounded(src[1]);
+                dst[2] = uint16ToUint8Rounded(src[2]);
+            }
+        } else {
+            for (size_t i = 0; i < static_cast<size_t>(width) * 3; ++i) {
+                dst[i] = uint16ToUint8Rounded(src[i]);
+            }
         }
-
         break;
     }
 

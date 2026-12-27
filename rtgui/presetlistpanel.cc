@@ -17,6 +17,7 @@
  *  along with RawTherapee.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "presetlistpanel.h"
+#include "presetviewport.h"
 #include "../rtengine/opentrace.h"
 #include "motion.h"
 
@@ -43,6 +44,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <utility>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -332,20 +334,36 @@ PresetListPanel::PresetListPanel() :
     scrolledWin_->set_policy(Gtk::POLICY_NEVER, Gtk::POLICY_AUTOMATIC);
     scrolledWin_->add(*contentBox_);
     scrolledWin_->set_vexpand(true);
-    scrolledWin_->signal_unmap().connect([this]() {
-        scrollReorder_.disconnect();
+    // The stack can retain this scroller after the panel is destroyed.
+    const auto alive = thumbAlive_;
+    scrolledWin_->signal_unmap().connect([this, alive]() {
+        if (!alive->load()) {
+            return;
+        }
+        cancelThumbnailGeneration(false);
         searchIndex_ = -1;
         cancelHover();
     });
-    scrolledWin_->get_vadjustment()->signal_value_changed().connect([this]() {
-        scrollReorder_.disconnect();
-        scrollReorder_ = Glib::signal_timeout().connect([this]() {
-            if (scrolledWin_->get_mapped() && search_->get_text().empty()) {
-                queueThumbnailGeneration();
-            }
-            return false;
-        }, 140);
+    scrolledWin_->signal_map().connect([this, alive]() {
+        if (alive->load()) {
+            // Other editor tabs share the saved star order.
+            syncFavourites();
+            queueThumbnailGeneration();
+        }
     });
+    scrolledWin_->get_vadjustment()->signal_value_changed().connect([this, alive]() {
+        if (alive->load()) {
+            viewportChanged();
+        }
+    });
+    scrolledWin_->signal_size_allocate().connect(
+        [this, alive, width = 0, height = 0](Gtk::Allocation& allocation) mutable {
+            if (alive->load() && (width != allocation.get_width() || height != allocation.get_height())) {
+                width = allocation.get_width();
+                height = allocation.get_height();
+                viewportChanged();
+            }
+        });
 
     // Connect button signals
     load_->signal_button_release_event().connect_notify(sigc::mem_fun(*this, &PresetListPanel::load_clicked));
@@ -360,14 +378,6 @@ PresetListPanel::PresetListPanel() :
 
     ProfileStore::getInstance()->addListener(this);
 
-    // Edits made while the list was hidden are caught up when it shows.
-    scrolledWin_->signal_map().connect([this]() {
-        if (previewsStale_) {
-            previewsStale_ = false;
-            queueThumbnailGeneration();
-        }
-    });
-
     // A theme or DPI change makes every RTImage put its icon back, over the
     // preview: lay the previews on again once that has happened.
     {
@@ -377,6 +387,7 @@ PresetListPanel::PresetListPanel() :
                 const auto live = alive.lock();
                 if (live && live->load(std::memory_order_acquire)) {
                     reapplyPreviews();
+                    viewportChanged();
                 }
             });
         });
@@ -406,9 +417,19 @@ PresetListPanel::~PresetListPanel()
 
 void PresetListPanel::buildContent()
 {
+    // Profile reloads replace both the entries and their widgets.
+    resetDrag();
+    if (selectedWidget_) {
+        selectedWidget_->get_style_context()->remove_class("selected");
+        selectedWidget_ = nullptr;
+    }
     builtWithWrappers_ = App::get().options().useBundledProfiles;
+    presetSearch_.clear();
     cardMap_.clear();
     favCardMap_.clear();
+    favouriteOrder_.clear();
+    favouritesSection_ = nullptr;
+    favouritesFlow_ = nullptr;
     previewImages_.clear();
     categoryHeaders_.clear();
 
@@ -443,33 +464,11 @@ void PresetListPanel::buildContent()
         gridBox_->pack_start(*flowBox, Gtk::PACK_SHRINK);
     }
 
-    // Favourites: starred presets, in the order they were starred, above
-    // the user's own and the built-in groups.
-    {
-        std::vector<const ProfileStoreEntry*> favourites;
-        for (const auto& key : App::get().options().presetFavorites) {
-            for (auto* entry : *entryList) {
-                if (entry->type != PSET_FOLDER && favouriteKey(entry) == key) {
-                    favourites.push_back(entry);
-                    break;
-                }
-            }
-        }
-        if (!favourites.empty()) {
-            auto* box = addVirtualCategory(gridBox_, M("PRESET_FAVOURITES"), "star-gold-small", -10, true);
-            auto* flowBox = Gtk::manage(new Gtk::FlowBox());
-            flowBox->set_selection_mode(Gtk::SELECTION_NONE);
-            flowBox->set_homogeneous(true);
-            flowBox->set_min_children_per_line(3);
-            flowBox->set_max_children_per_line(20);
-            flowBox->set_column_spacing(1);
-            flowBox->set_row_spacing(1);
-            for (auto* entry : favourites) {
-                flowBox->add(*createCard(entry, true));
-            }
-            box->pack_start(*flowBox, Gtk::PACK_SHRINK);
-        }
-    }
+    // Reserve the slot above the regular groups. Only build the category
+    // when a favourite exists, and keep its fold state across changes.
+    favouritesSection_ = Gtk::manage(new Gtk::Box(Gtk::ORIENTATION_VERTICAL, 0));
+    favouritesSection_->set_no_show_all(true);
+    gridBox_->pack_start(*favouritesSection_, Gtk::PACK_SHRINK);
 
     std::vector<const ProfileStoreEntry*> rootFolders;
     for (auto* entry : *entryList) {
@@ -519,6 +518,7 @@ void PresetListPanel::buildContent()
     }
 
     ProfileStore::getInstance()->releaseFileList();
+    syncFavourites();
     gridBox_->show_all();
     filterLooks();
     highlightSelection();
@@ -702,6 +702,11 @@ Gtk::Box* PresetListPanel::addCategory(Gtk::Box* parent, const Glib::ustring& la
     }
     categoryExpanded_[key] = expanded;
     revealer->set_reveal_child(expanded);
+    revealer->property_child_revealed().signal_changed().connect([this, alive = thumbAlive_]() {
+        if (alive->load()) {
+            viewportChanged();
+        }
+    });
 
     const auto fold = std::make_shared<FoldState>();
     fold->fraction = expanded ? 1.0 : 0.0;
@@ -761,24 +766,70 @@ bool PresetListPanel::isFavourite(const ProfileStoreEntry* entry) const
     return std::find(favourites.begin(), favourites.end(), favouriteKey(entry)) != favourites.end();
 }
 
-void PresetListPanel::toggleFavourite(const ProfileStoreEntry* entry)
+void PresetListPanel::syncFavourites()
 {
-    const Glib::ustring key = favouriteKey(entry);
-    if (key.empty()) {
+    if (!favouritesSection_) {
         return;
     }
+    // Canonical cards are registered first and live until buildContent().
+    // The worker posts results by key, so remove the duplicate image from
+    // the delivery list before GTK destroys its FlowBoxChild.
+    steep::syncPresetFavourites(favouriteOrder_, App::get().options().presetFavorites,
+        [this](const Glib::ustring& key) -> const ProfileStoreEntry* {
+            const auto it = previewImages_.find(key);
+            return it != previewImages_.end() ? it->second.front().entry : nullptr;
+        },
+        [this](const ProfileStoreEntry* entry) {
+            if (dragEntry_ == entry) {
+                resetDrag();
+            }
+            auto& images = previewImages_.at(favouriteKey(entry));
+            images.erase(std::remove_if(images.begin(), images.end(),
+                [](const CardImage& item) { return item.favourite; }), images.end());
+            auto* child = favCardMap_.at(entry)->get_parent();
+            favCardMap_.erase(entry);
+            favouritesFlow_->remove(*child);
+        },
+        [this](const ProfileStoreEntry* entry) {
+            if (!favouritesFlow_) {
+                auto* box = addVirtualCategory(favouritesSection_, M("PRESET_FAVOURITES"), "star-gold-small", -10, true);
+                favouritesFlow_ = Gtk::manage(new Gtk::FlowBox());
+                favouritesFlow_->set_selection_mode(Gtk::SELECTION_NONE);
+                favouritesFlow_->set_homogeneous(true);
+                favouritesFlow_->set_min_children_per_line(3);
+                favouritesFlow_->set_max_children_per_line(20);
+                favouritesFlow_->set_column_spacing(1);
+                favouritesFlow_->set_row_spacing(1);
+                box->pack_start(*favouritesFlow_, Gtk::PACK_SHRINK);
+                favouritesSection_->show_all_children();
+            }
+            auto* card = createCard(entry, true);
+            if (entry == selectedEntry_) {
+                card->get_style_context()->add_class("selected");
+            }
+            favouritesFlow_->add(*card);
+            card->get_parent()->show_all();
+        });
+    favouritesSection_->set_visible(!favouriteOrder_.empty());
+}
+
+void PresetListPanel::toggleFavourite(const Glib::ustring& key)
+{
+    if (!previewImages_.count(key)) {
+        return; // A profile reload removed the preset while the menu was open.
+    }
     auto& favourites = App::get().mut_options().presetFavorites;
-    const auto it = std::find(favourites.begin(), favourites.end(), key);
-    if (it != favourites.end()) {
-        favourites.erase(it);
+    const auto end = std::remove(favourites.begin(), favourites.end(), key);
+    if (end != favourites.end()) {
+        favourites.erase(end, favourites.end());
     } else {
         favourites.push_back(key);
     }
-    // Written at once: a killed process loses options that were only in memory.
+    // Persist the change even if the application is closed unexpectedly.
     Options::save();
     cancelHover();
-    buildContent();
-    queueThumbnailGeneration();
+    syncFavourites();
+    viewportChanged();
 }
 
 Gtk::Button* PresetListPanel::createCard(const ProfileStoreEntry* entry, bool favouriteCopy)
@@ -851,12 +902,7 @@ Gtk::Button* PresetListPanel::createCard(const ProfileStoreEntry* entry, bool fa
         [this, entry](GdkEventButton* event) -> bool {
             if (dragActive_ && event->button == 1) {
                 completeDrop(event->x_root, event->y_root);
-                dragEntry_ = nullptr;
-                dragActive_ = false;
-                if (auto win = scrolledWin_->get_window()) {
-                    win->set_cursor();
-                }
-                clearDropHighlight();
+                resetDrag();
                 return true;  // prevent "clicked" from firing
             }
             dragEntry_ = nullptr;
@@ -898,7 +944,7 @@ Gtk::Button* PresetListPanel::createCard(const ProfileStoreEntry* entry, bool fa
         if (cached != thumbCache_.end() && cached->second.pixbuf) {
             img->set(cached->second.pixbuf);
         }
-        previewImages_[key].push_back({img, profileCardIcon(entry)});
+        previewImages_[key].push_back({img, profileCardIcon(entry), entry, favouriteCopy});
     }
 
     return card;
@@ -961,28 +1007,10 @@ void PresetListPanel::selectEntry(const ProfileStoreEntry* entry, bool fireChang
 void PresetListPanel::filterLooks()
 {
     cancelHover();
-    matches_.clear();
     searchIndex_ = -1;
-    const auto query = search_->get_text().casefold();
-    if (query.empty()) {
-        for (const auto& key : recent_) {
-            for (const auto& pair : cardMap_) {
-                if (key == favouriteKey(pair.first)) {
-                    matches_.push_back(pair.first);
-                    break;
-                }
-            }
-        }
-    } else {
-        for (const auto& pair : cardMap_) {
-            if (favouriteKey(pair.first).casefold().find(query) != Glib::ustring::npos) {
-                matches_.push_back(pair.first);
-            }
-        }
-        std::sort(matches_.begin(), matches_.end(), [](const auto* a, const auto* b) {
-            return a->label < b->label;
-        });
-    }
+    const auto query = search_->get_text();
+    presetSearch_.filter(cardMap_, [this](const auto* entry) { return favouriteKey(entry); },
+                         App::get().options().language, query, recent_, matches_);
     gridBox_->set_visible(query.empty());
     specialFlowBox_->set_visible(query.empty());
     showQuickLooks();
@@ -1209,16 +1237,22 @@ void PresetListPanel::procParamsChanged(
     const Glib::ustring& descr,
     const ParamsEdited* paramsEdited)
 {
-    if (ev == EvPhotoLoaded) {
+    if (ev == EvPhotoLoaded || ev == EvProfileChanged) {
+        // The panel can map before the first engine render. The coordinator
+        // passes the committed parameters here, whereas the worker may still
+        // be updating its own copy. A transient hover never changes these.
+        previewBaseline_ = *p;
+        previewBaselineValid_ = true;
+        previewFilled_ = fillMode_->get_active();
+        ++previewSerial_;
+        if (ev == EvProfileChanged) {
+            refreshPreviewsSoon();
+        }
         return;
     }
 
     // Previews show each preset over the current edit, so they follow it.
     refreshPreviewsSoon();
-
-    if (ev == EvProfileChanged) {
-        return;
-    }
 
     if (hasSavedParams_) {
         revertHoverPreview();
@@ -1236,6 +1270,8 @@ void PresetListPanel::procParamsChanged(
     }
 
     *custom_->pparams = *p;
+    // Reuse this snapshot when the edit settles, without another copy per tick.
+    previewBaselineValid_ = false;
     custom_->pedited->locallab.spots.clear();
     custom_->pedited->locallab.spots.resize(p->locallab.spots.size(),
         LocallabParamsEdited::LocallabSpotEdited(true));
@@ -1350,6 +1386,7 @@ void PresetListPanel::setInitialFileName(const Glib::ustring& filename)
 void PresetListPanel::storeCurrentValue()
 {
     cancelHover();
+    presetSearch_.clear();
     matches_.clear();
     searchIndex_ = -1;
     // The store is about to replace its entries; the worker holds pointers.
@@ -1430,6 +1467,7 @@ void PresetListPanel::profileFillModeToggled()
     } else {
         profileFillImage_->set_from_icon_name(modeOff_);
     }
+    queueThumbnailGeneration();
 }
 
 void PresetListPanel::writeOptions()
@@ -1819,38 +1857,40 @@ void PresetListPanel::setThumbnail(::Thumbnail* thm)
     openThm_ = thm;
 }
 
-void PresetListPanel::queueThumbnailGeneration()
+void PresetListPanel::queueThumbnailGeneration(unsigned int delayMs)
 {
     cancelThumbnailGeneration(false);
-
-    if (!openThm_) {
+    if (!openThm_ || !scrolledWin_->get_mapped() || !search_->get_text().empty()) {
         return;
     }
 
-    const unsigned int request = thumbGeneration_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    std::weak_ptr<std::atomic<bool>> alive = thumbAlive_;
+    // A map schedules work after GTK has allocated the cards. Only edits
+    // need a long settle period, never opening or scrolling the panel.
+    const auto start = [this]() {
+        startThumbnailGeneration();
+        return false;
+    };
+    thumbStart_ = delayMs
+        ? Glib::signal_timeout().connect(start, delayMs, G_PRIORITY_LOW)
+        : Glib::signal_idle().connect(start);
+}
 
-    Glib::signal_timeout().connect_once([this, alive, request]() {
-        const auto live = alive.lock();
-        if (live
-            && live->load(std::memory_order_acquire)
-            && request == thumbGeneration_.load(std::memory_order_acquire)) {
-            startThumbnailGeneration();
-        }
-    }, THUMB_START_DELAY_MS, G_PRIORITY_LOW);
+void PresetListPanel::viewportChanged()
+{
+    scrollReorder_.disconnect();
+    if (!openThm_ || thumbStart_.connected() || !scrolledWin_->get_mapped()
+            || !search_->get_text().empty()) {
+        return;
+    }
+    scrollReorder_ = Glib::signal_timeout().connect([this]() {
+        queueThumbnailGeneration();
+        return false;
+    }, 90);
 }
 
 void PresetListPanel::refreshPreviewsSoon()
 {
-    if (!openThm_) {
-        return;
-    }
-    if (scrolledWin_->get_mapped()) {
-        // Restarts the settle timer, so a slider drag renders once at the end.
-        queueThumbnailGeneration();
-    } else {
-        previewsStale_ = true;
-    }
+    queueThumbnailGeneration(THUMB_START_DELAY_MS);
 }
 
 void PresetListPanel::reapplyPreviews()
@@ -1868,27 +1908,23 @@ void PresetListPanel::reapplyPreviews()
 
 void PresetListPanel::startThumbnailGeneration()
 {
-    cancelThumbnailGeneration(false);
-
-    if (!openThm_ || !search_->get_text().empty()) return;
+    if (!openThm_ || !scrolledWin_->get_mapped() || !search_->get_text().empty()) {
+        return;
+    }
 
     ::Thumbnail* thumbnail = openThm_;
-    ProcParams baseline;
-    if (hasSavedParams_) {
-        baseline = savedParams_;
-    } else if (ipc_) {
-        ipc_->getParams(&baseline, false);
-    } else {
-        baseline = thumbnail->getProcParamsCopy();
-    }
     const bool filled = fillMode_->get_active();
-
-    // New inputs get a new serial; previews made from the old ones stay up
-    // until their replacements land. Same inputs: only the missing ones.
-    if (!previewBaselineValid_ || filled != previewFilled_ || baseline != previewBaseline_) {
-        previewBaseline_ = baseline;
-        previewFilled_ = filled;
+    if (!previewBaselineValid_) {
+        if (custom_) {
+            previewBaseline_ = *custom_->pparams;
+        } else {
+            previewBaseline_ = thumbnail->getProcParamsCopy();
+        }
         previewBaselineValid_ = true;
+        previewFilled_ = filled;
+        ++previewSerial_;
+    } else if (filled != previewFilled_) {
+        previewFilled_ = filled;
         ++previewSerial_;
     }
     const unsigned int serial = previewSerial_;
@@ -1905,19 +1941,25 @@ void PresetListPanel::startThumbnailGeneration()
     auto done = thumbThreadDone_;
     thumbnail->increaseRef();
 
-    thumbThread_ = std::thread([this, jobs, thumbnail, generation, serial, done, baseline, filled]() {
+    thumbThread_ = std::thread([this, jobs = std::move(jobs), thumbnail, generation, serial, done,
+                                baseline = previewBaseline_, filled]() {
 #ifdef _OPENMP
         // Preset thumbnails are generated serially on this background thread.
         // A nested full OpenMP team competes with the editor and remains
         // allocated after every image switch on Windows.
         omp_set_num_threads(1);
 #endif
-        for (const auto& job : jobs) {
-            if (thumbCancelled_.load(std::memory_order_acquire)
-                || generation != thumbGeneration_.load(std::memory_order_acquire)) {
-                break;
+        {
+            // Reuse only the decoded source. Each preset still uses its own
+            // merged parameters, rendering path and persisted-preview check.
+            ::Thumbnail::BaseHold keepBase(thumbnail);
+            for (const auto& job : jobs) {
+                if (thumbCancelled_.load(std::memory_order_acquire)
+                    || generation != thumbGeneration_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                generateThumbnail(job, thumbnail, generation, serial, baseline, filled);
             }
-            generateThumbnail(job, thumbnail, generation, serial, baseline, filled);
         }
         thumbnail->decreaseRef();
         done->store(true, std::memory_order_release);
@@ -1926,6 +1968,8 @@ void PresetListPanel::startThumbnailGeneration()
 
 void PresetListPanel::cancelThumbnailGeneration(bool wait)
 {
+    scrollReorder_.disconnect();
+    thumbStart_.disconnect();
     thumbCancelled_ = true;
     thumbGeneration_.fetch_add(1, std::memory_order_acq_rel);
     if (thumbThread_.joinable()) {
@@ -2014,39 +2058,26 @@ void PresetListPanel::generateThumbnail(const PreviewJob& job, ::Thumbnail* thum
 
 void PresetListPanel::collectPresetEntries(std::vector<PreviewJob>& jobs, unsigned int serial)
 {
-    // Favourites, then cards in open groups, then the rest.
-    std::vector<PreviewJob> later;
-    std::set<const ProfileStoreEntry*> seen;
-    const auto add = [&](const ProfileStoreEntry* entry, bool onScreen) {
-        if (!seen.insert(entry).second) {
-            return;
-        }
-        PreviewJob job{entry, favouriteKey(entry)};
-        if (job.key.empty()) {
-            return;
-        }
-        const auto cached = thumbCache_.find(job.key);
-        if (cached != thumbCache_.end() && cached->second.pixbuf && cached->second.serial == serial) {
-            return;
-        }
-        (onScreen ? jobs : later).push_back(std::move(job));
-    };
-    const auto visible = [&](Gtk::Button* card) {
-        int x = 0, y = 0;
-        return card && card->get_mapped() && card->translate_coordinates(*scrolledWin_, 0, 0, x, y)
-            && y < scrolledWin_->get_allocated_height() && y + card->get_allocated_height() > 0;
-    };
+    steep::PresetViewport<const ProfileStoreEntry*> viewport(scrolledWin_->get_allocated_height());
     for (const auto* cards : {&favCardMap_, &cardMap_}) {
         for (const auto& pair : *cards) {
-            if (visible(pair.second)) {
-                add(pair.first, true);
+            auto* card = pair.second;
+            int x = 0, y = 0;
+            if (card && card->get_mapped() && card->translate_coordinates(*scrolledWin_, 0, 0, x, y)) {
+                viewport.add(pair.first, y, card->get_allocated_height());
             }
         }
     }
-    for (const auto& pair : cardMap_) {
-        add(pair.first, false);
+    for (const auto* entry : viewport.ordered()) {
+        PreviewJob job{entry, favouriteKey(entry)};
+        if (job.key.empty()) {
+            continue;
+        }
+        const auto cached = thumbCache_.find(job.key);
+        if (cached == thumbCache_.end() || !cached->second.pixbuf || cached->second.serial != serial) {
+            jobs.push_back(std::move(job));
+        }
     }
-    jobs.insert(jobs.end(), later.begin(), later.end());
 }
 
 // ============================================================
@@ -2131,12 +2162,18 @@ void PresetListPanel::showCardContextMenu(GdkEventButton* event, const ProfileSt
         selectEntry(entry);
     });
 
-    if (!favouriteKey(entry).empty() && entry != customPSE_ && entry != lastSavedPSE_) {
+    const auto key = favouriteKey(entry);
+    if (!key.empty() && entry != customPSE_ && entry != lastSavedPSE_) {
         const bool starred = isFavourite(entry);
         cardMenu_->addItem(starred ? "star-gold-hollow-small" : "star-gold-small",
-                           M(starred ? "PRESET_FAVOURITE_REMOVE" : "PRESET_FAVOURITE_ADD"), [this, entry]() {
-            // The menu is still popping down; rebuild the cards once it has.
-            Glib::signal_idle().connect_once([this, entry]() { toggleFavourite(entry); });
+                           M(starred ? "PRESET_FAVOURITE_REMOVE" : "PRESET_FAVOURITE_ADD"),
+                           [this, key, alive = thumbAlive_]() {
+            // Wait until the menu has popped down before removing its card.
+            Glib::signal_idle().connect_once([this, key, alive]() {
+                if (alive->load()) {
+                    toggleFavourite(key);
+                }
+            });
         });
     }
 
@@ -2335,6 +2372,18 @@ void PresetListPanel::completeDrop(double x_root, double y_root)
     if (g_rename(srcPath.c_str(), dstPath.c_str()) == 0) {
         ProfileStore::getInstance()->parseProfiles();
     }
+}
+
+void PresetListPanel::resetDrag()
+{
+    dragEntry_ = nullptr;
+    if (dragActive_) {
+        dragActive_ = false;
+        if (auto win = scrolledWin_->get_window()) {
+            win->set_cursor();
+        }
+    }
+    clearDropHighlight();
 }
 
 void PresetListPanel::clearDropHighlight()

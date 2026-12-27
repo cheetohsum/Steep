@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <memory>
 
 #include <glibmm/thread.h>
 #include <glibmm/ustring.h>
@@ -35,12 +36,15 @@
 #include "imagesource.h"
 #include "improcfun.h"
 #include "labimage.h"
+#include "labresize.h"
+#include "labregion.h"
 #include "metadata.h"
 #include "mytime.h"
 #include "processingjob.h"
 #include "partnerimagestore.h"
 #include "procparams.h"
 #include "rawimagesource.h"
+#include "rawpipeline.h"
 #include "aidenoise.h"
 // Always built: lens blur reads scene depth with or without AI masking.
 #include "partnerdepthstore.h"
@@ -71,6 +75,7 @@ void adjust_radius(const T &default_param, double scale_factor, T &param)
 constexpr int FAILED_MASK_INPUT = -101;
 constexpr int FAILED_DEPTH_INPUT = -102;
 constexpr int FAILED_REPAIR = -103;
+constexpr int FAILED_OUTPUT = -104;
 
 class ImageProcessor
 {
@@ -219,28 +224,33 @@ private:
                 params.crop.y = 0;
             }
 
-            if ((params.crop.x + params.crop.w) > fw) {
+            if (params.crop.w > fw - params.crop.x) {
                 // crop overflow in the width dimension ; we trim it
                 params.crop.w = fw - params.crop.x;
             }
 
-            if ((params.crop.y + params.crop.h) > fh) {
+            if (params.crop.h > fh - params.crop.y) {
                 // crop overflow in the height dimension ; we trim it
                 params.crop.h = fh - params.crop.y;
             }
         }
 
-//    MyTime t1,t2;
-//    t1.set();
+        // A crop beginning exactly at the far edge can trim to zero.
+        // Stop before calculating scale or reading the source region.
+        if (params.crop.enabled && (params.crop.w <= 0 || params.crop.h <= 0)) {
+            if (!job->initialImage) {
+                initialImage->decreaseRef();
+            }
+            delete job;
+            errorCode = FAILED_OUTPUT;
+            return false;
+        }
 
         ipf_p.reset(new ImProcFunctions(&params, true));
         ImProcFunctions &ipf = * (ipf_p.get());
 
         imgsrc->setCurrentFrame(params.raw.bayersensor.imageNum);
-        float reddeha = 0.f;
-        float greendeha = 0.f;
-        float bluedeha = 0.f;
-        imgsrc->preprocess(params.raw, params.lensProf, params.coarse, reddeha, greendeha, bluedeha, params.dirpyrDenoise.enabled);
+        RawPipeline::preprocess(*imgsrc, params.raw, params.lensProf, params.coarse, params.dirpyrDenoise.enabled);
 
         if (pl) {
             pl->setProgress(0.20);
@@ -856,13 +866,9 @@ private:
         // Skipping it silently exported a noisy image.
         if (params.aiDenoise.enabled && params.aiDenoise.blend > 0) {
             auto& aidm = AIDenoiseManager::getInstance();
-            std::shared_ptr<const Imagefloat> dn;
-
-            if (aidm.isCacheValid(imgsrc->getFileName(), params.aiDenoise.isoConditioning)) {
-                dn = aidm.getCachedResult();
-                if (dn && (dn->getWidth() != baseImg->getWidth() || dn->getHeight() != baseImg->getHeight())) {
-                    dn.reset();
-                }
+            auto dn = aidm.getCachedResult(imgsrc->getFileName(), params, currWB);
+            if (dn && (dn->getWidth() != baseImg->getWidth() || dn->getHeight() != baseImg->getHeight())) {
+                dn.reset();
             }
 
             if (!dn) {
@@ -1642,10 +1648,6 @@ private:
 
         ipf.rgbProc(baseImg, labView, nullptr, curve1, curve2, curve, params.toneCurve.saturation, rCurve, gCurve, bCurve, satLimit, satLimitOpacity, ctColorCurve, ctOpacityCurve, opautili, clToningcurve, cl2Toningcurve, customToneCurve1, customToneCurve2, customToneCurvebw1, customToneCurvebw2, rrm, ggm, bbm, autor, autog, autob, expcomp, hlcompr, hlcomprthresh, dcpProf, as, histToneCurve, options.chunkSizeRGB, options.measure, filmLabTap.get());
 
-        if (filmLabTap) {
-            filmLabSnapshot.reset(new LabImage(*labView, true));
-        }
-
         if (settings->verbose) {
             printf("Output image / Auto B&W coefs:   R=%.2f   G=%.2f   B=%.2f\n", static_cast<double>(autor), static_cast<double>(autog), static_cast<double>(autob));
         }
@@ -1671,9 +1673,14 @@ private:
         customToneCurvebw1.Reset();
         customToneCurvebw2.Reset();
 
-        // Freeing baseImg because not used anymore
+        // rgbProc finished with the RGB input. Release it before copying
+        // its Lab output so the two full-resolution buffers don't overlap.
         delete baseImg;
         baseImg = nullptr;
+
+        if (filmLabTap) {
+            filmLabSnapshot.reset(new LabImage(*labView, true));
+        }
 
         if (pl) {
             pl->setProgress(0.55);
@@ -1725,7 +1732,7 @@ private:
             ipf.colorToningLabGrid(labView, 0, labView->W, 0, labView->H, false);
         }
 
-        ipf.colorGrading(labView, 0, labView->W, 0, labView->H, false);
+        ipf.colorGrading(labView, 0, labView->W, 0, labView->H, true);
 
         ipf.shadowsHighlights(labView, params.sh.enabled, params.sh.lab, params.sh.highlights, params.sh.shadows, params.sh.radius, 1, params.sh.htonalwidth, params.sh.stonalwidth);
 
@@ -2242,19 +2249,9 @@ private:
         framingArgs.params = &params;
         framingArgs.cropWidth = cw;
         framingArgs.cropHeight = ch;
-        {
-            int imw, imh;
-            double tmpScale = ipf.resizeScale(&params, fw, fh, imw, imh);
-            framingArgs.resizeWidth = imw;
-            framingArgs.resizeHeight = imh;
-            framingArgs.resizeScale = tmpScale;
-
-            // If upscaling is not permitted, keep original sizing
-            if ((cw < imw || ch < imh) && !params.resize.allowUpscaling) {
-                framingArgs.resizeWidth = cw;
-                framingArgs.resizeHeight = ch;
-                framingArgs.resizeScale = 1.0;
-            }
+        framingArgs.resizeScale = ipf.resizeScale(&params, fw, fh, framingArgs.resizeWidth, framingArgs.resizeHeight);
+        if (!params.resize.allowUpscaling) {
+            limitExportResize(cw, ch, framingArgs.resizeWidth, framingArgs.resizeHeight, framingArgs.resizeScale);
         }
 
         // If framing is not enabled, resize values simply pass through to output
@@ -2273,37 +2270,12 @@ private:
         bool labResize = params.resize.enabled && params.resize.method != "Nearest" &&
             (framingData.scale != 1.0 || params.prsharpening.enabled || framingData.enabled);
 
-        LabImage *tmplab = nullptr;
-        if (params.crop.enabled) {
-            if (labResize) { // crop lab data
-                tmplab = new LabImage(cw, ch);
-
-                for (int row = 0; row < ch; row++) {
-                    for (int col = 0; col < cw; col++) {
-                        tmplab->L[row][col] = labView->L[row + cy][col + cx];
-                        tmplab->a[row][col] = labView->a[row + cy][col + cx];
-                        tmplab->b[row][col] = labView->b[row + cy][col + cx];
-                    }
-                }
-
-                delete labView;
-                labView = tmplab;
-                cx = 0;
-                cy = 0;
-            }
-        }
-
-        if (labResize) { // resize lab data
-            int imw = framingData.imgWidth;
-            int imh = framingData.imgHeight;
-            if (labView->W != imw || labView->H != imh) {
-                // resize image
-                tmplab = new LabImage(imw, imh);
-                ipf.Lanczos(labView, tmplab, framingData.scale);
-                delete labView;
-                labView = tmplab;
-            }
-
+        if (labResize) {
+            const bool resample = cw != framingData.imgWidth || ch != framingData.imgHeight;
+            labView = cropResizeLab(std::unique_ptr<LabImage>(labView), params.crop,
+                                    framingData.imgWidth, framingData.imgHeight,
+                                    framingData.scale, resample).release();
+            cx = cy = 0;
             cw = labView->W;
             ch = labView->H;
 
@@ -2331,9 +2303,17 @@ private:
         Imagefloat* readyImg = nullptr;
 
         if (!job->linearWorkingProfile.empty()) {
-            Imagefloat linear(labView->W, labView->H);
-            ipf.lab2rgb(*labView, linear, job->linearWorkingProfile);
-            readyImg = linear.copySubRegion(cx, cy, cw, ch);
+            auto linear = std::make_unique<Imagefloat>(cw, ch);
+            // A prior Lab resize has already consumed the crop. Otherwise
+            // convert only the requested rectangle, directly into its image.
+            if (linear->getWidth() > 0 && linear->getHeight() > 0) {
+                if (cx == 0 && cy == 0 && cw == labView->W && ch == labView->H) {
+                    ipf.lab2rgb(*labView, *linear, job->linearWorkingProfile);
+                } else {
+                    labToRgbRegion(*labView, *linear, cx, cy, job->linearWorkingProfile);
+                }
+            }
+            readyImg = linear.release();
         } else {
             readyImg = ipf.lab2rgbOut(labView, cx, cy, cw, ch, params.icm);
         }
@@ -2345,16 +2325,33 @@ private:
         delete labView;
         labView = nullptr;
 
+        // An empty crop can return null, and Imagefloat reports a failed
+        // plane allocation by setting both dimensions to -1. A failed
+        // partner must not enter the cache as a usable image.
+        if (!readyImg || readyImg->getWidth() <= 0 || readyImg->getHeight() <= 0) {
+            delete readyImg;
+            if (!job->initialImage) {
+                initialImage->decreaseRef();
+            }
+            delete job;
+            errorCode = FAILED_OUTPUT;
+            return nullptr;
+        }
+
         if (bwonly) { //force BW r=g=b
             if (settings->verbose) {
                 printf("Force BW\n");
             }
 
-            for (int ccw = 0; ccw < cw; ccw++) {
-                for (int cch = 0; cch < ch; cch++) {
-                    readyImg->r(cch, ccw) = readyImg->g(cch, ccw);
-                    readyImg->b(cch, ccw) = readyImg->g(cch, ccw);
-                }
+            // Copy contiguous samples only, respecting each plane's row padding.
+            const int width = readyImg->getWidth();
+            const int height = readyImg->getHeight();
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static) if (size_t(width) * height >= 1024 * 1024)
+#endif
+            for (int y = 0; y < height; ++y) {
+                std::copy_n(readyImg->g(y), width, readyImg->r(y));
+                std::copy_n(readyImg->g(y), width, readyImg->b(y));
             }
         }
 
@@ -2466,43 +2463,31 @@ private:
         int imw, imh;
         double scale_factor = ipf.resizeScale(&params, fw, fh, imw, imh);
 
-        std::unique_ptr<LabImage> tmplab(new LabImage(fw, fh));
-        ipf.rgb2lab(*baseImg, *tmplab, params.icm.workingProfile);
-
-        if (params.crop.enabled) {
-            int cx = params.crop.x;
-            int cy = params.crop.y;
-            int cw = params.crop.w;
-            int ch = params.crop.h;
-
-            std::unique_ptr<LabImage> cropped(new LabImage(cw, ch));
-
-            for (int row = 0; row < ch; row++) {
-                for (int col = 0; col < cw; col++) {
-                    cropped->L[row][col] = tmplab->L[row + cy][col + cx];
-                    cropped->a[row][col] = tmplab->a[row + cy][col + cx];
-                    cropped->b[row][col] = tmplab->b[row + cy][col + cx];
-                }
-            }
-
-            tmplab = std::move(cropped);
-        }
-
         assert(params.resize.enabled);
-
-        // resize image
-        if (params.resize.allowUpscaling || (imw <= fw && imh <= fh)) {
-            std::unique_ptr<LabImage> resized(new LabImage(imw, imh));
-            ipf.Lanczos(tmplab.get(), resized.get(), scale_factor);
-            tmplab = std::move(resized);
+        const auto& crop = params.crop;
+        const int width = crop.enabled ? crop.w : fw;
+        const int height = crop.enabled ? crop.h : fh;
+        if (!params.resize.allowUpscaling) {
+            limitExportResize(width, height, imw, imh, scale_factor);
         }
 
-        adjust_procparams(scale_factor);
-
-        fw = imw;
-        fh = imh;
-
+        // Transform and scene blur have finished. Discard pixels outside
+        // the validated crop before allocating the intermediate Lab planes.
+        auto tmplab = std::make_unique<LabImage>(width, height);
+        rgbToLabRegion(*baseImg, *tmplab, crop.enabled ? crop.x : 0, crop.enabled ? crop.y : 0,
+                       params.icm.workingProfile);
         delete baseImg;
+        baseImg = nullptr;
+
+        // The crop is already consumed. Even at unit scale the fast path
+        // must filter the compact image with the original Lanczos taps.
+        auto resized = std::make_unique<LabImage>(imw, imh);
+        ipf.Lanczos(tmplab.get(), resized.get(), scale_factor);
+        tmplab = std::move(resized);
+        adjust_procparams(scale_factor);
+        fw = tmplab->W;
+        fh = tmplab->H;
+
         baseImg = new Imagefloat(fw, fh);
         ipf.lab2rgb(*tmplab, *baseImg, params.icm.workingProfile);
     }

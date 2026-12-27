@@ -24,6 +24,7 @@
 
 #include "array2D.h"
 #include "gauss.h"
+#include "detailcache.h"
 #include "labimage.h"
 #include "improcfun.h"
 #include "procparams.h"
@@ -32,7 +33,7 @@
 namespace rtengine
 {
 
-void ImProcFunctions::localContrast(LabImage *lab, float **destination, const rtengine::procparams::LocalContrastParams &localContrastParams, bool fftwlc, double scale)
+void ImProcFunctions::localContrast(LabImage *lab, float **destination, const rtengine::procparams::LocalContrastParams &localContrastParams, bool fftwlc, double scale, DetailCache* cache)
 {
     if (!localContrastParams.enabled) {
         return;
@@ -43,25 +44,32 @@ void ImProcFunctions::localContrast(LabImage *lab, float **destination, const rt
     const float a = localContrastParams.amount;
     const float dark = localContrastParams.darkness;
     const float light = localContrastParams.lightness;
-    array2D<float> buf(width, height);
-    float sigma = localContrastParams.radius / scale;
-    //printf("wi%i he=%i am=%f da=%f li=%f si=%f\n", width, height, a, dark, light, sigma);
-    if(!fftwlc) {
+    const float sigma = localContrastParams.radius / scale;
+    const bool reuse = cache && !fftwlc && cache->prepare({width, height, sigma}, lab->L);
+    array2D<float> buf;
+    if (!reuse) {
+        buf(width, height);
+    }
+    if (fftwlc) {
+        ImProcFunctions::fftw_convol_blur2(lab->L, buf, width, height, sigma, 0, 0);
+    } else if (!reuse) {
 #ifdef _OPENMP
         #pragma omp parallel if(multiThread)
 #endif
         gaussianBlur(lab->L, buf, width, height, sigma);
-    } else {
-        //OPENMP disabled
-        ImProcFunctions::fftw_convol_blur2(lab->L, buf, width, height, sigma, 0, 0);
     }
+    const bool capture = cache && !fftwlc && !reuse;
 #ifdef _OPENMP
     #pragma omp parallel for if(multiThread)
 #endif
 
     for (int y = 0; y < height; ++y) {
+        const float* const blurred = reuse ? cache->resultRow(y) : buf[y];
+        if (capture) {
+            cache->captureRow(y, lab->L[y], buf[y]);
+        }
         for (int x = 0; x < width; ++x) {
-            float bufval = (lab->L[y][x] - buf[y][x]) * a;
+            float bufval = (lab->L[y][x] - blurred[x]) * a;
 
             if (dark != 1 || light != 1) {
                 bufval *= (bufval > 0.f) ? light : dark;
@@ -69,6 +77,9 @@ void ImProcFunctions::localContrast(LabImage *lab, float **destination, const rt
 
             destination[y][x] = LIM(lab->L[y][x] + bufval, 0.0001f, 32767.f);
         }
+    }
+    if (capture) {
+        cache->finishCapture();
     }
 }
 

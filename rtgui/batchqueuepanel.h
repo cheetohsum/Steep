@@ -40,6 +40,7 @@ class BatchQueuePanel : public Gtk::Box,
     Gtk::Scale* zoomSlider;
     Gtk::Button* qStartStop;
     bool isQueueRunning_;
+    bool startAfterPreparation_ = false;
     Gtk::CheckButton* qAutoStart;
 
     Gtk::Entry* outdirTemplate;

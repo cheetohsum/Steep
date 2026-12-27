@@ -49,8 +49,11 @@
 #include "pixelsmap.h"
 #include "procparams.h"
 #include "rawimage.h"
+#include "rawsensorops.h"
+#include "rawpipeline.h"
 #include "rawimagesource_i.h"
 #include "rawimagesource.h"
+#include "edittrace.h"
 #include "opentrace.h"
 #include "rescale.h"
 #include "rt_math.h"
@@ -700,6 +703,7 @@ RawImageSource::RawImageSource()
     embProfile = nullptr;
     rgbSourceModified = false;
     opposedBackup_.valid = false;
+    previewBoxes_.reset();
 
     for (int i = 0; i < 4; ++i) {
         psRedBrightness[i] = psGreenBrightness[i] = psBlueBrightness[i] = 1.f;
@@ -1171,6 +1175,7 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
         return;
     }
 
+    const auto previousBoxBytes = previewBoxes_.bytes();
     bool iscolor = (hrp.method == "Color" || hrp.method == "Coloropp");
     const bool doClip = (chmax[0] >= clmax[0] || chmax[1] >= clmax[1] || chmax[2] >= clmax[2]) && !hrp.hrenabled && hrp.clampOOG;
     bool doHr = (hrp.hrenabled && !iscolor);
@@ -1184,9 +1189,16 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
 
                 HLRecovery_inpaint(red, green, blue, hrp.hlbl);
                 opposedBackup_.valid = false;
+                previewBoxes_.reset();
             } else if (hrp.method == "Coloropp"  && ctemp.getTemp() >= 0) {
                 float s[3] = { rm, gm, bm };
                 highlight_recovery_opposed(s, ctemp, hrp.hlth);
+                if (opposedBackup_.valid) {
+                    const auto& b = opposedBackup_;
+                    previewBoxes_.dirty(b.x, b.y, b.w, b.h);
+                } else {
+                    previewBoxes_.reset();
+                }
             }
 
             rgbSourceModified = true;
@@ -1218,106 +1230,155 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
     gm /= area;
     bm /= area;
 
-#ifdef _OPENMP
-    #pragma omp parallel if(!d1x)       // omp disabled for D1x to avoid race conditions (see Issue 1088 http://code.google.com/p/rawtherapee/issues/detail?id=1088)
-    {
-#endif
-        // render the requested image part
-        float line_red[imwidth] ALIGNED16;
-        float line_grn[imwidth] ALIGNED16;
-        float line_blue[imwidth] ALIGNED16;
-
-#ifdef _OPENMP
-        #pragma omp for schedule(dynamic,16)
-#endif
-
-        for (int ix = 0; ix < imheight; ix++) {
-            int i = sy1 + skip * ix;
-            i = std::min(i, maxy - skip); // avoid trouble
-
-            if (ri->getSensorType() == ST_BAYER || ri->getSensorType() == ST_FUJI_XTRANS || ri->get_colors() == 1 || ri->get_colors() == 3) {
-                for (int j = 0, jx = sx1; j < imwidth; j++, jx += skip) {
-                    jx = std::min(jx, maxx - skip); // avoid trouble
-
-                    float rtot = 0.f, gtot = 0.f, btot = 0.f;
-
-                    for (int m = 0; m < skip; m++)
-                        for (int n = 0; n < skip; n++) {
-                            rtot += red[i + m][jx + n];
-                            gtot += green[i + m][jx + n];
-                            btot += blue[i + m][jx + n];
-                        }
-
-                    rtot *= rm;
-                    gtot *= gm;
-                    btot *= bm;
-
-                    if (doClip) {
-                        // note: as hlmax[] can be larger than CLIP and we can later apply negative
-                        // exposure this means that we can clip away local highlights which actually
-                        // are not clipped. We have to do that though as we only check pixel by pixel
-                        // and don't know if this will transition into a clipped area, if so we need
-                        // to clip also surrounding to make a good colour transition
-                        rtot = CLIP(rtot);
-                        gtot = CLIP(gtot);
-                        btot = CLIP(btot);
-                    }
-
-                    line_red[j] = rtot;
-                    line_grn[j] = gtot;
-                    line_blue[j] = btot;
-                }
-            } else {
-                for (int j = 0, jx = sx1; j < imwidth; j++, jx += skip) {
-                    if (jx > maxx - skip) {
-                        jx = maxx - skip - 1;
-                    }
-
-                    float rtot, gtot, btot;
-                    rtot = gtot = btot = 0;
-
-                    for (int m = 0; m < skip; m++)
-                        for (int n = 0; n < skip; n++) {
-                            rtot += rawData[i + m][(jx + n) * 3 + 0];
-                            gtot += rawData[i + m][(jx + n) * 3 + 1];
-                            btot += rawData[i + m][(jx + n) * 3 + 2];
-                        }
-
-                    rtot *= rm;
-                    gtot *= gm;
-                    btot *= bm;
-
-                    if (doClip) {
-                        rtot = CLIP(rtot);
-                        gtot = CLIP(gtot);
-                        btot = CLIP(btot);
-                    }
-
-                    line_red[j] = rtot;
-                    line_grn[j] = gtot;
-                    line_blue[j] = btot;
-
-                }
-            }
-
-            //process all highlight recovery other than "Color"
-            if (doHr) {
-                hlRecovery(hrp.method, line_red, line_grn, line_blue, imwidth, hlmax);
-            }
-
-            if (d1x) {
-                transLineD1x(line_red, line_grn, line_blue, ix, image, tran, imwidth, imheight, d1xHeightOdd, doClip);
-            } else if (fuji) {
-                transLineFuji(line_red, line_grn, line_blue, ix, image, tran, imheight, fw);
-            } else {
-                transLineStandard(line_red, line_grn, line_blue, ix, image, tran, imwidth, imheight);
-            }
-
-        }
-
-#ifdef _OPENMP
+    auto* boxes = usesDemosaicPlanes && !d1x && !fuji && skip > 1 && !std::getenv("STEEP_NO_WB_BOXES")
+        ? previewBoxes_.acquire({sx1, sy1, imwidth, imheight, skip, maxx, maxy}) : nullptr;
+    if (previousBoxBytes != previewBoxes_.bytes()) {
+        syncMemAccount();
     }
+    if (boxes && edittrace::enabled()) {
+        edittrace::logf("wb-boxes ready=%d size=%dx%d skip=%d", int(boxes->ready), imwidth, imheight, skip);
+    }
+
+    // 1:1 ordinary sensor planes need no box sum or temporary line
+    // buffers. Keep the original path for line-based highlight recovery,
+    // clamped edge reads, D1X, SuperCCD and special orientations.
+    const int rotation = tran & TR_ROT;
+    const bool direct = usesDemosaicPlanes && skip == 1 && !doHr && !d1x && !fuji
+        && sx1 >= 0 && sy1 >= 0 && imwidth > 0 && imheight > 0
+        && imwidth <= maxx - sx1 && imheight <= maxy - sy1;
+    if (direct && rotation == TR_NONE) {
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
 #endif
+        for (int y = 0; y < imheight; ++y) {
+            rawops::gainRow(red[sy1 + y] + sx1, image->r(y), imwidth, rm, doClip);
+            rawops::gainRow(green[sy1 + y] + sx1, image->g(y), imwidth, gm, doClip);
+            rawops::gainRow(blue[sy1 + y] + sx1, image->b(y), imwidth, bm, doClip);
+        }
+    } else if (direct && (rotation == TR_R90 || rotation == TR_R270)) {
+        const bool clockwise = rotation == TR_R90;
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+#endif
+        for (int x = 0; x < imwidth; x += rawops::stripWidth) {
+            rawops::rotateStrip(red, image->r, sx1, sy1, imwidth, imheight, x, rm, doClip, clockwise);
+            rawops::rotateStrip(green, image->g, sx1, sy1, imwidth, imheight, x, gm, doClip, clockwise);
+            rawops::rotateStrip(blue, image->b, sx1, sy1, imwidth, imheight, x, bm, doClip, clockwise);
+        }
+    } else {
+#ifdef _OPENMP
+        #pragma omp parallel if(!d1x)       // omp disabled for D1x to avoid race conditions (see Issue 1088 http://code.google.com/p/rawtherapee/issues/detail?id=1088)
+        {
+#endif
+            // render the requested image part
+            float line_red[imwidth] ALIGNED16;
+            float line_grn[imwidth] ALIGNED16;
+            float line_blue[imwidth] ALIGNED16;
+
+#ifdef _OPENMP
+            #pragma omp for schedule(dynamic,16)
+#endif
+
+            for (int ix = 0; ix < imheight; ix++) {
+                int i = sy1 + skip * ix;
+                i = std::min(i, maxy - skip); // avoid trouble
+
+                if (ri->getSensorType() == ST_BAYER || ri->getSensorType() == ST_FUJI_XTRANS || ri->get_colors() == 1 || ri->get_colors() == 3) {
+                    for (int j = 0, jx = sx1; j < imwidth; j++, jx += skip) {
+                        jx = std::min(jx, maxx - skip); // avoid trouble
+
+                        float rtot = 0.f, gtot = 0.f, btot = 0.f;
+
+                        const auto pos = std::size_t(ix) * imwidth + j;
+                        if (boxes && boxes->reusable(jx, i)) {
+                            const auto& rgb = boxes->data[pos];
+                            rtot = rgb.r;
+                            gtot = rgb.g;
+                            btot = rgb.b;
+                        } else {
+                            for (int m = 0; m < skip; ++m) {
+                                for (int n = 0; n < skip; ++n) {
+                                    rtot += red[i + m][jx + n];
+                                    gtot += green[i + m][jx + n];
+                                    btot += blue[i + m][jx + n];
+                                }
+                            }
+                            if (boxes) {
+                                boxes->data[pos] = {rtot, gtot, btot};
+                            }
+                        }
+
+                        rtot *= rm;
+                        gtot *= gm;
+                        btot *= bm;
+
+                        if (doClip) {
+                            // note: as hlmax[] can be larger than CLIP and we can later apply negative
+                            // exposure this means that we can clip away local highlights which actually
+                            // are not clipped. We have to do that though as we only check pixel by pixel
+                            // and don't know if this will transition into a clipped area, if so we need
+                            // to clip also surrounding to make a good colour transition
+                            rtot = CLIP(rtot);
+                            gtot = CLIP(gtot);
+                            btot = CLIP(btot);
+                        }
+
+                        line_red[j] = rtot;
+                        line_grn[j] = gtot;
+                        line_blue[j] = btot;
+                    }
+                } else {
+                    for (int j = 0, jx = sx1; j < imwidth; j++, jx += skip) {
+                        if (jx > maxx - skip) {
+                            jx = maxx - skip - 1;
+                        }
+
+                        float rtot, gtot, btot;
+                        rtot = gtot = btot = 0;
+
+                        for (int m = 0; m < skip; m++)
+                            for (int n = 0; n < skip; n++) {
+                                rtot += rawData[i + m][(jx + n) * 3 + 0];
+                                gtot += rawData[i + m][(jx + n) * 3 + 1];
+                                btot += rawData[i + m][(jx + n) * 3 + 2];
+                            }
+
+                        rtot *= rm;
+                        gtot *= gm;
+                        btot *= bm;
+
+                        if (doClip) {
+                            rtot = CLIP(rtot);
+                            gtot = CLIP(gtot);
+                            btot = CLIP(btot);
+                        }
+
+                        line_red[j] = rtot;
+                        line_grn[j] = gtot;
+                        line_blue[j] = btot;
+
+                    }
+                }
+
+                //process all highlight recovery other than "Color"
+                if (doHr) {
+                    hlRecovery(hrp.method, line_red, line_grn, line_blue, imwidth, hlmax);
+                }
+
+                if (d1x) {
+                    transLineD1x(line_red, line_grn, line_blue, ix, image, tran, imwidth, imheight, d1xHeightOdd, doClip);
+                } else if (fuji) {
+                    transLineFuji(line_red, line_grn, line_blue, ix, image, tran, imheight, fw);
+                } else {
+                    transLineStandard(line_red, line_grn, line_blue, ix, image, tran, imwidth, imheight);
+                }
+
+            }
+
+#ifdef _OPENMP
+        }
+#endif
+    }
 
     if (fuji) {
         int a = ((tran & TR_ROT) == TR_R90 && image->getWidth() % 2 == 0) || ((tran & TR_ROT) == TR_R180 && image->getHeight() % 2 + image->getWidth() % 2 == 1) || ((tran & TR_ROT) == TR_R270 && image->getHeight() % 2 == 0);
@@ -1391,6 +1452,9 @@ void RawImageSource::getImage(const ColorTemp &ctemp, int tran, Imagefloat* imag
             case ST_NONE:
                 break;
         }
+    }
+    if (boxes) {
+        boxes->finish();
     }
 }
 
@@ -1505,6 +1569,8 @@ void RawImageSource::vflip(Imagefloat* image)
 
 int RawImageSource::load(const Glib::ustring &fname, bool firstFrameOnly)
 {
+    exposureStats_ = {};
+    dirpyrdenoiseExpComp = RT_INFINITY;
 
     MyTime t1, t2;
     t1.set();
@@ -1813,6 +1879,25 @@ int RawImageSource::load(const Glib::ustring &fname, bool firstFrameOnly)
 
 void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lensProf, const CoarseTransformParams& coarse, float &reddeha, float &greendeha, float &bluedeha,  bool prepareDenoise)
 {
+    preprocessImpl(raw, lensProf, coarse, reddeha, greendeha, bluedeha, prepareDenoise, true);
+}
+
+std::array<float, 3> RawPipeline::preprocess(ImageSource& source, const RAWParams& raw, const LensProfParams& lens,
+                                             const CoarseTransformParams& coarse, bool prepareDenoise)
+{
+    std::array<float, 3> black{};
+    if (auto* sensor = dynamic_cast<RawImageSource*>(&source)) {
+        sensor->preprocessImpl(raw, lens, coarse, black[0], black[1], black[2], prepareDenoise, false);
+    } else {
+        source.preprocess(raw, lens, coarse, black[0], black[1], black[2], prepareDenoise);
+    }
+    return black;
+}
+
+void RawImageSource::preprocessImpl(const RAWParams& raw, const LensProfParams& lensProf,
+                                    const CoarseTransformParams& coarse, float& reddeha, float& greendeha,
+                                    float& bluedeha, bool prepareDenoise, bool requestMinima)
+{
     // rawData is allocated in here; report it on every way out.
     const struct MemSync {
         RawImageSource* self;
@@ -1821,6 +1906,8 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
 
     // Whatever a precompute left in rawData is about to be replaced.
     fullQualityPrecompute.reset();
+    exposureStats_ = {};
+    dirpyrdenoiseExpComp = RT_INFINITY;
 //    BENCHFUN
     MyTime t1, t2;
     t1.set();
@@ -1828,8 +1915,7 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
     {
         // Recalculate the scaling coefficients, using auto WB if selected in the Preprocess WB param.
         // Auto WB gives us better demosaicing and CA auto-correct performance for strange white balance settings (such as UniWB)
-        float dummy_cblk[4] = { 0.f }; // Avoid overwriting c_black, see issue #5676
-        ri->get_colorsCoeff(ref_pre_mul, scale_mul, dummy_cblk, raw.preprocessWB.mode == RAWParams::PreprocessWB::Mode::AUTO);
+        ri->getPreprocessCoefficients(ref_pre_mul, scale_mul, raw.preprocessWB.mode == RAWParams::PreprocessWB::Mode::AUTO);
 
         refwb_red = ri->get_pre_mul(0) / ref_pre_mul[0];
         refwb_green = ri->get_pre_mul(1) / ref_pre_mul[1];
@@ -1892,12 +1978,25 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
         printf("Flat Field Correction:%s\n", rif->get_filename().c_str());
     }
 
-    if (numFrames == 4) {
+    // Scaling can read the decoded mosaic directly unless a preceding
+    // operation needs its own working copy or must measure unscaled pixels.
+    const bool applyGainMap = raw.ff_FromMetaData && isGainMapSupported();
+    const bool directScale = numFrames == 1 && !rid && !rif && !applyGainMap && !requestMinima
+        && ((ri->getSensorType() == ST_BAYER && !raw.bayersensor.Dehablack)
+            || (ri->getSensorType() == ST_FUJI_XTRANS && !raw.xtranssensor.Dehablackx));
+
+    if (directScale) {
+        if (!rawData) {
+            rawData(W, H);
+        }
+        minVals[0] = minVals[1] = minVals[2] = std::numeric_limits<float>::max();
+        reddeha = greendeha = bluedeha = 0.f;
+    } else if (numFrames == 4) {
         int bufferNumber = 0;
 
         for (unsigned int i = 0; i < 4; ++i) {
             if (i == currFrame) {
-                copyOriginalPixels(raw, ri, rid, rif, rawData, reddeha, greendeha, bluedeha);
+                copyOriginalPixels(raw, ri, rid, rif, rawData, reddeha, greendeha, bluedeha, requestMinima);
                 rawDataFrames[i] = &rawData;
             } else {
                 if (!rawDataBuffer[bufferNumber]) {
@@ -1906,7 +2005,7 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
 
                 rawDataFrames[i] = rawDataBuffer[bufferNumber].get();
                 ++bufferNumber;
-                copyOriginalPixels(raw, riFrames[i].get(), rid, rif, *rawDataFrames[i], reddeha, greendeha, bluedeha);
+                copyOriginalPixels(raw, riFrames[i].get(), rid, rif, *rawDataFrames[i], reddeha, greendeha, bluedeha, requestMinima);
             }
         }
     } else if (numFrames == 2 && currFrame == 2) { // average the frames
@@ -1915,8 +2014,8 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
         }
 
         rawDataFrames[1] = rawDataBuffer[0].get();
-        copyOriginalPixels(raw, riFrames[1].get(), rid, rif, *rawDataFrames[1], reddeha, greendeha, bluedeha);
-        copyOriginalPixels(raw, ri, rid, rif, rawData, reddeha, greendeha, bluedeha);
+        copyOriginalPixels(raw, riFrames[1].get(), rid, rif, *rawDataFrames[1], reddeha, greendeha, bluedeha, requestMinima);
+        copyOriginalPixels(raw, ri, rid, rif, rawData, reddeha, greendeha, bluedeha, requestMinima);
 
         for (int i = 0; i < H; ++i) {
             for (int j = 0; j < W; ++j) {
@@ -1924,14 +2023,14 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
             }
         }
     } else {
-        copyOriginalPixels(raw, ri, rid, rif, rawData, reddeha, greendeha, bluedeha);
+        copyOriginalPixels(raw, ri, rid, rif, rawData, reddeha, greendeha, bluedeha, requestMinima);
     }
 
     //FLATFIELD end
     MyTime tCopied;
     tCopied.set();
 
-    if (raw.ff_FromMetaData && isGainMapSupported()) {
+    if (applyGainMap) {
         applyDngGainMap(c_black, getMetaData()->getGainMaps());
     }
 
@@ -1975,6 +2074,8 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
         for (int i = 0; i < 4; ++i) {
             scaleColors(0, 0, W, H, raw, *rawDataFrames[i]);
         }
+    } else if (directScale) {
+        scaleColorsFrom(0, 0, W, H, raw, ri->data, rawData);
     } else {
         scaleColors(0, 0, W, H, raw, rawData); //+ + raw parameters for black level(raw.blackxx)
     }
@@ -2324,13 +2425,9 @@ void RawImageSource::preprocess(const RAWParams &raw, const LensProfParams &lens
     MyTime tCorrected;
     tCorrected.set();
 
+    exposureStats_.pendingDenoiseMargin = border;
     if (prepareDenoise) {
-        LUTu aehist;
-        int aehistcompr;
-        double clip = 0;
-        int brightness, contrast, black, hlcompr, hlcomprthresh;
-        getAutoExpHistogram(aehist, aehistcompr);
-        ImProcFunctions::getAutoExp(aehist, aehistcompr, clip, dirpyrdenoiseExpComp, brightness, contrast, black, hlcompr, hlcomprthresh);
+        denoiseExposure();
     }
 
     t2.set();
@@ -2443,6 +2540,7 @@ void RawImageSource::demosaic(const RAWParams &raw, bool autoContrast, double &c
 
     rgbSourceModified = false;
     opposedBackup_.valid = false;
+    previewBoxes_.reset();
 
     if (cache) {
         if (!redCache) {
@@ -3149,6 +3247,8 @@ void RawImageSource::retinex(const ColorManagementParams& cmp, const RetinexPara
 
     rgbSourceModified = false; // tricky handling for Color propagation
     opposedBackup_.valid = false;
+    previewBoxes_.reset();
+    syncMemAccount();
     t5.set();
 
     if (settings->verbose) {
@@ -3159,6 +3259,8 @@ void RawImageSource::retinex(const ColorManagementParams& cmp, const RetinexPara
 
 void RawImageSource::flush()
 {
+    // Batch exports may still need the already resolved scalar after flush.
+    exposureStats_ = {};
     delete redCache;
     redCache = nullptr;
     delete greenCache;
@@ -3201,6 +3303,7 @@ void RawImageSource::flush()
     rawDirty = true;
     rgbSourceModified = false;
     opposedBackup_.valid = false;
+    previewBoxes_.reset();
     fullQualityPrecompute.reset();
     syncMemAccount();
 }
@@ -3213,7 +3316,7 @@ std::size_t RawImageSource::estimatedBytes() const
             : 0;
     };
 
-    std::size_t total = plane(rawData) + plane(red) + plane(green) + plane(blue)
+    std::size_t total = previewBoxes_.bytes() + plane(rawData) + plane(red) + plane(green) + plane(blue)
         + plane(redloc) + plane(greenloc) + plane(blueloc);
 
     for (const array2D<float>* cached : {redCache, greenCache, blueCache}) {
@@ -3239,6 +3342,20 @@ std::size_t RawImageSource::estimatedBytes() const
 
 bool RawImageSource::precomputeFullQuality(const ProcParams& params, const std::atomic<bool>* abandon)
 {
+    return precomputeFullQualityImpl(params, abandon, true);
+}
+
+bool RawPipeline::precompute(ImageSource& source, const ProcParams& params, const std::atomic<bool>* abandon)
+{
+    if (auto* sensor = dynamic_cast<RawImageSource*>(&source)) {
+        return sensor->precomputeFullQualityImpl(params, abandon, false);
+    }
+    return source.precomputeFullQuality(params, abandon);
+}
+
+bool RawImageSource::precomputeFullQualityImpl(const ProcParams& params, const std::atomic<bool>* abandon,
+                                              bool requestMinima)
+{
     const struct AbandonScope {
         RawImageSource* self;
         ~AbandonScope() { self->precomputeAbandon = nullptr; }
@@ -3249,7 +3366,7 @@ bool RawImageSource::precomputeFullQuality(const ProcParams& params, const std::
     // moment, another program holding it) just means the editor demosaics
     // the usual way when the photo opens.
     try {
-        return precomputeFullQualityUnchecked(params);
+        return precomputeFullQualityUnchecked(params, requestMinima);
     } catch (const std::bad_alloc&) {
         fullQualityPrecompute.reset();
         std::fprintf(stderr, "Full-quality precompute skipped: out of memory\n");
@@ -3257,7 +3374,7 @@ bool RawImageSource::precomputeFullQuality(const ProcParams& params, const std::
     }
 }
 
-bool RawImageSource::precomputeFullQualityUnchecked(const ProcParams& params)
+bool RawImageSource::precomputeFullQualityUnchecked(const ProcParams& params, bool requestMinima)
 {
     fullQualityPrecompute.reset();
 
@@ -3276,7 +3393,8 @@ bool RawImageSource::precomputeFullQualityUnchecked(const ProcParams& params)
 
     // Exactly the calls the settled pipeline pass makes, in the same order.
     setCurrentFrame(params.raw.bayersensor.imageNum);
-    preprocess(params.raw, params.lensProf, params.coarse, result->reddeha, result->greendeha, result->bluedeha, true);
+    preprocessImpl(params.raw, params.lensProf, params.coarse, result->reddeha, result->greendeha,
+                   result->bluedeha, requestMinima || params.dirpyrDenoise.enabled, requestMinima);
 
     if (precomputeAbandoned()) {
         return false;
@@ -3348,6 +3466,8 @@ bool RawImageSource::adoptFullQualityFrom(ImageSource& other)
     swap(refwb_red, twin->refwb_red);
     swap(refwb_green, twin->refwb_green);
     swap(refwb_blue, twin->refwb_blue);
+    swap(exposureStats_, twin->exposureStats_);
+    swap(dirpyrdenoiseExpComp, twin->dirpyrdenoiseExpComp);
     swap(chmax, twin->chmax);
     swap(hlmax, twin->hlmax);
     swap(clmax, twin->clmax);
@@ -3356,7 +3476,9 @@ bool RawImageSource::adoptFullQualityFrom(ImageSource& other)
     swap(border, twin->border);
     swap(rgbSourceModified, twin->rgbSourceModified);
     opposedBackup_.valid = false;
+    previewBoxes_.reset();
     twin->opposedBackup_.valid = false;
+    twin->previewBoxes_.reset();
     swap(flatFieldAutoClipValue, twin->flatFieldAutoClipValue);
     swap(rawDirty, twin->rawDirty);
     swap(psRedBrightness, twin->psRedBrightness);
@@ -3416,7 +3538,7 @@ void RawImageSource::HLRecovery_Global(const ToneCurveParams &hrp)
 /* Copy original pixel data and
  * subtract dark frame (if present) from current image and apply flat field correction (if present)
  */
-void RawImageSource::copyOriginalPixels(const RAWParams &raw, RawImage *src, const RawImage *riDark, RawImage *riFlatFile, array2D<float> &rawData, float &reddeha, float &greendeha, float &bluedeha)
+void RawImageSource::copyOriginalPixels(const RAWParams &raw, RawImage *src, const RawImage *riDark, RawImage *riFlatFile, array2D<float> &rawData, float &reddeha, float &greendeha, float &bluedeha, bool requestMinima)
 {
     minVals[0] = minVals[1] = minVals[2] = std::numeric_limits<float>::max();
     const auto tmpfilters = ri->get_filters();
@@ -3468,12 +3590,16 @@ void RawImageSource::copyOriginalPixels(const RAWParams &raw, RawImage *src, con
     Copyright (c) Ingo Weyrich  2020 (heckflosse67@gmx.de)
 */
         
-        if (ri->getSensorType() == ST_BAYER) {
-            getMinValsBayer(rawData, ri->zeroIsBad());
-        } else {
-            getMinValsXtrans(rawData);
+        // Minima belong to this frame after dark subtraction and before flat
+        // correction. In manual mode only an explicit report needs the scan.
+        const bool bayer = ri->getSensorType() == ST_BAYER;
+        if (requestMinima || (bayer ? raw.bayersensor.Dehablack : raw.xtranssensor.Dehablackx)) {
+            if (bayer) {
+                getMinValsBayer(rawData, ri->zeroIsBad());
+            } else {
+                getMinValsXtrans(rawData);
+            }
         }
-        //
         reddeha = minVals[0] == std::numeric_limits<float>::max() ? 0.f : minVals[0];
         greendeha = minVals[1] == std::numeric_limits<float>::max() ? 0.f : minVals[1];
         bluedeha = minVals[2] == std::numeric_limits<float>::max() ? 0.f : minVals[2];
@@ -3534,6 +3660,12 @@ void RawImageSource::copyOriginalPixels(const RAWParams &raw, RawImage *src, con
 
 // Scale original pixels into the range 0 65535 using black offsets and multipliers
 void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const RAWParams &raw, array2D<float> &rawData)
+{
+    scaleColorsFrom(winx, winy, winw, winh, raw, static_cast<const array2D<float>&>(rawData), rawData);
+}
+
+void RawImageSource::scaleColorsFrom(int winx, int winy, int winw, int winh, const RAWParams& raw,
+                                     const float* const* source, array2D<float>& rawData)
 {
     chmax[0] = chmax[1] = chmax[2] = chmax[3] = 0; //channel maxima
     float black_lev[4] = {0.f};//black level
@@ -3605,13 +3737,8 @@ void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const R
 
             for (int row = winy; row < winy + winh; row ++)
             {
-                for (int col = winx; col < winx + winw; col++) {
-                    const int c = FC(row, col);                        // three colors,  0=R, 1=G,  2=B
-                    const int c4 = (c == 1 && !(row & 1)) ? 3 : c;    // four  colors,  0=R, 1=G1, 2=B, 3=G2
-                    const float val = max(0.f, rawData[row][col] - cblacksom[c4]) * scale_mul[c4];
-                    rawData[row][col] = val;
-                    tmpchmax[c] = max(tmpchmax[c], val);
-                }
+                rawops::scaleRow<false>(source[row] + winx, rawData[row] + winx, winw, row,
+                    [&](int i) { return FC(row, winx + i); }, cblacksom, scale_mul, tmpchmax);
             }
 
 #ifdef _OPENMP
@@ -3636,7 +3763,7 @@ void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const R
             for (int row = winy; row < winy + winh; row ++)
             {
                 for (int col = winx; col < winx + winw; col++) {
-                    const float val = max(0.f, rawData[row][col] - cblacksom[0]) * scale_mul[0];
+                    const float val = max(0.f, source[row][col] - cblacksom[0]) * scale_mul[0];
                     rawData[row][col] = val;
                     tmpchmax = max(tmpchmax, val);
                 }
@@ -3662,12 +3789,8 @@ void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const R
 
             for (int row = winy; row < winy + winh; row ++)
             {
-                for (int col = winx; col < winx + winw; col++) {
-                    const int c = ri->XTRANSFC(row, col);
-                    const float val = max(0.f, rawData[row][col] - cblacksom[c]) * scale_mul[c];
-                    rawData[row][col] = val;
-                    tmpchmax[c] = max(tmpchmax[c], val);
-                }
+                rawops::scaleRow<true>(source[row] + winx, rawData[row] + winx, winw, row,
+                    [&](int i) { return ri->XTRANSFC(row, winx + i); }, cblacksom, scale_mul, tmpchmax);
             }
 
 #ifdef _OPENMP
@@ -3694,7 +3817,7 @@ void RawImageSource::scaleColors(int winx, int winy, int winw, int winh, const R
             {
                 for (int col = winx; col < winx + winw; col++) {
                     for (int c = 0; c < 3; c++) {                 // three colors,  0=R, 1=G,  2=B
-                        const float val = max(0.f, rawData[row][3 * col + c] - cblacksom[c]) * scale_mul[c];
+                        const float val = max(0.f, source[row][3 * col + c] - cblacksom[c]) * scale_mul[c];
                         rawData[row][3 * col + c] = val;
                         tmpchmax[c] = max(tmpchmax[c], val);
                     }
@@ -4688,14 +4811,60 @@ void RawImageSource::hlRecovery(const std::string &method, float* red, float* gr
 
 //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-void RawImageSource::getAutoExpHistogram(LUTu & histogram, int& histcompr)
+static void histogramRowBounds(const RawImage* ri, int W, int H, bool fuji, int border,
+                               int x, int& start, int& end)
+{
+    if (fuji) {
+        const int fw = ri->get_FujiWidth();
+        start = std::abs(fw - x) + border;
+        end = min(H + W - fw - x, fw + x) - border;
+    } else {
+        start = border;
+        end = W - border;
+    }
+}
+
+static constexpr int exposureHistogramShift = 3;
+
+double RawPipeline::denoiseExposure(ImageSource& source)
+{
+    if (auto* sensor = dynamic_cast<RawImageSource*>(&source)) {
+        return sensor->denoiseExposure();
+    }
+    return source.getDirPyrDenoiseExpComp();
+}
+
+double RawImageSource::denoiseExposure()
+{
+    std::lock_guard<std::mutex> lock(exposureMutex_);
+    if (exposureStats_.pendingDenoiseMargin >= 0) {
+        const auto& bins = exposureHistogram(exposureStats_.pendingDenoiseMargin);
+        int brightness, contrast, black, hlcompr, hlcomprthresh;
+        ImProcFunctions::getAutoExp(bins, exposureHistogramShift, 0., dirpyrdenoiseExpComp,
+                                    brightness, contrast, black, hlcompr, hlcomprthresh);
+        exposureStats_.pendingDenoiseMargin = -1;
+    }
+    return dirpyrdenoiseExpComp;
+}
+
+void RawImageSource::getAutoExpHistogram(LUTu& histogram, int& histcompr)
+{
+    std::lock_guard<std::mutex> lock(exposureMutex_);
+    histcompr = exposureHistogramShift;
+    histogram = exposureHistogram(border);
+}
+
+// Caller holds exposureMutex_. The cache belongs to the preprocessed pixels,
+// so every new preprocessing pass (including a WB change) invalidates it.
+const LUTu& RawImageSource::exposureHistogram(int margin)
 {
     assert(checkRawDataDimensions(rawData, *ri, W, H));
-
-//    BENCHFUN
-    histcompr = 3;
-
-    histogram(65536 >> histcompr);
+    if (exposureStats_.bins && exposureStats_.margin == margin && exposureStats_.frame == currFrame) {
+        return *exposureStats_.bins;
+    }
+    constexpr int histcompr = exposureHistogramShift;
+    auto bins = std::make_unique<LUTu>(65536 >> histcompr);
+    LUTu& histogram = *bins;
     histogram.clear();
     const float refwb[3] = {static_cast<float>(refwb_red  / (1 << histcompr)), static_cast<float>(refwb_green / (1 << histcompr)), static_cast<float>(refwb_blue / (1 << histcompr))};
 
@@ -4709,9 +4878,9 @@ void RawImageSource::getAutoExpHistogram(LUTu & histogram, int& histcompr)
         #pragma omp for schedule(dynamic,16) nowait
 #endif
 
-        for (int i = border; i < H - border; i++) {
+        for (int i = margin; i < H - margin; i++) {
             int start, end;
-            getRowStartEnd(i, start, end);
+            histogramRowBounds(ri, W, H, fuji, margin, i, start, end);
 
             if (ri->getSensorType() == ST_BAYER) {
                 // precalculate factors to avoid expensive per pixel calculations
@@ -4769,10 +4938,16 @@ void RawImageSource::getAutoExpHistogram(LUTu & histogram, int& histcompr)
             histogram += tmphistogram;
         }
     }
+    exposureStats_.bins = std::move(bins);
+    exposureStats_.margin = margin;
+    exposureStats_.frame = currFrame;
+    return *exposureStats_.bins;
 }
 
 // Histogram MUST be 256 in size; gamma is applied, blackpoint and gain also
-void RawImageSource::getRAWHistogram(LUTu & histRedRaw, LUTu & histGreenRaw, LUTu & histBlueRaw)
+static void computeRawHistogram(const RawImage* ri, int W, int H, bool fuji, int border,
+                                const float* c_white, const float* cblacksom,
+                                LUTu& histRedRaw, LUTu& histGreenRaw, LUTu& histBlueRaw)
 {
 //    BENCHFUN
     histRedRaw.clear();
@@ -4788,7 +4963,7 @@ void RawImageSource::getRAWHistogram(LUTu & histRedRaw, LUTu & histGreenRaw, LUT
                             multScale / (c_white[3] - cblacksom[3])
                           };
 
-    const bool fourColours = ri->getSensorType() == ST_BAYER && ((mult[1] != mult[3] || cblacksom[1] != cblacksom[3]) || FC(0, 0) == 3 || FC(0, 1) == 3 || FC(1, 0) == 3 || FC(1, 1) == 3);
+    const bool fourColours = ri->getSensorType() == ST_BAYER && ((mult[1] != mult[3] || cblacksom[1] != cblacksom[3]) || ri->FC(0, 0) == 3 || ri->FC(0, 1) == 3 || ri->FC(1, 0) == 3 || ri->FC(1, 1) == 3);
 
     constexpr int histoSize = 65536;
     LUTu hist[4];
@@ -4839,13 +5014,13 @@ void RawImageSource::getRAWHistogram(LUTu & histRedRaw, LUTu & histGreenRaw, LUT
 
         for (int i = border; i < H - border; i++) {
             int start, end;
-            getRowStartEnd(i, start, end);
+            histogramRowBounds(ri, W, H, fuji, border, i, start, end);
 
             if (ri->getSensorType() == ST_BAYER) {
                 int j;
-                int c1 = FC(i, start);
+                int c1 = ri->FC(i, start);
                 c1 = (fourColours && c1 == 1 && !(i & 1)) ? 3 : c1;
-                int c2 = FC(i, start + 1);
+                int c2 = ri->FC(i, start + 1);
                 c2 = (fourColours && c2 == 1 && !(i & 1)) ? 3 : c2;
 
                 for (j = start; j < end - 1; j += 2) {
@@ -4930,16 +5105,22 @@ void RawImageSource::getRAWHistogram(LUTu & histRedRaw, LUTu & histGreenRaw, LUT
 
 //%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-void RawImageSource::getRowStartEnd(int x, int &start, int &end)
+void RawImageSource::getRAWHistogram(LUTu& r, LUTu& g, LUTu& b)
 {
-    if (fuji) {
-        int fw = ri->get_FujiWidth();
-        start = std::abs(fw - x) + border;
-        end = min(H + W - fw - x, fw + x) - border;
-    } else {
-        start = border;
-        end = W - border;
-    }
+    computeRawHistogram(ri, W, H, fuji, border, c_white, cblacksom, r, g, b);
+}
+
+std::function<void(LUTu&, LUTu&, LUTu&)> RawImageSource::rawHistogramReader() const
+{
+    // riFrames owns the decoded pixels. Demosaic changes the active border
+    // after preprocessing, so a deferred read must keep the earlier value.
+    std::array<float, 4> white, black;
+    std::copy_n(c_white, white.size(), white.begin());
+    std::copy_n(cblacksom, black.size(), black.begin());
+    return [frame = ri, w = W, h = H, diagonal = fuji, margin = border, white, black]
+           (LUTu& r, LUTu& g, LUTu& b) {
+        computeRawHistogram(frame, w, h, diagonal, margin, white.data(), black.data(), r, g, b);
+    };
 }
 
 
@@ -9234,6 +9415,7 @@ bool RawImageSource::restoreOpposedSource()
     }
 
     const OpposedBackup& b = opposedBackup_;
+    previewBoxes_.dirty(b.x, b.y, b.w, b.h);
     float** const planes[3] = { red, green, blue };
     const std::size_t planeSize = static_cast<std::size_t>(b.w) * b.h;
 

@@ -19,6 +19,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <memory>
@@ -27,6 +29,7 @@
 
 #include "guiutils.h"
 #include "hidpi.h"
+#include "previewregions.h"
 #include "threadutils.h"
 
 #include "rtengine/noncopyable.h"
@@ -65,6 +68,8 @@ protected:
     MyMutex previewImgMutex;
     Glib::RefPtr<Gdk::Pixbuf> previewImg;
     bool previewImgReferencesEngineData;
+    // Protected by previewImgMutex. An engine update can change pixels in place.
+    std::uint64_t previewRevision_ = 0;
     std::function<void()> firstEngineImageReadyCallback;
     std::function<void()> engineImageReadyCallback;
 
@@ -99,10 +104,17 @@ public:
     /// cost (17 ms vs 4 ms for a 2560x1440 canvas) matters more than its look.
     Glib::RefPtr<Gdk::Pixbuf> getRoughImage(ImageCoord pos, hidpi::ScaledDeviceSize desiredSize, double zoom,
                                             Gdk::InterpType interp = Gdk::INTERP_BILINEAR);
+    struct PreviewPatch {
+        Glib::RefPtr<Gdk::Pixbuf> pixbuf;
+        int x = 0, y = 0; // device pixels from the original blit origin
+    };
+    using PreviewPatches = std::array<PreviewPatch, 4>;
+    PreviewPatches getRoughImagePatches(ImageCoord pos, hidpi::ScaledDeviceSize desiredSize, double zoom,
+                                        Gdk::InterpType interp, const steep::preview::CoveredPixels& covered);
     hidpi::DevicePixbuf getRoughImage(hidpi::LogicalSize desiredSize, int deviceScale, double& outLogicalZoom);
     /// Display zoom (relative to the full image) a fit into desiredSize
     /// would use — pure math, no scaling. 0 if no preview is loaded.
-    double getFitLogicalZoom(hidpi::LogicalSize desiredSize);
+    double getFitLogicalZoom(hidpi::LogicalSize desiredSize, std::uint64_t& revision);
 
     // Downsample the latest monitor-space engine result without first copying
     // the full editor preview. imageScale is output pixels per full-size pixel.

@@ -19,6 +19,7 @@
 #pragma once
 
 #include "steeppopup.h"
+#include "presetsearch.h"
 
 #include "guiutils.h"
 #include "rtsigc.h"
@@ -128,7 +129,8 @@ private:
                           int key, bool expandedByDefault, bool isFolder, int spacing);
     Glib::ustring favouriteKey(const ProfileStoreEntry* entry) const;
     bool isFavourite(const ProfileStoreEntry* entry) const;
-    void toggleFavourite(const ProfileStoreEntry* entry);
+    void toggleFavourite(const Glib::ustring& key);
+    void syncFavourites();
 
     // Selection
     void selectEntry(const ProfileStoreEntry* entry, bool fireChange = true);
@@ -151,7 +153,8 @@ private:
     void cancelHover();
 
     // Thumbnail generation
-    void queueThumbnailGeneration();
+    void queueThumbnailGeneration(unsigned int delayMs = 0);
+    void viewportChanged();
     void startThumbnailGeneration();
     void cancelThumbnailGeneration(bool wait);
     void reapThumbnailThreads(bool wait);
@@ -174,6 +177,7 @@ private:
     Gtk::SearchEntry* search_ = nullptr;
     void showQuickLooks();
     sigc::connection scrollReorder_;
+    steep::PresetSearch<ProfileStoreEntry> presetSearch_;
     std::vector<Glib::ustring> recent_;
     std::vector<const ProfileStoreEntry*> matches_;
     int searchIndex_ = -1;
@@ -198,11 +202,16 @@ private:
     // Card tracking
     std::map<const ProfileStoreEntry*, Gtk::Button*> cardMap_;
     // The second card a favourite gets in the Favourites group.
+    Gtk::Box* favouritesSection_ = nullptr;
+    Gtk::FlowBox* favouritesFlow_ = nullptr;
+    std::vector<const ProfileStoreEntry*> favouriteOrder_;
     std::map<const ProfileStoreEntry*, Gtk::Button*> favCardMap_;
     // Every image showing a preset's preview, by preset key (folder/label).
     struct CardImage {
         RTImage* image;
         Glib::ustring icon;   // shown until the preview is ready
+        const ProfileStoreEntry* entry;
+        bool favourite;
     };
     std::map<Glib::ustring, std::vector<CardImage>> previewImages_;
     bool builtWithWrappers_ = false;
@@ -242,7 +251,7 @@ private:
     bool previewBaselineValid_ = false;
     bool previewFilled_ = false;
     unsigned int previewSerial_ = 0;
-    bool previewsStale_ = false;
+    sigc::connection thumbStart_;
     RtScopedConnection scaleConn_;
     std::thread thumbThread_;
     std::shared_ptr<std::atomic<bool>> thumbThreadDone_;
@@ -281,6 +290,7 @@ private:
     void highlightDropTarget(double x, double y);
     void completeDrop(double x, double y);
     void clearDropHighlight();
+    void resetDrag();
 
     static PartialPasteDlg* partialProfileDlg_;
     static Gtk::Window* parent_;

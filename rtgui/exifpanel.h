@@ -24,6 +24,7 @@
 #include <unordered_set>
 
 #include "toolpanel.h"
+#include "exifselection.h"
 
 namespace rtengine
 {
@@ -99,6 +100,7 @@ private:
 
     std::unordered_set<std::string> initial_active_keys_;
     std::unordered_set<std::string> cur_active_keys_;
+    steep::ExifSelection selection_;
 
     rtengine::ProgressListener *pl_;
 

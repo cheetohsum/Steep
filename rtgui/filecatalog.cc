@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <functional>
 #include <iterator>
 #include <iostream>
 #include <iomanip>
@@ -43,18 +45,22 @@
 #include "rtengine/rt_math.h"
 #include "rtengine/procparams.h"
 
+#include "albumscan.h"
 #include "backgroundtasks.h"
 #include "batchqueue.h"
 #include "batchqueueentry.h"
+#include "browserbulk.h"
 #include "cacheimagedata.h"
 #include "cachemanager.h"
 #include "coarsepanel.h"
 #include "filepanel.h"
+#include "folderrefresh.h"
 #include "editorpanel.h"
 #include "windows/rtwindow.h"
 #include "guiutils.h"
 #include "motion.h"
 #include "imagescanhelpers.h"
+#include "sidecarscan.h"
 #include "inspector.h"
 #include "multilangmgr.h"
 #include "options.h"
@@ -269,7 +275,8 @@ void getFilesRecursively(
     int max_depth,
     int &dir_quota,
     std::vector<Glib::ustring> &file_names,
-    std::vector<Glib::RefPtr<Gio::File>> *directories_explored)
+    std::vector<Glib::RefPtr<Gio::File>> *directories_explored,
+    steep::browser::PendingPhotoChecks* checks = nullptr)
 {
     const auto& options = App::get().options();
     try {
@@ -278,6 +285,7 @@ void getFilesRecursively(
         static const auto enumerate_attrs =
             std::string(G_FILE_ATTRIBUTE_STANDARD_NAME) + "," +
             G_FILE_ATTRIBUTE_STANDARD_TYPE + "," +
+            G_FILE_ATTRIBUTE_STANDARD_IS_SYMLINK + "," +
             G_FILE_ATTRIBUTE_STANDARD_IS_HIDDEN + "," +
             G_FILE_ATTRIBUTE_STANDARD_SIZE;
         auto enumerator = dir->enumerate_children(
@@ -301,10 +309,11 @@ void getFilesRecursively(
                     continue;
                 }
 
-                if (file->get_file_type() == Gio::FILE_TYPE_DIRECTORY) {
+                const auto type = file->get_file_type();
+                if (type == Gio::FILE_TYPE_DIRECTORY) {
                     if (max_depth > 0 && dir_quota > 0) {
                         const Glib::ustring child_dir_path = Glib::build_filename(dir_path, file->get_name());
-                        getFilesRecursively(child_dir_path, max_depth - 1, --dir_quota, file_names, directories_explored);
+                        getFilesRecursively(child_dir_path, max_depth - 1, --dir_quota, file_names, directories_explored, checks);
                     }
                     continue;
                 }
@@ -315,6 +324,9 @@ void getFilesRecursively(
                 }
 
                 file_names.emplace_back(Glib::build_filename(dir_path, fname));
+                if (checks) {
+                    checks->listed(file_names.back().raw(), type == Gio::FILE_TYPE_REGULAR, file->is_symlink());
+                }
             } catch (const Glib::Exception& exception) {
                 if (rtengine::settings->verbose) {
                     std::cerr << exception.what() << std::endl;
@@ -1377,6 +1389,12 @@ void FileCatalog::closeDir ()
 
     dirMonitors.clear();
 
+    // Album and global views are mutually exclusive. Their IO workers
+    // use the same cancellation slot, never the catalog pointer.
+    if (globalScanCancel_) {
+        *globalScanCancel_ = true;
+    }
+
     // ignore old requests
     ++selectedDirectoryId;
     earlySelectDone_ = false;
@@ -1686,43 +1704,17 @@ void FileCatalog::dirSelected (const Glib::ustring& dirname, const Glib::ustring
                 if (viewportFillDispatch) {
                     --viewportFillBatchesRemaining;
                 }
-                const bool dispatchBeforePrecompute = firstDispatch || viewportFillDispatch;
 
                 if (dirId != selectedDirectoryId.load(std::memory_order_relaxed)) {
                     return;
                 }
 
-                std::vector<Glib::ustring> rawFiles;
-                rawFiles.reserve(batchToDispatch->size());
-                for (const auto& f : *batchToDispatch) {
-                    if (isRawNavigationBenchmarkPath(f)) {
-                        rawFiles.push_back(f);
-                    }
-                }
-                if (dispatchBeforePrecompute) {
-                    idle_register.add(
-                        [this, dirId, batchToDispatch, batchKeys]() -> bool {
-                            if (dirId == selectedDirectoryId.load()) {
-                                addFiles(std::move(*batchToDispatch), std::move(*batchKeys));
-                            }
-
-                            return false;
-                        },
-                        (firstDispatch || viewportFillDispatch) ? G_PRIORITY_HIGH_IDLE : G_PRIORITY_DEFAULT_IDLE
-                    );
-
-                    // Keep the early UI dispatches immediate. Only the first
-                    // batch gets synchronous warmup; the next viewport-fill
-                    // batches should not compete with preview workers for
-                    // cache locks and disk probes.
-                    if (firstDispatch) {
-                        const auto precomputeFiles = std::make_shared<std::vector<Glib::ustring>>(*batchToDispatch);
-                        cacheMgr->precomputeEntryMD5(*precomputeFiles, firstBatchPrecomputeThreshold);
-                    }
-
-                    return;
-                }
-
+                // addFiles moves each string out of this batch. The idle can
+                // run as soon as it is registered, so take our own paths
+                // before publishing it. Viewport batches need no warmup.
+                const auto precomputeFiles = viewportFillDispatch
+                    ? std::vector<Glib::ustring>{}
+                    : *batchToDispatch;
                 idle_register.add(
                     [this, dirId, batchToDispatch, batchKeys]() -> bool {
                         if (dirId == selectedDirectoryId.load()) {
@@ -1733,9 +1725,19 @@ void FileCatalog::dirSelected (const Glib::ustring& dirname, const Glib::ustring
                     G_PRIORITY_HIGH_IDLE
                 );
 
-                cacheMgr->precomputeMD5(*batchToDispatch, STEADY_DIRECTORY_SCAN_THRESHOLD);
-
-                cacheMgr->precomputeEntryMD5(rawFiles, STEADY_DIRECTORY_SCAN_THRESHOLD, false, false);
+                if (firstDispatch) {
+                    cacheMgr->precomputeEntryMD5(precomputeFiles, firstBatchPrecomputeThreshold);
+                } else if (!viewportFillDispatch) {
+                    cacheMgr->precomputeMD5(precomputeFiles, STEADY_DIRECTORY_SCAN_THRESHOLD);
+                    std::vector<Glib::ustring> rawFiles;
+                    rawFiles.reserve(precomputeFiles.size());
+                    for (const auto& f : precomputeFiles) {
+                        if (isRawNavigationBenchmarkPath(f)) {
+                            rawFiles.push_back(f);
+                        }
+                    }
+                    cacheMgr->precomputeEntryMD5(rawFiles, STEADY_DIRECTORY_SCAN_THRESHOLD, false, false);
+                }
             };
 
             const bool completed = getFilesRecursivelyStreaming(
@@ -2120,7 +2122,7 @@ bool FileCatalog::processPendingPreviews_()
         // put it into the "full directory" browser
         fdn->setImageAreaToolListener(iatlistener);
 
-        {
+        if (!pinnedPartners_.empty()) {
             const auto pin = pinnedPartners_.find(catalogPathKey(fdn->filename));
 
             if (pin != pinnedPartners_.end()) {
@@ -2852,17 +2854,24 @@ void FileCatalog::deleteRequested(const std::vector<FileBrowserEntry*>& tbe, boo
         const auto filenamesForDelete = std::make_shared<std::vector<Glib::ustring>>(std::move(filenames));
         const auto batchPathsForDelete = std::make_shared<std::vector<std::pair<Glib::ustring, Glib::ustring>>>(std::move(batchPaths));
         steep::runBackground([filenamesForDelete, batchPathsForDelete, paramExt]() {
+            // A deferred rating save must not recreate a deleted sidecar.
+            prepareThumbnailDeletion(*filenamesForDelete);
             for (const auto& fname : *filenamesForDelete) {
                 // delete from cache
                 cacheMgr->deleteEntry(fname);
                 // delete from file system
-                ::g_remove(fname.c_str());
+                const bool removed = ::g_remove(fname.c_str()) == 0 || errno == ENOENT;
+                if (!removed) {
+                    finishThumbnailDeletion(fname, false);
+                    continue;
+                }
                 // delete paramfile if found
                 ::g_remove((fname + paramExt).c_str());
                 ::g_remove((removeExtension(fname) + paramExt).c_str());
                 // delete .thm file
                 ::g_remove((removeExtension(fname) + ".thm").c_str());
                 ::g_remove((removeExtension(fname) + ".THM").c_str());
+                finishThumbnailDeletion(fname, true);
             }
 
             for (const auto& bp : *batchPathsForDelete) {
@@ -2902,14 +2911,13 @@ void FileCatalog::copyMoveRequested(const std::vector<FileBrowserEntry*>& tbe, b
     if( fc.run() == Gtk::RESPONSE_OK ) {
         options.lastCopyMovePath = fc.get_current_folder();
 
-        // iterate through selected files
-        for (unsigned int i = 0; i < tbe.size(); i++) {
-            Glib::ustring src_fPath = tbe[i]->filename;
+        const auto transfer = [&](FileBrowserEntry* entry, std::set<Glib::ustring>& moved) {
+            Glib::ustring src_fPath = entry->filename;
             Glib::ustring src_Dir = Glib::path_get_dirname(src_fPath);
             Glib::RefPtr<Gio::File> src_file = Gio::File::create_for_path ( src_fPath );
 
             if( !src_file ) {
-                continue;    // if file is missing - skip it
+                return;    // if file is missing - skip it
             }
 
             Glib::ustring fname = src_file->get_basename();
@@ -2921,7 +2929,7 @@ void FileCatalog::copyMoveRequested(const std::vector<FileBrowserEntry*>& tbe, b
             Glib::ustring dest_fPath_param = dest_fPath + App::PARAM_FILE_EXTENSION;
 
             if (moveRequested && (src_Dir == options.lastCopyMovePath)) {
-                continue;
+                return;
             }
 
             /* comparison of src_Dir and dest_Dir is done per image for compatibility with
@@ -2933,26 +2941,18 @@ void FileCatalog::copyMoveRequested(const std::vector<FileBrowserEntry*>& tbe, b
             while(!filecopymovecomplete) {
                 // check for filename conflicts at destination - prevent overwriting (actually RT will crash on overwriting attempt)
                 if (!Glib::file_test(dest_fPath, Glib::FILE_TEST_EXISTS) && !Glib::file_test(dest_fPath_param, Glib::FILE_TEST_EXISTS)) {
+                    waitForThumbnailSaves(entry->thumbnail, moveRequested);
                     // copy/move file to destination
                     Glib::RefPtr<Gio::File> dest_file = Gio::File::create_for_path ( dest_fPath );
 
                     if (moveRequested) {
-                        // move file
-                        src_file->move(dest_file);
-                        // re-attach cache files
-                        cacheMgr->renameEntry (src_fPath, tbe[i]->thumbnail->getMD5(), dest_fPath);
-                        // remove from browser
-                        fileBrowser->delEntry (src_fPath);
-                        const std::string srcKey = catalogPathKey(src_fPath);
-                        queuedPreviewKeys_.erase(srcKey);
-                        fileNameList.erase(
-                            std::remove_if(fileNameList.begin(), fileNameList.end(),
-                                [&srcKey](const Glib::ustring& fname) {
-                                    return catalogPathKey(fname) == srcKey;
-                                }),
-                            fileNameList.end());
-
-                        previewsLoaded--;
+                        if (!src_file->move(dest_file)) {
+                            return;
+                        }
+                        // The source has moved even if updating the cache or
+                        // moving its sidecar later fails.
+                        moved.insert(src_fPath);
+                        cacheMgr->renameEntry(src_fPath, entry->thumbnail->getMD5(), dest_fPath);
                     } else {
                         src_file->copy(dest_file);
                     }
@@ -2988,11 +2988,22 @@ void FileCatalog::copyMoveRequested(const std::vector<FileBrowserEntry*>& tbe, b
                     i_copyindex++;
                 }
             }//while
-        } // i<tbe.size() loop
+        };
 
-        redrawAll ();
+        steep::browser::transferSelection<Glib::ustring>(tbe, transfer, [&](const std::set<Glib::ustring>& moved) {
+            steep::browser::removeCatalogPaths(moved, fileNameList, queuedPreviewKeys_, catalogPathKey);
+            const auto removed = fileBrowser->delEntries(moved);
+            previewsLoaded = std::max(0, previewsLoaded - static_cast<int>(removed.size()));
+            for (auto* entry : removed) {
+                delete entry;
+            }
+            _refreshProgressBar();
+        });
 
-        _refreshProgressBar();
+        if (!moveRequested) {
+            redrawAll();
+            _refreshProgressBar();
+        }
     } // Gtk::RESPONSE_OK
 }
 
@@ -3173,6 +3184,7 @@ void FileCatalog::renameRequested(const std::vector<FileBrowserEntry*>& tbe)
                 } else {
                     success = true;
 
+                    waitForThumbnailSaves(tbe[i]->thumbnail, true);
                     if (::g_rename (ofname.c_str (), nfname.c_str ()) == 0) {
                         cacheMgr->renameEntry (ofname, tbe[i]->thumbnail->getMD5(), nfname);
                         ::g_remove((ofname + App::PARAM_FILE_EXTENSION).c_str ());
@@ -3948,6 +3960,37 @@ void FileCatalog::scheduleFilterApply ()
     }, Glib::PRIORITY_DEFAULT_IDLE);
 }
 
+namespace {
+
+using AlbumScan = steep::browser::AlbumScan<Glib::ustring>;
+
+// Only one batch can be in flight. A switch invalidates both queued
+// probes and completed batches waiting for GTK, without waiting on IO.
+void queueAlbumBatch(const std::shared_ptr<AlbumScan>& scan,
+                     const std::shared_ptr<std::atomic<bool>>& cancel,
+                     const std::function<bool(AlbumScan&)>& publish)
+{
+    steep::runBackground([scan, cancel, publish]() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(16);
+        const auto exists = [](const Glib::ustring& path) {
+            return Glib::file_test(path, Glib::FILE_TEST_EXISTS);
+        };
+        if (!scan->read(*cancel, exists, catalogPathKey, [deadline]() {
+                return std::chrono::steady_clock::now() >= deadline;
+            })) {
+            return;
+        }
+
+        Glib::signal_idle().connect_once([scan, cancel, publish]() {
+            if (!cancel->load() && publish(*scan) && !scan->done()) {
+                queueAlbumBatch(scan, cancel, publish);
+            }
+        }, G_PRIORITY_HIGH_IDLE);
+    }, steep::Lane::IO);
+}
+
+} // namespace
+
 void FileCatalog::showAlbumFiles (const Glib::ustring& albumName, const std::vector<Glib::ustring>& files)
 {
     // A real album view takes over from global scope
@@ -3970,23 +4013,34 @@ void FileCatalog::showAlbumFiles (const Glib::ustring& albumName, const std::vec
     BrowsePath->set_text(Glib::ustring::compose("Album: %1", albumName));
     setBrowserTitle(Glib::ustring::compose("Album: %1", albumName), Glib::ustring());
 
-    // Add the album's files as one batch: addFile() takes the loader lock and
-    // evaluates scheduling per file, where addFiles() reserves once and hands
-    // the whole set over in a single call.
-    std::vector<Glib::ustring> existing;
-    existing.reserve(files.size());
-
-    for (const auto& f : files) {
-        if (Glib::file_test(f, Glib::FILE_TEST_EXISTS)) {
-            existing.push_back(f);
-        }
-    }
-
-    addFiles(std::move(existing));
-
-    // Apply filter and redraw
+    previewsToLoad = 0;
+    previewsLoaded = 0;
+    directoryScanComplete_ = false;
+    previewBatchFirstDrainPending_.store(true, std::memory_order_release);
+    fileBrowser->setEmptyStateText(M("FILEBROWSER_EMPTY_SCANNING"), true);
     fileBrowser->applyFilter(getFilter());
     _refreshProgressBar();
+    filepanel->loadingThumbs(M("PROGRESSBAR_LOADINGTHUMBS"), 0);
+
+    const int dirId = selectedDirectoryId.load();
+    auto alive = globalAliveToken_;
+    globalScanCancel_ = std::make_shared<std::atomic<bool>>(false);
+    queueAlbumBatch(std::make_shared<AlbumScan>(files), globalScanCancel_, [this, alive, dirId](AlbumScan& scan) {
+        if (!alive->load() || selectedDirectoryId.load() != dirId || !isInRealAlbumMode()) {
+            return false;
+        }
+        if (!scan.paths.empty()) {
+            addFiles(std::move(scan.paths), std::move(scan.keys));
+        }
+        if (scan.done()) {
+            // The last preview may have finished between batches, or all
+            // files may be missing. Release the deferred finish in either case.
+            directoryScanComplete_ = true;
+            previewLoader->setPostScanDrainMode(true);
+            previewsFinishedUI(dirId);
+        }
+        return true;
+    });
 }
 
 bool FileCatalog::isSourceFolderElsewhere (const Glib::ustring& fname) const
@@ -4028,12 +4082,20 @@ void FileCatalog::exitAlbumMode ()
 
     resetGlobalScopeQuiet();
 
+    if (globalScanCancel_) {
+        *globalScanCancel_ = true;
+    }
     inAlbumMode_ = false;
     albumWhitelist_.clear();
 
     // Restore saved directory if available
     if (!savedDirectory_.empty()) {
         dirSelected(savedDirectory_, "");
+    } else if (!directoryScanComplete_) {
+        // There is no previous folder to finish the transition for us.
+        closeDir();
+        previewsToLoad = previewsLoaded = 0;
+        previewsFinishedUI(selectedDirectoryId);
     }
 }
 
@@ -4511,7 +4573,6 @@ void FileCatalog::startGlobalScan (bool fresh)
         *globalScanCancel_ = true;
     }
 
-    globalScanCancel_ = std::make_shared<std::atomic<bool>>(false);
     startGlobalScopeGlobe();
 
     inGlobalStart_ = true;
@@ -4524,6 +4585,8 @@ void FileCatalog::startGlobalScan (bool fresh)
     if (fresh) {
         closeDir();
     }
+
+    globalScanCancel_ = std::make_shared<std::atomic<bool>>(false);
 
     // Nothing is "found" or "not found" until the scan says so.
     fileBrowser->setEmptyStateText(Glib::ustring());
@@ -4759,7 +4822,8 @@ void FileCatalog::startGlobalScan (bool fresh)
                 std::vector<Glib::ustring> files;
                 std::vector<Glib::ustring> subdirs;
                 std::uint64_t signature = 0;
-                if (!imagescan::listImageFilesStamped(dirPath, files, subdirs, signature)) {
+                imagescan::FolderSidecars sidecars;
+                if (!imagescan::listImageFilesStamped(dirPath, files, subdirs, signature, &sidecars)) {
                     continue;
                 }
                 if (recurse && depth < 3) {
@@ -4792,23 +4856,23 @@ void FileCatalog::startGlobalScan (bool fresh)
                     continue;
                 }
 
-                for (const auto& fpath : files) {
-                    if (*cancel) {
-                        break;
-                    }
-
-                    ++shared->scanned;
-
+                std::vector<const Glib::ustring*> skippedSidecars;
+                const auto reconcile = [&](const Glib::ustring& fpath, bool retry) {
                     CacheImageData cid;
                     const bool haveCache = imagescan::loadCacheDataFast(fpath, cid);
                     const std::string ext = getExtension(fpath).uppercase();
 
                     bool match = haveCache && cidMatchesBrowserFilter(filter, cid, ext);
 
-                    if (!match && Glib::file_test(fpath + ".pp3", Glib::FILE_TEST_EXISTS)) {
-                        // The cache can lag the sidecar for flags/ranks.
-                        imagescan::loadPP3OverlaysFast(fpath, cid);
-                        match = cidMatchesBrowserFilter(filter, cid, ext);
+                    if (!match) {
+                        if (!retry && !sidecars.mayHave(fpath)) {
+                            skippedSidecars.push_back(&fpath);
+                        } else if (imagescan::loadPP3OverlaysFast(fpath, cid)
+                                   || Glib::file_test(fpath + ".pp3", Glib::FILE_TEST_EXISTS)) {
+                            // An existing sidecar can lack [General]. Match it
+                            // against the cache/defaults as before.
+                            match = cidMatchesBrowserFilter(filter, cid, ext);
+                        }
                     }
 
                     if (haveCache || match) {
@@ -4824,9 +4888,27 @@ void FileCatalog::startGlobalScan (bool fresh)
                         }
                         pushMatch(fpath);
                     }
+                };
+                for (const auto& fpath : files) {
+                    if (*cancel) {
+                        break;
+                    }
+                    ++shared->scanned;
+                    reconcile(fpath, false);
                 }
 
-                if (!*cancel) {
+                // A sidecar may have appeared since enumeration. Recover
+                // skipped candidates without publishing a stale folder stamp.
+                if (!*cancel && sidecars.stamp && sidecars.stamp != imagescan::folderWriteTime(dirPath)) {
+                    for (const auto* fpath : skippedSidecars) {
+                        if (*cancel) {
+                            break;
+                        }
+                        if (Glib::file_test(*fpath + ".pp3", Glib::FILE_TEST_EXISTS)) {
+                            reconcile(*fpath, true);
+                        }
+                    }
+                } else if (!*cancel) {
                     SelectsIndex::getInstance().setDirStamp(dirPath, signature);
                 }
                 }
@@ -5293,37 +5375,45 @@ void FileCatalog::reparseDirectory ()
     reparseInFlight_ = true;
 
     const Glib::ustring directory = selectedDirectory;
-    std::vector<Glib::ustring> entryNames;
-    for (const auto& entry : fileBrowser->getEntries()) {
-        entryNames.push_back(entry->filename);
+    const int dirId = selectedDirectoryId.load();
+    const auto& entries = fileBrowser->getEntries();
+    std::vector<std::string> entryNames;
+    entryNames.reserve(entries.size());
+    for (const auto* entry : entries) {
+        entryNames.push_back(entry->filename.raw());
     }
     auto alive = globalAliveToken_;
 
-    steep::runBackground([this, alive, directory, entryNames]() {
-        const bool directoryOk = Glib::file_test(directory, Glib::FILE_TEST_IS_DIR);
+    // The idle slot can be copied several times by sigc++. Share the
+    // completed scan rather than copying every path across that handoff.
+    struct Scan {
         std::set<Glib::ustring> missing;
         std::vector<Glib::ustring> listing;
         std::vector<Glib::RefPtr<Gio::File>> allDirs;
+    };
+
+    steep::runBackground([this, alive, directory, dirId, names = std::move(entryNames)]() mutable {
+        const bool directoryOk = Glib::file_test(directory, Glib::FILE_TEST_IS_DIR);
+        auto scan = std::make_shared<Scan>();
 
         if (directoryOk) {
-            for (const auto& name : entryNames) {
-                if (!Glib::file_test(name, Glib::FILE_TEST_EXISTS)) {
-                    missing.insert(name);
-                }
-            }
+            steep::browser::PendingPhotoChecks checks(std::move(names));
             const auto& options = App::get().options();
             int dirsLeft = options.browseRecursive ? options.browseRecursiveMaxDirs : 0;
-            getFilesRecursively(directory, options.browseRecursiveDepth, dirsLeft, listing, &allDirs);
+            getFilesRecursively(directory, options.browseRecursiveDepth, dirsLeft, scan->listing, &scan->allDirs, &checks);
+            checks.checkRemaining([](const std::string& name) {
+                return Glib::file_test(name, Glib::FILE_TEST_EXISTS);
+            }, scan->missing);
         }
 
-        Glib::signal_idle().connect_once([this, alive, directory, directoryOk, missing, listing, allDirs]() {
+        Glib::signal_idle().connect_once([this, alive, directory, dirId, directoryOk, scan]() {
             if (!alive || !*alive) {
                 return;
             }
             reparseInFlight_ = false;
 
-            if (directory == selectedDirectory) {
-                applyReparse_(directoryOk, missing, listing, allDirs);
+            if (dirId == selectedDirectoryId.load() && directory == selectedDirectory) {
+                applyReparse_(directoryOk, scan->missing, scan->listing, scan->allDirs);
             }
 
             if (reparseAgain_) {
@@ -5380,20 +5470,10 @@ void FileCatalog::applyReparse_ (bool directoryOk, const std::set<Glib::ustring>
         _refreshProgressBar();
     }
 
-    // check if a new file has been added
-    // build a set of collate-keys for faster search
-    std::unordered_set<std::string> oldNames;
-    oldNames.reserve(fileNameList.size());
-    for (const auto& oldName : fileNameList) {
-        oldNames.insert(catalogPathKey(oldName));
-    }
-
-    fileNameList = listing;
     std::vector<Glib::ustring> newNames;
-    for (const auto& newName : fileNameList) {
-        if (oldNames.find(catalogPathKey(newName)) == oldNames.end()) {
-            newNames.push_back(newName);
-        }
+    if (steep::browser::folderListingChanged(fileNameList, listing, newNames,
+            [](const Glib::ustring& a, const Glib::ustring& b) { return a.raw() == b.raw(); }, catalogPathKey)) {
+        fileNameList = listing;
     }
 
     if (!newNames.empty()) {

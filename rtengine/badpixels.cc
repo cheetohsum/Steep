@@ -22,6 +22,7 @@
 #include "pixelsmap.h"
 #include "rawimage.h"
 #include "rawimagesource.h"
+#include "rawsensorops.h"
 //#define BENCHMARK
 #include "StopWatch.h"
 
@@ -602,12 +603,7 @@ int RawImageSource::findZeroPixels(PixelsMap &bpMap) const
 #endif
 
     for (int i = 0; i < H; ++i) {
-        for (int j = 0; j < W; ++j) {
-            if (ri->data[i][j] == 0.f) {
-                bpMap.set(j, i);
-                counter++;
-            }
-        }
+        counter += rawops::markZeroSamples(ri->data[i], W, i, bpMap);
     }
     return counter;
 }

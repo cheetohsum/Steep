@@ -180,6 +180,7 @@ public:
         threadPool_.reset(new Glib::ThreadPool(threadCount, true));
         priorityScanHint_ = jobs_.end();
         firstCachePixbuf_ = jobs_.end();
+        firstCachedNonUpgrade_ = jobs_.end();
         firstNonUpgrade_ = jobs_.end();
     }
 
@@ -196,6 +197,7 @@ public:
     JobList::iterator priorityScanHint_;
 
     JobList::iterator firstCachePixbuf_;
+    JobList::iterator firstCachedNonUpgrade_;
 
     JobList::iterator firstNonUpgrade_;
 
@@ -389,11 +391,29 @@ public:
         return jobs_.end();
     }
 
+    // Jobs are appended in sequence order. A duplicate can turn an older
+    // browser request into an editor request without moving its queue slot.
+    void rememberCachedJobLocked_(JobList::iterator job)
+    {
+        if (firstCachePixbuf_ == jobs_.end() || job->seq_ < firstCachePixbuf_->seq_) {
+            firstCachePixbuf_ = job;
+        }
+        if (!job->upgrade_ && (firstCachedNonUpgrade_ == jobs_.end()
+                              || job->seq_ < firstCachedNonUpgrade_->seq_)) {
+            firstCachedNonUpgrade_ = job;
+        }
+    }
+
     JobList::iterator
     eraseJobLocked_(JobList::iterator job)
     {
         const auto next = std::next(job);
-        const bool erasedFirstCachePixbuf = firstCachePixbuf_ == job;
+        if (firstCachePixbuf_ == job) {
+            firstCachePixbuf_ = findNextCachePixbufLocked_(next);
+        }
+        if (firstCachedNonUpgrade_ == job) {
+            firstCachedNonUpgrade_ = findNextCachePixbufLocked_(next, true);
+        }
 
         if (job->priority_ && *job->priority_ && foregroundJobCount_ > 0) {
             --foregroundJobCount_;
@@ -420,9 +440,6 @@ public:
         } else if (priorityScanHint_ == jobs_.end()) {
             priorityScanHint_ = jobs_.begin();
         }
-        if (!jobs_.empty() && erasedFirstCachePixbuf) {
-            firstCachePixbuf_ = findNextCachePixbufLocked_(jobs_.begin());
-        }
 
         return erasedNext;
     }
@@ -446,7 +463,7 @@ public:
             const bool gainedCachePixbuf = job.cache_pixbuf_ && !existing->second->cache_pixbuf_;
             existing->second->cache_pixbuf_ = existing->second->cache_pixbuf_ || job.cache_pixbuf_;
             if (gainedCachePixbuf) {
-                firstCachePixbuf_ = findNextCachePixbufLocked_(jobs_.begin());
+                rememberCachedJobLocked_(existing->second);
             }
             if (job.priority_ && *job.priority_) {
                 priorityScanNeeded_ = true;
@@ -464,8 +481,8 @@ public:
             ++foregroundJobCount_;
         }
         jobIndex_.emplace(key, inserted);
-        if (job.cache_pixbuf_ && firstCachePixbuf_ == jobs_.end()) {
-            firstCachePixbuf_ = inserted;
+        if (job.cache_pixbuf_) {
+            rememberCachedJobLocked_(inserted);
         }
         if (!job.upgrade_) {
             ++nonUpgradeJobs_;
@@ -588,7 +605,9 @@ public:
         JobList::iterator i = findPriorityJobLocked_(true);
 
         if (i == jobs_.end()) {
-            i = findNextCachePixbufLocked_(jobs_.begin(), true);
+            // Browser-only batches have no cached jobs. Avoid rescanning
+            // every remaining entry on every pick under the worker lock.
+            i = firstCachedNonUpgrade_;
             if (i != jobs_.end()) {
                 DEBUG("processing(cache-pixbuf/not-upgrade) %s", i->tbe_->thumbnail->getFileName().c_str());
             }
@@ -1092,6 +1111,7 @@ void ThumbImageUpdater::removeAllJobs()
     impl_->jobIndex_.clear();
     impl_->priorityScanHint_ = impl_->jobs_.end();
     impl_->firstCachePixbuf_ = impl_->jobs_.end();
+    impl_->firstCachedNonUpgrade_ = impl_->jobs_.end();
     impl_->firstNonUpgrade_ = impl_->jobs_.end();
     impl_->nonUpgradeJobs_ = 0;
     impl_->foregroundJobCount_ = 0;

@@ -46,8 +46,10 @@
 #include "procparams.h"
 #include "rawimage.h"
 #include "rawimagesource.h"
+#include "rawpipeline.h"
 #include "rtengine.h"
 #include "rtthumbnail.h"
+#include "bytehistogram.h"
 #include "settings.h"
 #include "stdimagesource.h"
 #include "StopWatch.h"
@@ -356,10 +358,10 @@ Thumbnail* Thumbnail::loadFromImage (const Glib::ustring& fname, int &w, int &h,
     if (inspectorMode) {
         // we want an Image8
         if (img->getType() == rtengine::sImage8) {
-            // copy the image
-            Image8 *srcImg = static_cast<Image8*> (img);
-            Image8 *thImg = new Image8 (w, h);
-            srcImg->copyData (thImg);
+            // The source is local to this load. The profile was copied
+            // above, so transfer just the already oriented RGB storage.
+            auto* thImg = new Image8;
+            thImg->swap(*static_cast<Image8*>(img));
             tpp->thumbImg = thImg;
         } else {
             // copy the image with a conversion
@@ -384,8 +386,18 @@ Thumbnail* Thumbnail::loadFromImage (const Glib::ustring& fname, int &w, int &h,
 
         const auto histStart = bench ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (img->getType() == rtengine::sImage8) {
-            Image8 *image = static_cast<Image8*> (img);
-            image->computeHistogramAutoWB (avg_r, avg_g, avg_b, n, tpp->aeHistogram, tpp->aeHistCompression);
+            const auto* image = static_cast<const Image8*>(img);
+            bytehistogram::Counts counts;
+            for (int y = 0; y < image->getHeight(); ++y) {
+                counts.addRow<true>(image->r(y), image->getWidth());
+            }
+            tpp->aeHistogram.clear();
+            counts.accumulate(getigammatab(), tpp->aeHistCompression, tpp->aeHistogram);
+            // Byte samples expand to exact integers in the 16-bit working range.
+            avg_r = counts.red * 257;
+            avg_g = counts.green * 257;
+            avg_b = counts.blue * 257;
+            n = counts.accepted;
         } else if (img->getType() == sImage16) {
             Image16 *image = static_cast<Image16*> (img);
             image->computeHistogramAutoWB (avg_r, avg_g, avg_b, n, tpp->aeHistogram, tpp->aeHistCompression);
@@ -470,10 +482,7 @@ Image8 *load_inspector_mode(const Glib::ustring &fname, eSensorType &sensorType,
     neutral.raw.xtranssensor.method = RAWParams::XTransSensor::getMethodString(RAWParams::XTransSensor::Method::FAST);
     neutral.icm.inputProfile = "(camera)";
     neutral.icm.workingProfile = settings->srgb;
-    float reddeha = 0.f;
-    float greendeha = 0.f;
-    float bluedeha = 0.f;
-    src.preprocess(neutral.raw, neutral.lensProf, neutral.coarse, reddeha, greendeha, bluedeha, false);
+    RawPipeline::preprocess(src, neutral.raw, neutral.lensProf, neutral.coarse, false);
     double thresholdDummy = 0.f;
     src.demosaic(neutral.raw, false, thresholdDummy);
 

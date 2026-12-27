@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <string>
 #include <unordered_set>
@@ -9,6 +10,42 @@
 
 namespace steep {
 namespace browser {
+
+// GTK thread only. A rapid A -> B -> A reversal and a sequence of
+// filmstrip clicks both compete with the speculative second RAW decode.
+// Expire the hint if the real open is delayed (e.g. a cold disk).
+class RawSelectionBurst
+{
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last{};
+    bool consecutive = false;
+
+public:
+    static constexpr int windowMs = 500;
+
+    void record(bool raw, Clock::time_point now)
+    {
+        consecutive = raw && last != Clock::time_point{}
+            && now - last <= std::chrono::milliseconds(int(windowMs));
+        last = raw ? now : Clock::time_point{};
+    }
+
+    bool active(Clock::time_point now) const
+    {
+        return consecutive && now - last <= std::chrono::milliseconds(int(windowMs));
+    }
+};
+
+// Called on GTK before the worker takes thumbnail references. Never
+// send widget pointers to the worker or mutate the browser selection.
+template<class Entry, class Base>
+void visibleFirst(std::vector<Entry*>& work, const std::vector<Base*>& visible)
+{
+    if (visible.empty() || work.size() < 2) return;
+    const std::unordered_set<Base*> onScreen(visible.begin(), visible.end());
+    std::stable_partition(work.begin(), work.end(),
+        [&](Entry* item) { return onScreen.count(item) != 0; });
+}
 
 // Monitor bursts usually remove regular files. A directory addition or
 // unknown change always wins over the cheaper name-only check.

@@ -263,6 +263,8 @@ void ImageArea::setImProcCoordinator(rtengine::StagedImageProcessor* ipc_)
 void ImageArea::setPreviewHandler (PreviewHandler* ph)
 {
 
+    // A replacement handler may publish the same revision as its predecessor.
+    fitPreview_ = FitPreview();
     previewHandler = ph;
     if (!previewHandler) {
         quickPreviewFit_ = false;
@@ -278,7 +280,7 @@ void ImageArea::setQuickPreviewFit (bool enabled)
         // frame to take, and nothing fades.
         CropWindow::PaintedFrame previous = mainCropWindow->takeLastPaintedFrame();
 
-        if (previous.pixbuf && previous.w > 0 && previous.h > 0) {
+        if (previous.surface && previous.w > 0 && previous.h > 0) {
             switchFadeFrame_ = previous;
             switchFadeAlpha_ = 1.0;
             switchFade_ = steep::motion::run(*this, 1.0, 0.0, 100, steep::motion::Ease::Linear,
@@ -294,6 +296,9 @@ void ImageArea::setQuickPreviewFit (bool enabled)
         }
     }
 
+    if (!enabled) {
+        fitPreview_ = FitPreview();
+    }
     quickPreviewFit_ = enabled;
     queue_draw();
 }
@@ -471,7 +476,8 @@ bool ImageArea::on_draw(const ::Cairo::RefPtr< Cairo::Context> &cr)
         // exact continuous fit made the image visibly shrink a hair when the
         // first real render replaced it.
         hidpi::LogicalSize target(get_width(), get_height());
-        const double exactFit = previewHandler->getFitLogicalZoom(target);
+        std::uint64_t revision = 0;
+        const double exactFit = previewHandler->getFitLogicalZoom(target, revision);
         if (exactFit > 0.0) {
             const double snapped = CropWindow::snapZoomToLadderStep(exactFit);
             if (snapped > 0.0 && snapped < exactFit) {
@@ -482,27 +488,37 @@ bool ImageArea::on_draw(const ::Cairo::RefPtr< Cairo::Context> &cr)
             }
         }
 
-        double logicalZoom = 1.0;
-        hidpi::DevicePixbuf rough = previewHandler->getRoughImage(
-            target,
-            deviceScale,
-            logicalZoom);
+        // During the fade only the outgoing frame's alpha changes. Store
+        // the converted incoming image, never a view into engine memory.
+        auto& fit = fitPreview_;
+        if (!fit.surface || fit.revision != revision || fit.deviceScale != deviceScale
+                || fit.targetWidth != target.width || fit.targetHeight != target.height) {
+            fit = FitPreview();
+            double logicalZoom = 1.0;
+            auto rough = previewHandler->getRoughImage(target, deviceScale, logicalZoom);
+            if (!rough) {
+                return;
+            }
+            const auto size = rough.size();
+            fit.deviceScale = std::max(1, size.device_scale);
+            fit.width = size.width / fit.deviceScale;
+            fit.height = size.height / fit.deviceScale;
+            fit.targetWidth = target.width;
+            fit.targetHeight = target.height;
+            fit.revision = revision;
 
-        if (!rough) {
-            return;
+            Gdk::Cairo::set_source_pixbuf(cr, rough.pixbuf(), 0, 0);
+            fit.surface = hidpi::getSourceForSurface(cr)->get_surface();
+            hidpi::setDeviceScale(fit.surface, fit.deviceScale);
+            if (drawStartUs) {
+                rtengine::edittrace::logf("fitPreviewScaled width=%d height=%d", size.width, size.height);
+            }
         }
 
-        const hidpi::ScaledDeviceSize roughSize = rough.size();
-        const int roughDeviceScale = std::max(1, roughSize.device_scale);
-        const int logicalW = roughSize.width / roughDeviceScale;
-        const int logicalH = roughSize.height / roughDeviceScale;
-        const int x = (get_width() - logicalW) / 2;
-        const int y = (get_height() - logicalH) / 2;
-
-        Gdk::Cairo::set_source_pixbuf(cr, rough.pixbuf(), x, y);
-        auto pattern = hidpi::getSourceForSurface(cr);
-        hidpi::setDeviceScale(pattern->get_surface(), roughDeviceScale);
-        cr->rectangle(x, y, logicalW, logicalH);
+        const int x = (get_width() - fit.width) / 2;
+        const int y = (get_height() - fit.height) / 2;
+        cr->set_source(fit.surface, x, y);
+        cr->rectangle(x, y, fit.width, fit.height);
         cr->fill();
     };
 
@@ -512,6 +528,7 @@ bool ImageArea::on_draw(const ::Cairo::RefPtr< Cairo::Context> &cr)
         // preview occupies the same frame as the decoded image will.
         drawFitPreview();
     } else if (mainCropWindow) {
+        fitPreview_ = FitPreview();
         if (deviceScale != mainCropWindow->cropHandler.getDeviceScale()) {
             for (const auto& win : cropWins) {
                 win->cropHandler.setDeviceScale(deviceScale);
@@ -528,11 +545,15 @@ bool ImageArea::on_draw(const ::Cairo::RefPtr< Cairo::Context> &cr)
         drawFitPreview();
     }
 
-    if (switchFadeFrame_.pixbuf && switchFadeAlpha_ > 0.0) {
+    if (switchFadeFrame_.surface && (deviceScale != switchFadeFrame_.deviceScale
+            || get_width() != switchFadeFrame_.viewportWidth || get_height() != switchFadeFrame_.viewportHeight)) {
+        switchFade_.stop();
+        switchFadeFrame_ = CropWindow::PaintedFrame();
+        switchFadeAlpha_ = 0.0;
+    }
+    if (switchFadeFrame_.surface && switchFadeAlpha_ > 0.0) {
         cr->save();
-        Gdk::Cairo::set_source_pixbuf(cr, switchFadeFrame_.pixbuf, switchFadeFrame_.x, switchFadeFrame_.y);
-        auto pattern = hidpi::getSourceForSurface(cr);
-        hidpi::setDeviceScale(pattern->get_surface(), switchFadeFrame_.deviceScale);
+        cr->set_source(switchFadeFrame_.surface, switchFadeFrame_.x, switchFadeFrame_.y);
         cr->rectangle(switchFadeFrame_.x, switchFadeFrame_.y, switchFadeFrame_.w, switchFadeFrame_.h);
         cr->clip();
         cr->paint_with_alpha(switchFadeAlpha_);

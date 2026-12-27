@@ -84,7 +84,11 @@ void PreviewHandler::setImage(rtengine::IImage8* i, double scale, const rtengine
             }
 
             *pih->phandler->cropParams = cp;
-            pih->phandler->previewScale = scale;
+            {
+                MyMutex::MyLock lock(previewImgMutex);
+                previewScale = scale;
+                ++previewRevision_;
+            }
             --pih->pending;
 
             return false;
@@ -121,6 +125,7 @@ void PreviewHandler::delImage(IImage8* i)
             pih->phandler->previewImgMutex.lock();
             pih->phandler->previewImg.clear();
             pih->phandler->previewImgReferencesEngineData = false;
+            ++previewRevision_;
             pih->phandler->previewImgMutex.unlock();
 
             --pih->pending;
@@ -162,6 +167,7 @@ void PreviewHandler::imageReady(const rtengine::procparams::CropParams& cp, cons
                 pih->phandler->previewImg.clear();
                 pih->phandler->previewImgReferencesEngineData = false;
             }
+            ++previewRevision_;
             pih->phandler->previewImgMutex.unlock();
 
             *pih->phandler->cropParams = cp;
@@ -193,6 +199,7 @@ void PreviewHandler::setPlaceholder(Glib::RefPtr<Gdk::Pixbuf> pixbuf, double sca
         previewImg = pixbuf;
         previewImgReferencesEngineData = false;
         previewScale = scale;
+        ++previewRevision_;
     }
     previewImageChanged();
 }
@@ -212,6 +219,7 @@ bool PreviewHandler::trySetPlaceholder(Glib::RefPtr<Gdk::Pixbuf> pixbuf, double 
         previewImg = pixbuf;
         previewImgReferencesEngineData = false;
         previewScale = scale;
+        ++previewRevision_;
     }
 
     previewImageChanged();
@@ -226,10 +234,16 @@ bool PreviewHandler::hasPlaceholder() const
 Glib::RefPtr<Gdk::Pixbuf> PreviewHandler::getRoughImage (
     ImageCoord pos, hidpi::ScaledDeviceSize desiredSize, double zoom, Gdk::InterpType interp)
 {
-    MyMutex::MyLock lock(previewImgMutex);
+    return getRoughImagePatches(pos, desiredSize, zoom, interp, {})[0].pixbuf;
+}
 
-    Glib::RefPtr<Gdk::Pixbuf> resPixbuf;
-    if (!previewImg) return resPixbuf;
+PreviewHandler::PreviewPatches PreviewHandler::getRoughImagePatches(
+    ImageCoord pos, hidpi::ScaledDeviceSize desiredSize, double zoom,
+    Gdk::InterpType interp, const steep::preview::CoveredPixels& covered)
+{
+    MyMutex::MyLock lock(previewImgMutex);
+    PreviewPatches patches;
+    if (!previewImg) return patches;
 
     const int imgW = previewImg->get_width();
     const int imgH = previewImg->get_height();
@@ -253,17 +267,24 @@ Glib::RefPtr<Gdk::Pixbuf> PreviewHandler::getRoughImage (
     w = rtengine::LIM<int>(w, 0, int(previewImg->get_width() * totalZoom) - pos.x);
     h = rtengine::LIM<int>(h, 0, int(previewImg->get_height() * totalZoom) - pos.y);
 
-    if (w < 1 || h < 1) return resPixbuf;
-
-    resPixbuf = Gdk::Pixbuf::create (Gdk::COLORSPACE_RGB, false, 8, w, h);
-    previewImg->scale (resPixbuf, 0, 0, w, h, -pos.x, -pos.y, totalZoom, totalZoom, interp);
-
-    return resPixbuf;
+    std::size_t count = 0;
+    steep::preview::forEachUncovered(w, h, covered, [&](int x, int y, int width, int height) {
+        auto& patch = patches[count++];
+        patch.x = x;
+        patch.y = y;
+        patch.pixbuf = Gdk::Pixbuf::create(Gdk::COLORSPACE_RGB, false, 8, width, height);
+        // Offset after zoom/rounding, in destination pixels. Scaling the
+        // source crop separately would change the sampling phase.
+        previewImg->scale(patch.pixbuf, 0, 0, width, height, -pos.x - x, -pos.y - y,
+                          totalZoom, totalZoom, interp);
+    });
+    return patches;
 }
 
-double PreviewHandler::getFitLogicalZoom (hidpi::LogicalSize desiredSize)
+double PreviewHandler::getFitLogicalZoom (hidpi::LogicalSize desiredSize, std::uint64_t& revision)
 {
     MyMutex::MyLock lock(previewImgMutex);
+    revision = previewRevision_;
 
     if (!previewImg || previewScale <= 0.0) {
         return 0.0;

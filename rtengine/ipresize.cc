@@ -23,10 +23,16 @@
 #include "color.h"
 #include "imagefloat.h"
 #include "labimage.h"
+#include "labresize.h"
 #include "opthelper.h"
 #include "rt_math.h"
 #include "procparams.h"
 #include "sleef.h"
+
+#include <algorithm>
+#include <cassert>
+#include <utility>
+#include <vector>
 
 //#define PROFILE
 
@@ -839,7 +845,10 @@ void ImProcFunctions::Lanczos (const Imagefloat* src, Imagefloat* dst, float sca
 }
 
 
-void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
+// All tap coordinates, support clipping and normalization stay local to
+// the crop. Only the source loads use the full-frame offset.
+static void lanczosLab(const LabImage* src, LabImage* dst, float scale,
+                       int left, int top, int width, int height)
 {
     const float delta = 1.0f / scale;
     constexpr float a = 3.0f;
@@ -864,7 +873,7 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
         float ws = 0.0f;
 
         jj0[j] = max (0, static_cast<int> (floorf (x0 - a / sc)) + 1);
-        jj1[j] = min (src->W, static_cast<int> (floorf (x0 + a / sc)) + 1);
+        jj1[j] = min (width, static_cast<int> (floorf (x0 + a / sc)) + 1);
 
         // calculate weights
         for (int jj = jj0[j]; jj < jj1[j]; jj++) {
@@ -875,7 +884,7 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
         }
 
         // normalize weights
-        for (int k = 0; k < support; k++) {
+        for (int k = 0; k < jj1[j] - jj0[j]; k++) {
             w[k] /= ws;
         }
     }
@@ -885,15 +894,14 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
 #endif
     {
         // temporal storage for vertically-interpolated row of pixels
-        AlignedBuffer<float> aligned_buffer_ll(src->W);
-        AlignedBuffer<float> aligned_buffer_la(src->W);
-        AlignedBuffer<float> aligned_buffer_lb(src->W);
+        AlignedBuffer<float> aligned_buffer_ll(width);
+        AlignedBuffer<float> aligned_buffer_la(width);
+        AlignedBuffer<float> aligned_buffer_lb(width);
         float* const lL = aligned_buffer_ll.data;
         float* const la = aligned_buffer_la.data;
         float* const lb = aligned_buffer_lb.data;
         // weights for interpolation in y direction
         float w[support] ALIGNED64;
-        memset(w, 0, sizeof(w));
 
         // Phase 2: do actual interpolation
 #ifdef _OPENMP
@@ -908,7 +916,7 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
             float ws = 0.0f;
 
             int ii0 = max (0, static_cast<int> (floorf (y0 - a / sc)) + 1);
-            int ii1 = min (src->H, static_cast<int> (floorf (y0 + a / sc)) + 1);
+            int ii1 = min (height, static_cast<int> (floorf (y0 + a / sc)) + 1);
 
             // calculate weights for vertical interpolation
             for (int ii = ii0; ii < ii1; ii++) {
@@ -919,7 +927,7 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
             }
 
             // normalize weights
-            for (int k = 0; k < support; k++) {
+            for (int k = 0; k < ii1 - ii0; k++) {
                 w[k] /= ws;
             }
 
@@ -928,7 +936,7 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
 #if defined(__SSE2__) || defined(RT_SIMDE)
             __m128 Lv, av, bv, wkv;
 
-            for (j = 0; j < src->W - 3; j += 4) {
+            for (j = 0; j < width - 3; j += 4) {
                 Lv = ZEROV;
                 av = ZEROV;
                 bv = ZEROV;
@@ -936,9 +944,9 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
                 for (int ii = ii0; ii < ii1; ii++) {
                     int k = ii - ii0;
                     wkv = F2V(w[k]);
-                    Lv += wkv * LVFU(src->L[ii][j]);
-                    av += wkv * LVFU(src->a[ii][j]);
-                    bv += wkv * LVFU(src->b[ii][j]);
+                    Lv += wkv * LVFU(src->L[top + ii][left + j]);
+                    av += wkv * LVFU(src->a[top + ii][left + j]);
+                    bv += wkv * LVFU(src->b[top + ii][left + j]);
                 }
 
                 STVF(lL[j], Lv);
@@ -947,15 +955,15 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
             }
 #endif
 
-            for (; j < src->W; ++j) {
+            for (; j < width; ++j) {
                 float Ll = 0.0f, La = 0.0f, Lb = 0.0f;
 
                 for (int ii = ii0; ii < ii1; ++ii) {
                     int k = ii - ii0;
 
-                    Ll += w[k] * src->L[ii][j];
-                    La += w[k] * src->a[ii][j];
-                    Lb += w[k] * src->b[ii][j];
+                    Ll += w[k] * src->L[top + ii][left + j];
+                    La += w[k] * src->a[top + ii][left + j];
+                    Lb += w[k] * src->b[top + ii][left + j];
                 }
 
                 lL[j] = Ll;
@@ -985,6 +993,46 @@ void ImProcFunctions::Lanczos (const LabImage* src, LabImage* dst, float scale)
     delete[] jj0;
     delete[] jj1;
     delete[] wwh;
+}
+
+void ImProcFunctions::Lanczos(const LabImage* src, LabImage* dst, float scale)
+{
+    lanczosLab(src, dst, scale, 0, 0, src->W, src->H);
+}
+
+std::unique_ptr<LabImage> cropResizeLab(std::unique_ptr<LabImage> src,
+                                        const procparams::CropParams& crop,
+                                        int outWidth, int outHeight, float scale,
+                                        bool resample)
+{
+    int left = crop.enabled ? crop.x : 0;
+    int top = crop.enabled ? crop.y : 0;
+    const int width = crop.enabled ? crop.w : src->W;
+    const int height = crop.enabled ? crop.h : src->H;
+    assert(left >= 0 && top >= 0 && width > 0 && height > 0);
+    assert(width <= src->W - left && height <= src->H - top);
+
+    // For an enlargement, free the full-size source before allocating the
+    // larger destination. For a downscale, read only the needed source span.
+    if ((width != src->W || height != src->H)
+        && (!resample || outWidth > width || outHeight > height)) {
+        auto cropped = std::make_unique<LabImage>(width, height);
+        for (int row = 0; row < height; ++row) {
+            std::copy_n(src->L[top + row] + left, width, cropped->L[row]);
+            std::copy_n(src->a[top + row] + left, width, cropped->a[row]);
+            std::copy_n(src->b[top + row] + left, width, cropped->b[row]);
+        }
+        src = std::move(cropped);
+        left = top = 0;
+    }
+
+    if (!resample) {
+        return src;
+    }
+
+    auto dst = std::make_unique<LabImage>(outWidth, outHeight);
+    lanczosLab(src.get(), dst.get(), scale, left, top, width, height);
+    return dst;
 }
 
 double ImProcFunctions::resizeScale (const ProcParams* params, int fw, int fh, int &imw, int &imh)
@@ -1086,7 +1134,17 @@ void ImProcFunctions::resize (Imagefloat* src, Imagefloat* dst, float dScale)
     if (params->resize.method != "Nearest" ) {
         Lanczos (src, dst, dScale);
     } else {
-        // Nearest neighbour algorithm
+        // All rows sample the same source columns. Keep the float division
+        // and truncation here: multiplying by the reciprocal can change a tap.
+        const int width = dst->getWidth();
+        if (width <= 0 || dst->getHeight() <= 0) {
+            return;
+        }
+        std::vector<int> columns(width);
+        for (int j = 0; j < width; ++j) {
+            columns[j] = LIM(static_cast<int>(j / dScale), 0, src->getWidth() - 1);
+        }
+
 #ifdef _OPENMP
         #pragma omp parallel for if (multiThread)
 #endif
@@ -1095,9 +1153,8 @@ void ImProcFunctions::resize (Imagefloat* src, Imagefloat* dst, float dScale)
             int sy = i / dScale;
             sy = LIM (sy, 0, src->getHeight() - 1);
 
-            for (int j = 0; j < dst->getWidth(); j++) {
-                int sx = j / dScale;
-                sx = LIM (sx, 0, src->getWidth() - 1);
+            for (int j = 0; j < width; j++) {
+                const int sx = columns[j];
                 dst->r (i, j) = src->r (sy, sx);
                 dst->g (i, j) = src->g (sy, sx);
                 dst->b (i, j) = src->b (sy, sx);
@@ -1170,37 +1227,30 @@ Imagefloat* ImProcFunctions::drawFrame(Imagefloat* rgb, const FramingParams& par
     float g = Color::gamma2curve[clip(params.borderGreen)];
     float b = Color::gamma2curve[clip(params.borderBlue)];
 
+    const int w = rgb->getWidth();
+    const int h = rgb->getHeight();
+    // As before, the top and left get the extra pixel for odd borders.
+    const int top = (dims.framedHeight - h + 1) / 2;
+    const int left = (dims.framedWidth - w + 1) / 2;
+
+    // Fill only the border. Never touch the padding at the end of a row.
 #ifdef _OPENMP
-    #pragma omp parallel for if (multiThread)
+    #pragma omp parallel for schedule(static) if (multiThread)
 #endif
-    for (int i = 0; i < framed->getHeight(); i++) {
-        for (int j = 0; j < framed->getWidth(); j++) {
-            framed->r(i, j) = r;
-            framed->g(i, j) = g;
-            framed->b(i, j) = b;
-        }
-    }
-
-    auto offset = [](int inner, int outer) {
-        double u = inner;
-        double v = outer;
-        return static_cast<int>(std::round((v - u) / 2.0));
-    };
-    int rowOffset = offset(rgb->getHeight(), framed->getHeight());
-    int colOffset = offset(rgb->getWidth(), framed->getWidth());
-
-#ifdef _OPENMP
-    #pragma omp parallel for if (multiThread)
-#endif
-    for (int i = 0; i < rgb->getHeight(); i++) {
-        for (int j = 0; j < rgb->getWidth(); j++) {
-            int row = i + rowOffset;
-            int col = j + colOffset;
-
-            framed->r(row, col) = rgb->r(i, j);
-            framed->g(row, col) = rgb->g(i, j);
-            framed->b(row, col) = rgb->b(i, j);
-        }
+    for (int row = 0; row < framed->getHeight(); ++row) {
+        const int y = row - top;
+        auto writeRow = [&](float* dst, const PlanarPtr<float>& src, float value) {
+            if (y < 0 || y >= h) {
+                std::fill_n(dst, dims.framedWidth, value);
+            } else {
+                std::fill_n(dst, left, value);
+                std::copy_n(src(y), w, dst + left);
+                std::fill(dst + left + w, dst + dims.framedWidth, value);
+            }
+        };
+        writeRow(framed->r(row), rgb->r, r);
+        writeRow(framed->g(row), rgb->g, g);
+        writeRow(framed->b(row), rgb->b, b);
     }
 
     delete rgb;

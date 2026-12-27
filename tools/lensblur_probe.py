@@ -84,7 +84,9 @@ def blur_pp3(name, amount=50, lens="", depth=0, rng=0, bokeh=0, aperture=1.4, ex
 
 
 def render(pp3, image, out, depth=None, cli=None, far=None, refine=True, preview=False, noise=False):
-    outp = os.path.join(WORK, out)
+    # Explicit extension keeps decimal apertures (e.g. dof1.4_30) in
+    # the stem when the CLI replaces a supplied output extension.
+    outp = os.path.join(WORK, out + ".tif")
     for candidate in (outp, outp + ".tif"):
         if os.path.exists(candidate):
             os.remove(candidate)
@@ -108,7 +110,7 @@ def render(pp3, image, out, depth=None, cli=None, far=None, refine=True, preview
     r = subprocess.run([cli or CLI, "-Y", "-o", outp, "-d", "-p", pp3, "-t", "-b16", "-c", image],
                        capture_output=True, text=True, env=env)
     path = outp + ".tif" if os.path.exists(outp + ".tif") else outp
-    if not os.path.exists(path):
+    if r.returncode or not os.path.exists(path):
         print(r.stdout[-2000:])
         print(r.stderr[-2000:])
         sys.exit("render failed: " + out)

@@ -20,6 +20,7 @@
 #pragma once
 
 #include <gtkmm.h>
+#include <memory>
 #include "toolpanel.h"
 #include "exifpanel.h"
 #include "iptcpanel.h"
@@ -31,6 +32,8 @@ private:
     Gtk::Notebook *tagsNotebook;
     ExifPanel *exifpanel;
     IPTCPanel *iptcpanel;
+    std::shared_ptr<const rtengine::procparams::ProcParams> pendingRead_;
+    bool current_ = true;
 
     void metaDataModeChanged();
 
@@ -43,6 +46,7 @@ public:
     void write(rtengine::procparams::ProcParams* pp, ParamsEdited* pedited = nullptr) override;
     void setDefaults(const rtengine::procparams::ProcParams* defParams, const ParamsEdited* pedited = nullptr) override;
 
+    void deferRead(std::shared_ptr<const rtengine::procparams::ProcParams> params);
     void setImageData(const rtengine::FramesMetaData* id);
     void setListener(ToolPanelListener *tpl) override;
 

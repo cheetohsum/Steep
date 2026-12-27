@@ -122,6 +122,63 @@ void Imagefloat::setScanline (int row, const unsigned char* buffer, int bps, uns
 }
 
 
+namespace
+{
+#if defined(__SSE2__) || defined(RT_SIMDE)
+// Preserve CLIP and truncation before rounding to 8 bits. A comparison
+// against zero also maps unordered inputs to zero on both SSE2 and SIMDe.
+template<bool byteOutput>
+inline __m128i integerSamples(__m128 samples)
+{
+    const auto positive = _mm_cmpgt_ps(samples, _mm_setzero_ps());
+    const auto bounded = _mm_and_ps(positive, _mm_min_ps(samples, _mm_set1_ps(65535.f)));
+    const auto words = _mm_cvttps_epi32(bounded);
+    if (byteOutput) {
+        // uint16ToUint8Rounded needs a 17th bit for the bias.
+        const auto biased = _mm_add_epi32(words, _mm_set1_epi32(128));
+        return _mm_srli_epi32(_mm_sub_epi32(biased, _mm_srli_epi32(biased, 8)), 8);
+    }
+    // SSE2 only has signed 32-to-16 packing. Recenter before packing.
+    return _mm_sub_epi32(words, _mm_set1_epi32(32768));
+}
+
+template<bool byteOutput>
+int writeIntegerBlocks(const float* red, const float* green, const float* blue, int width, unsigned char* dst)
+{
+    // Both block sizes produce 48 contiguous bytes (three registers).
+    constexpr int step = byteOutput ? 16 : 8;
+    int x = 0;
+    for (; x <= width - step; x += step) {
+        __m128i samples[step * 3 / 4];
+        for (int j = 0; j < step; j += 4) {
+            const auto r = _mm_loadu_ps(red + x + j);
+            const auto g = _mm_loadu_ps(green + x + j);
+            const auto b = _mm_loadu_ps(blue + x + j);
+            // Interleave four pixels into RGBR, GBRG and BRGB.
+            const auto br01 = _mm_shuffle_ps(b, r, _MM_SHUFFLE(1, 0, 1, 0));
+            const auto br23 = _mm_shuffle_ps(b, r, _MM_SHUFFLE(3, 2, 3, 2));
+            auto* out = samples + j / 4 * 3;
+            out[0] = integerSamples<byteOutput>(_mm_shuffle_ps(_mm_unpacklo_ps(r, g), br01, _MM_SHUFFLE(3, 0, 1, 0)));
+            out[1] = integerSamples<byteOutput>(_mm_shuffle_ps(_mm_unpacklo_ps(g, b), _mm_unpackhi_ps(r, g), _MM_SHUFFLE(1, 0, 3, 2)));
+            out[2] = integerSamples<byteOutput>(_mm_shuffle_ps(br23, _mm_unpackhi_ps(g, b), _MM_SHUFFLE(3, 2, 3, 0)));
+        }
+        for (int j = 0; j < 3; ++j) {
+            const auto* src = samples + j * (step / 4);
+            auto packed = _mm_packs_epi32(src[0], src[1]);
+            if (byteOutput) {
+                packed = _mm_packus_epi16(packed, _mm_packs_epi32(src[2], src[3]));
+            } else {
+                packed = _mm_xor_si128(packed, _mm_set1_epi16(-32768));
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + j * 16), packed);
+        }
+        dst += 48;
+    }
+    return x;
+}
+#endif
+} // namespace
+
 void Imagefloat::getScanline (int row, unsigned char* buffer, int bps, bool isFloat) const
 {
 
@@ -150,8 +207,16 @@ void Imagefloat::getScanline (int row, unsigned char* buffer, int bps, bool isFl
             }
         }
     } else {
+        int start = 0;
+#if defined(__SSE2__) || defined(RT_SIMDE)
+        if (bps == 8) {
+            start = writeIntegerBlocks<true>(r(row), g(row), b(row), width, buffer);
+        } else if (bps == 16) {
+            start = writeIntegerBlocks<false>(r(row), g(row), b(row), width, buffer);
+        }
+#endif
         unsigned short *sbuffer = (unsigned short *)buffer;
-        for (int i = 0, ix = 0; i < width; i++) {
+        for (int i = start, ix = 3 * start; i < width; i++) {
             float ri = r(row, i);
             float gi = g(row, i);
             float bi = b(row, i);
@@ -463,7 +528,8 @@ void Imagefloat::ExecCMSTransform(cmsHTRANSFORM hTransform)
     }
 }
 
-// Parallelized transformation; create transform with cmsFLAGS_NOCACHE!
+// Lab output path: store the converted RGB values on Imagefloat's 65535
+// scale while each LCMS row is hot. Create transform with cmsFLAGS_NOCACHE!
 void Imagefloat::ExecCMSTransform(cmsHTRANSFORM hTransform, const LabImage &labImage, int cx, int cy)
 {
     // LittleCMS cannot parallelize planar Lab float images
@@ -503,9 +569,9 @@ void Imagefloat::ExecCMSTransform(cmsHTRANSFORM hTransform, const LabImage &labI
             pB = b(y - cy);
 
             for (int x = 0; x < width; x++) {
-                *(pR++) = *(pRGB++);
-                *(pG++) = *(pRGB++);
-                *(pB++) = *(pRGB++);
+                *(pR++) = *(pRGB++) * 65535.f;
+                *(pG++) = *(pRGB++) * 65535.f;
+                *(pB++) = *(pRGB++) * 65535.f;
             }
         } // End of parallelization
     }

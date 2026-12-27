@@ -20,7 +20,7 @@
 #include <utility>
 #include <mutex>
 #include <list>
-#include <unordered_map>
+#include <memory>
 #include "array2D.h"
 
 namespace rtengine {
@@ -43,42 +43,31 @@ class PolyMaskCache {
 public:
     static PolyMaskCache& getInstance();
 
-    // Returns true if the cached mask is still valid for the given parameters,
-    // and copies the cached mask into 'mask'. Returns false if re-rasterization is needed.
-    bool getCached(int spotIndex,
-                   const std::vector<int>& points,
-                   float feather,
-                   int width, int height,
-                   array2D<float>& mask);
-
-    // Store a newly rasterized mask in the cache.
-    void store(int spotIndex,
-               const std::vector<int>& points,
-               float feather,
-               int width, int height,
-               const array2D<float>& mask);
-
-    // Clear the cache (e.g., on image change)
+    // A render holds the snapshot for as long as it samples the mask,
+    // including after a different editor has evicted it from the LRU.
+    using Snapshot = std::shared_ptr<const array2D<float>>;
+    Snapshot getOrCreate(const std::vector<int>& points, float feather,
+                         float scaleX, float scaleY, int width, int height);
     void clear();
 
 private:
     PolyMaskCache() = default;
 
     struct CacheEntry {
-        int spotIndex = -1;
         std::vector<int> points;
-        float feather = 0.f;
-        int width = 0;
-        int height = 0;
-        array2D<float> mask;
+        float feather, scaleX, scaleY;
+        int width, height;
+        std::size_t bytes;
+        Snapshot mask;
     };
 
-    // Most recently used first. Several entries per spot: the preview and
-    // the detail crop rasterize the same polygon at different sizes, and
-    // with one slot per spot each evicted the other on every pass.
+    // Full-resolution masks can exceed 100 MiB each. Bound both the total
+    // cached storage and the cost of searching small preview entries.
     static constexpr std::size_t kMaxEntries = 8;
+    static constexpr std::size_t kMaxBytes = 128U * 1024 * 1024;
     std::mutex mutex_;
     std::list<CacheEntry> entries_;
+    std::size_t bytes_ = 0;
 };
 
 } // namespace rtengine

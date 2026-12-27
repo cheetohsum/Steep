@@ -24,6 +24,7 @@
 #include "iimage.h"
 #include "procparams.h"
 #include "rawimagesource.h"
+#include "rawpipeline.h"
 #include "rtthumbnail.h"
 #include "utils.h"
 
@@ -116,10 +117,7 @@ PreviewImage::PreviewImage (const Glib::ustring &fname, const Glib::ustring &ext
             params.raw.deadPixelFilter = false;
             params.raw.ca_autocorrect = false;
             params.raw.xtranssensor.method = RAWParams::XTransSensor::getMethodString(RAWParams::XTransSensor::Method::FAST);
-            float reddeha = 0.f;
-            float greendeha = 0.f;
-            float bluedeha = 0.f;
-            rawImage.preprocess(params.raw, params.lensProf, params.coarse,  reddeha, greendeha, bluedeha, true);
+            RawPipeline::preprocess(rawImage, params.raw, params.lensProf, params.coarse, false);
             double contrastThresholdDummy = 0.0;
             rawImage.demosaic(params.raw, false, contrastThresholdDummy);
             Imagefloat image(fw, fh);

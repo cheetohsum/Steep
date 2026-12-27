@@ -445,6 +445,15 @@ if(STEEP_BUILD_PROFILE_TESTS)
     target_compile_definitions(steep-grading-tests PRIVATE CLIVERSION)
     rt_setup_target(steep-grading-tests)
     target_link_libraries(steep-grading-tests PRIVATE rtengine PkgConfig::GTKMM ${EXTRA_LIB_RTGUI})
+
+    add_executable(steep-watermark-tests ../tools/watermark_tests.cc watermarkrenderer.cc ${PROFILE_TEST_SOURCES})
+    add_dependencies(steep-watermark-tests UpdateInfo)
+    target_include_directories(steep-watermark-tests PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/rtgui ${EXTRA_INCDIR})
+    target_link_directories(steep-watermark-tests PRIVATE ${EXTRA_LIBDIR})
+    target_compile_definitions(steep-watermark-tests PRIVATE CLIVERSION)
+    rt_setup_target(steep-watermark-tests)
+    target_link_libraries(steep-watermark-tests PRIVATE rtengine PkgConfig::GTKMM ${EXTRA_LIB_RTGUI})
 endif()
 
 if(TCMALLOC_FOUND)

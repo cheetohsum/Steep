@@ -38,6 +38,8 @@
 #include <deque>
 #include <functional>
 #include <iostream>
+#include <iterator>
+#include <list>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -48,6 +50,7 @@
 
 #include "rtengine/array2D.h"
 #include "rtengine/imagesource.h"
+#include "rtengine/rawpipeline.h"
 #include "rtengine/fullqualitytwin.h"
 #include "rtengine/procparams.h"
 #include "rtengine/iccstore.h"
@@ -209,6 +212,8 @@ static void lowerEditorCleanupThreadPriority()
     steep::setWorkerPriority(steep::WorkerPriority::Background);
 }
 
+enum class SaveRequest { Profile, Render, ProfileAndRender, ChangedOnClose };
+
 class EditorCleanupExecutor final
 {
 public:
@@ -228,6 +233,90 @@ public:
         ready_.notify_one();
     }
 
+    // The writer reads the current thumbnail under its own lock. A request
+    // that arrives after dequeue must schedule a new pass, even if a write
+    // of this same thumbnail is in progress.
+    void save(Thumbnail* thm, SaveRequest request)
+    {
+        const bool profile = request != SaveRequest::Render;
+        const bool render = request != SaveRequest::Profile;
+        const bool confirmed = request == SaveRequest::ChangedOnClose;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (deleting_.count(thm->getFileName().raw())) {
+                return;
+            }
+            const auto it = pending_.find(thm);
+            if (it != pending_.end()) {
+                Save& job = *it->second;
+                job.profile |= profile;
+                job.render |= render;
+                job.sourceConfirmed |= confirmed;
+                return;
+            }
+
+            writes_.push_back({thm, thm->getFileName(), profile, render, confirmed});
+            pending_.emplace(thm, std::prev(writes_.end()));
+            thm->increaseRef();
+            updateSaveGauge();
+        }
+        savesReady_.notify_one();
+    }
+
+    bool savesPending()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return writing_ || !writes_.empty();
+    }
+
+    void prepareDeletion(const std::vector<Glib::ustring>& files)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (const auto& file : files) {
+                deleting_.insert(file.raw());
+            }
+        }
+        // A retry cannot slip in between draining and unlinking the source.
+        drain();
+    }
+
+    void finishDeletion(const Glib::ustring& file, bool removed)
+    {
+        std::vector<Thumbnail*> release;
+        if (removed) {
+            std::lock_guard<std::mutex> lock(failureMutex_);
+            for (auto it = failed_.begin(); it != failed_.end();) {
+                if (it->second == file) {
+                    release.push_back(it->first);
+                    it = failed_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto* thm : release) {
+            thm->decreaseRef();
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        deleting_.erase(file.raw());
+    }
+
+    void waitFor(Thumbnail* thm, bool changingName)
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        const auto it = pending_.find(thm);
+        if (it != pending_.end()) {
+            writes_.splice(writes_.begin(), writes_, it->second);
+        }
+        // For destructive moves also let old processors release file handles.
+        // Neither case needs to drain a folder of unrelated sidecar writes.
+        idle_.wait(lock, [this, thm, changingName]() {
+            return writing_ != thm && pending_.count(thm) == 0
+                && (!changingName || (queue_.empty() && !working_));
+        });
+    }
+
     // Hold a reference only for failed writes. A retry reads the thumbnail's
     // latest revision, never the snapshot from a previous editor session.
     void recordSave(Thumbnail* thm)
@@ -236,8 +325,11 @@ public:
         {
             std::lock_guard<std::mutex> lock(failureMutex_);
             if (thm->profileErrors()) {
-                if (failed_.emplace(thm, Glib::path_get_basename(thm->getFileName())).second) {
+                const auto inserted = failed_.emplace(thm, thm->getFileName());
+                if (inserted.second) {
                     thm->increaseRef();
+                } else {
+                    inserted.first->second = thm->getFileName();
                 }
             } else {
                 release = failed_.erase(thm) != 0;
@@ -253,7 +345,7 @@ public:
         std::lock_guard<std::mutex> lock(failureMutex_);
         for (const auto& pair : failed_) {
             if (const int errors = pair.first->profileErrors()) {
-                name = pair.second;
+                name = Glib::path_get_basename(pair.second);
                 return errors;
             }
         }
@@ -286,13 +378,77 @@ public:
     void drain()
     {
         std::unique_lock<std::mutex> lock(mutex_);
-        idle_.wait(lock, [this]() { return queue_.empty() && !working_; });
+        idle_.wait(lock, [this]() {
+            return queue_.empty() && !working_ && writes_.empty() && !writing_;
+        });
     }
 
 private:
+    struct Save {
+        Thumbnail* thumbnail;
+        Glib::ustring file;
+        bool profile;
+        bool render;
+        bool sourceConfirmed;
+    };
+
     EditorCleanupExecutor()
     {
         std::thread([this]() { run(); }).detach();
+        std::thread([this]() { runSaves(); }).detach();
+    }
+
+    void updateSaveGauge() const
+    {
+        rtengine::MemGuard::setCountGauge("editorSaveQueue", static_cast<long long>(writes_.size()) + (writing_ ? 1 : 0));
+    }
+
+    // One serial writer keeps PP3/cache/XMP ordering independent of potentially
+    // long stopProcessing() calls. Slow drives cannot hold up RAW reclamation.
+    void runSaves()
+    {
+        lowerEditorCleanupThreadPriority();
+#ifdef _OPENMP
+        omp_set_num_threads(1);
+#endif
+        while (true) {
+            Save job;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                savesReady_.wait(lock, [this]() { return !writes_.empty(); });
+                job = std::move(writes_.front());
+                writes_.pop_front();
+                writing_ = job.thumbnail;
+                pending_.erase(writing_);
+                updateSaveGauge();
+            }
+
+            Thumbnail* const thm = job.thumbnail;
+            // close() has already verified the source. Other profile writes
+            // must still guard against a deleted photo, off the GUI thread.
+            if (!job.profile || job.sourceConfirmed || Glib::file_test(job.file, Glib::FILE_TEST_EXISTS)) {
+                if (job.profile) {
+                    thm->flushProcParamsToDisk();
+                    recordSave(thm);
+                }
+                if (job.render) {
+                    thm->persistEditorRender();
+                }
+                if (job.profile && job.render && editorOpenLogEnabled()) {
+                    editorOpenLog("[saveAsync] flushed file=%s\n", job.file.c_str());
+                }
+            } else if (editorOpenLogEnabled()) {
+                editorOpenLog("[saveAsync] file gone file=%s\n", job.file.c_str());
+            }
+            thm->decreaseRef();
+
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                writing_ = nullptr;
+                updateSaveGauge();
+            }
+            idle_.notify_all();
+        }
     }
 
     void run()
@@ -330,6 +486,11 @@ private:
     std::condition_variable idle_;
     std::deque<std::function<void()>> queue_;
     bool working_ = false;
+    std::condition_variable savesReady_;
+    std::list<Save> writes_;
+    std::map<Thumbnail*, std::list<Save>::iterator> pending_;
+    Thumbnail* writing_ = nullptr;
+    std::unordered_set<std::string> deleting_;
     std::mutex failureMutex_;
     std::map<Thumbnail*, Glib::ustring> failed_;
 };
@@ -441,7 +602,7 @@ private:
             omp_set_num_threads(rtengine::rawStageThreadCount(omp_get_num_procs()));
 #endif
             const auto start = std::chrono::steady_clock::now();
-            if (!img->getImageSource()->precomputeFullQuality(params, abandoned.get())) {
+            if (!rtengine::RawPipeline::precompute(*img->getImageSource(), params, abandoned.get())) {
                 img->decreaseRef();
                 img = nullptr;
             }
@@ -5888,12 +6049,7 @@ void EditorPanel::captureEditorRender()
     // With the params already on disk the render can be written now;
     // otherwise the next flush (view switch, close) writes it.
     if (paramsOnDisk) {
-        Thumbnail* const thm = openThm;
-        thm->increaseRef();
-        EditorCleanupExecutor::instance().enqueue([thm]() {
-            thm->persistEditorRender();
-            thm->decreaseRef();
-        });
+        EditorCleanupExecutor::instance().save(openThm, SaveRequest::Render);
     }
 }
 
@@ -5978,7 +6134,11 @@ void EditorPanel::openPhaseB (Thumbnail* tmb)
     if (refineRawOnOpen(tmb) && isrc && isrc->getImageSource()
             && isrc->getImageSource()->isRAW()
             && isrc->getImageSource()->getFrameCount() == 1
-            && !isrc->getImageSource()->hasPrecomputedFullQuality()) {
+            && !isrc->getImageSource()->hasPrecomputedFullQuality()
+            // During fast paging a second decode takes the RAW gate from
+            // the next selection. The settled pass still uses the full
+            // sidecar method on the already decoded source.
+            && !(fPanel && fPanel->scrubbingRaw())) {
         auto twin = std::make_shared<rtengine::FullQualityTwin>();
         ipc->setFullQualityTwin(twin);
         tmb->increaseRef();
@@ -6221,12 +6381,6 @@ void EditorPanel::close ()
     quickPreviewFileName_.clear();
     setRawLoadFirstFramePending(std::string(closingFname), false);
 
-    // The AI Denoise result for this photo is a full-size float image that
-    // nothing else ever frees; it is recomputed if the photo is opened again.
-    if (!closingFname.empty()) {
-        rtengine::AIDenoiseManager::getInstance().clearCacheFor(closingFname);
-    }
-
     // Clear MCP server reference before closing
     if (parent && parent->getMcpServer()) {
         auto* mcpSrv = parent->getMcpServer();
@@ -6337,32 +6491,34 @@ void EditorPanel::close ()
         {
             rtengine::StagedImageProcessor* old = ipc;
             PreviewHandler* oldHandler = previewHandler;
-            Thumbnail* savedThm = nullptr;
             Thumbnail* releaseThm = nullptr;
             int releaseRefCount = 0;
             rtengine::InitialImage* recentInitialImage = nullptr;
             std::function<void(rtengine::InitialImage*)> cacheRecentInitialImage;
 
             if (paramsChanged && savedFileExists) {
-                savedThm = openThm;
                 // Publish RAM state before another editor can reopen this
                 // thumbnail. A queued disk job must never replay old params.
-                savedThm->setProcParams(savedParams, nullptr, EDITOR, false);
-                savedThm->increaseRef();
+                openThm->setProcParams(savedParams, nullptr, EDITOR, false);
             }
 
-            if (savedFileExists) {
-                if (fPanel && openThm && openThm->getType() == FT_Raw && isrc) {
+            if (openThm) {
+                if (savedFileExists && fPanel && openThm->getType() == FT_Raw && isrc) {
                     recentInitialImage = isrc;
                     recentInitialImage->increaseRef();
                     cacheRecentInitialImage = fPanel->makeRecentInitialImageCacheFunc(fname, true);
                 }
 
                 releaseThm = openThm;
+                openThm = nullptr;
                 if (releaseThm->removeThumbnailListenerNoRelease(this)) {
                     ++releaseRefCount;
                 }
                 ++releaseRefCount;
+                if (savedFileExists) {
+                    EditorCleanupExecutor::instance().save(releaseThm,
+                        paramsChanged ? SaveRequest::ChangedOnClose : SaveRequest::Render);
+                }
             }
 
             ipc = nullptr;
@@ -6371,7 +6527,7 @@ void EditorPanel::close ()
             // A single persistent worker serializes teardown and reuses its
             // OpenMP team across image switches. Detached cleanup threads left
             // one retained libgomp team behind for every old image on Windows.
-            EditorCleanupExecutor::instance().enqueue([old, oldHandler, savedThm, releaseThm, releaseRefCount, recentInitialImage, cacheRecentInitialImage]() {
+            EditorCleanupExecutor::instance().enqueue([old, oldHandler, releaseThm, releaseRefCount, recentInitialImage, cacheRecentInitialImage]() {
                 old->stopProcessing();
 
                 delete oldHandler;
@@ -6386,15 +6542,7 @@ void EditorPanel::close ()
                     }
                 }
 
-                if (savedThm) {
-                    savedThm->flushProcParamsToDisk();
-                    EditorCleanupExecutor::instance().recordSave(savedThm);
-                    savedThm->decreaseRef();
-                }
-
                 if (releaseThm) {
-                    releaseThm->persistEditorRender();
-
                     for (int i = 0; i < releaseRefCount; ++i) {
                         releaseThm->decreaseRef();
                     }
@@ -6419,6 +6567,12 @@ void EditorPanel::close ()
         delete previewHandler;
         previewHandler = nullptr;
         logCloseStep("preview-only-delete");
+    }
+
+    // closeImage retires the request before we drop its full-size result.
+    // A worker returning from inference cannot repopulate a cleared cache.
+    if (!closingFname.empty()) {
+        rtengine::AIDenoiseManager::getInstance().clearCacheFor(closingFname);
     }
 }
 
@@ -6461,12 +6615,7 @@ void EditorPanel::saveProfile ()
         EditorCleanupExecutor::instance().recordSave(openThm);
 
         // The JPEG encode stays off the GUI thread; exit drains the executor.
-        Thumbnail* const thm = openThm;
-        thm->increaseRef ();
-        EditorCleanupExecutor::instance().enqueue([thm]() {
-            thm->persistEditorRender ();
-            thm->decreaseRef ();
-        });
+        EditorCleanupExecutor::instance().save(openThm, SaveRequest::Render);
     }
 }
 
@@ -6492,50 +6641,41 @@ void EditorPanel::saveProfileAsync ()
 
     EDITOR_OPEN_LOG("[saveAsync] enqueue file=%s\n", fname.c_str());
 
-    // The RAM update and its listener notifications stay on the GUI thread —
-    // the Thumbnail listener list has no lock of its own. Only the disk round
-    // trip (stat + sidecar + cache + XMP writes) moves to the cleanup
-    // executor: on a spun-down HDD the stat alone can block for seconds,
-    // which used to freeze every editor→browser view switch. The executor
-    // also serializes against image teardown, and RTWindow drains it before
-    // exit so the write cannot be torn.
-    Thumbnail* const thm = openThm;
-    const Glib::ustring file = fname;
-    thm->setProcParams (params, nullptr, EDITOR, /*updateCacheNow=*/false);
-    thm->increaseRef ();
-    EditorCleanupExecutor::instance().enqueue([thm, file]() {
-        // If the file was deleted, do not generate ghost entries. The stat
-        // deliberately happens here — it is the call that wakes the disk.
-        if (Glib::file_test (file, Glib::FILE_TEST_EXISTS)) {
-            thm->flushProcParamsToDisk ();
-            EditorCleanupExecutor::instance().recordSave(thm);
-            thm->persistEditorRender ();
-            EDITOR_OPEN_LOG("[saveAsync] flushed file=%s\n", file.c_str());
-        } else {
-            EDITOR_OPEN_LOG("[saveAsync] file gone file=%s\n", file.c_str());
-        }
-        thm->decreaseRef ();
-    });
+    // Publish on the GUI thread for the unguarded listener list. The writer
+    // handles the stat and all disk work and is drained before shutdown.
+    openThm->setProcParams (params, nullptr, EDITOR, /*updateCacheNow=*/false);
+    EditorCleanupExecutor::instance().save(openThm, SaveRequest::ProfileAndRender);
 }
 
 void queueThumbnailParamsFlush (Thumbnail* thm)
 {
-    if (!thm) {
-        return;
+    if (thm) {
+        EditorCleanupExecutor::instance().save(thm, SaveRequest::Profile);
     }
+}
 
-    // Same durability as saveProfileAsync: one serial writer, drained before
-    // the process exits, and the stat that wakes a sleeping disk happens on
-    // it rather than on the GUI thread.
-    const Glib::ustring file = thm->getFileName ();
-    thm->increaseRef ();
-    EditorCleanupExecutor::instance().enqueue([thm, file]() {
-        if (Glib::file_test (file, Glib::FILE_TEST_EXISTS)) {
-            thm->flushProcParamsToDisk ();
-            EditorCleanupExecutor::instance().recordSave(thm);
-        }
-        thm->decreaseRef ();
-    });
+bool thumbnailSavesPending ()
+{
+    return EditorCleanupExecutor::instance().savesPending();
+}
+
+void prepareThumbnailDeletion (const std::vector<Glib::ustring>& files)
+{
+    EditorCleanupExecutor::instance().prepareDeletion(files);
+}
+
+void finishThumbnailDeletion (const Glib::ustring& file, bool removed)
+{
+    EditorCleanupExecutor::instance().finishDeletion(file, removed);
+}
+
+void waitForThumbnailSaves (Thumbnail* thm, bool changingName)
+{
+    if (thm) {
+        EditorCleanupExecutor::instance().waitFor(thm, changingName);
+    } else {
+        EditorCleanupExecutor::instance().drain();
+    }
 }
 
 void EditorPanel::drainBackgroundSaves ()
@@ -8425,8 +8565,13 @@ void EditorPanel::histogramChanged(
     const array2D<int>& waveformLuma
 )
 {
-    if (histogramPanel) {
-        histogramPanel->histogramChanged(histRed, histGreen, histBlue, histLuma, histChroma, histRedRaw, histGreenRaw, histBlueRaw, vectorscopeScale, vectorscopeHC, vectorscopeHS, waveformScale, waveformRed, waveformGreen, waveformBlue, waveformLuma);
+    if (histogramAttached_) {
+        // Serialize the snapshot handoff with detachment. This copies scope
+        // data and posts an idle, without waiting for a GTK paint.
+        std::lock_guard<std::mutex> lock(histogramDeliveryMutex_);
+        if (histogramAttached_) {
+            histogramPanel->histogramChanged(histRed, histGreen, histBlue, histLuma, histChroma, histRedRaw, histGreenRaw, histBlueRaw, vectorscopeScale, vectorscopeHC, vectorscopeHS, waveformScale, waveformRed, waveformGreen, waveformBlue, waveformLuma);
+        }
     }
 
     tpc->updateCurveBackgroundHistogram(histToneCurve, histLCurve, histCCurve, histLCAM, histCCAM, histRed, histGreen, histBlue, histLuma, histLRETI);
@@ -8439,46 +8584,41 @@ void EditorPanel::setObservable(rtengine::HistogramObservable* observable)
 
 bool EditorPanel::updateHistogram(void) const
 {
-    return histogram_scope_type == ScopeType::HISTOGRAM
-        || histogram_scope_type == ScopeType::NONE;
+    const auto scope = histogram_scope_type.load();
+    return scope == ScopeType::HISTOGRAM || scope == ScopeType::NONE;
 }
 
-// Without a histogram panel only the curve backgrounds read scope data, and
-// they use the LRGB histogram above. The raw histogram, vectorscopes and
-// waveform were still computed on every pass (the scope type stays NONE, or
-// the last type shown, after the panel is removed) and then dropped.
+// Curve backgrounds only need LRGB. Other scopes can be skipped entirely
+// without a panel. Processing threads read the published state, never a
+// GTK widget pointer that can disappear during a position change.
 bool EditorPanel::updateHistogramRaw(void) const
 {
-    return histogramPanel
-        && (histogram_scope_type == ScopeType::HISTOGRAM_RAW
-            || histogram_scope_type == ScopeType::NONE);
+    const auto scope = histogram_scope_type.load();
+    return histogramAttached_ && (scope == ScopeType::HISTOGRAM_RAW || scope == ScopeType::NONE);
 }
 
 bool EditorPanel::updateVectorscopeHC(void) const
 {
-    return histogramPanel
-        && (histogram_scope_type == ScopeType::VECTORSCOPE_HC
-            || histogram_scope_type == ScopeType::NONE);
+    const auto scope = histogram_scope_type.load();
+    return histogramAttached_ && (scope == ScopeType::VECTORSCOPE_HC || scope == ScopeType::NONE);
 }
 
 bool EditorPanel::updateVectorscopeHS(void) const
 {
-    return histogramPanel
-        && (histogram_scope_type == ScopeType::VECTORSCOPE_HS
-            || histogram_scope_type == ScopeType::NONE);
+    const auto scope = histogram_scope_type.load();
+    return histogramAttached_ && (scope == ScopeType::VECTORSCOPE_HS || scope == ScopeType::NONE);
 }
 
 bool EditorPanel::updateWaveform(void) const
 {
-    return histogramPanel
-        && (histogram_scope_type == ScopeType::WAVEFORM
-            || histogram_scope_type == ScopeType::PARADE
-            || histogram_scope_type == ScopeType::NONE);
+    const auto scope = histogram_scope_type.load();
+    return histogramAttached_ && (scope == ScopeType::WAVEFORM || scope == ScopeType::PARADE || scope == ScopeType::NONE);
 }
 
 void EditorPanel::scopeTypeChanged(ScopeType new_type)
 {
     histogram_scope_type = new_type;
+    histogramAttached_ = histogramPanel != nullptr;
 
     if (!histogram_observable) {
         return;
@@ -8642,7 +8782,12 @@ void EditorPanel::updateHistogramPosition (int oldPosition, int newPosition)
 
             // No histogram
             if (oldPosition) {
-                // A histogram actually exists, we delete it
+                // Finish any snapshot in flight and prevent later deliveries.
+                // Do not hold the lock across GTK removal or destruction.
+                {
+                    std::lock_guard<std::mutex> lock(histogramDeliveryMutex_);
+                    histogramAttached_ = false;
+                }
                 if (oldPosition == 2) {
                     removeIfThere(histogramRow_, histogramPanel, false);
                 }

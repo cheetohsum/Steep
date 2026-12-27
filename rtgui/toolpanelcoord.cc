@@ -5675,6 +5675,7 @@ void ToolPanelCoordinator::profileChange(
         // image update behind a metadata parse.
         if (toolPanels[i] == metadata) {
             deferredMetadataParams = std::make_shared<ProcParams>(*params);
+            metadata->deferRead(deferredMetadataParams);
             continue;
         }
 
@@ -5853,6 +5854,7 @@ void ToolPanelCoordinator::setDoubleExposureOpenPartnerHandler(std::function<voi
 void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool raw)
 {
 
+    ++deferredMetadataReadGeneration_;
     ipc = ipc_;
     toneCurve->disableListener();
     toneCurve->enableAll();
@@ -5959,6 +5961,10 @@ void ToolPanelCoordinator::initImage(rtengine::StagedImageProcessor* ipc_, bool 
 
 void ToolPanelCoordinator::closeImage()
 {
+    ++deferredMetadataReadGeneration_;
+    if (metadata) {
+        metadata->setImageData(nullptr);
+    }
     ++autoLevelGeneration_;
     rotate->cancelAutoLevel();
     stopCanvasMask();

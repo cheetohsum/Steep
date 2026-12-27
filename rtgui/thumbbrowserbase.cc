@@ -1655,6 +1655,10 @@ bool ThumbBrowserBase::Internal::on_draw(const ::Cairo::RefPtr< Cairo::Context> 
             parent->entriesToDraw_.push_back(entry);
         }
 
+        if (!dirty) {
+            parent->updateViewportPreviews_(first, lastVisibleIndex);
+        }
+
         if (!dirty && !parent->visibleEntries_.empty()) {
             steep::browser::evictSlice(parent->drawableEntries_, parent->evictCursor_, first, lastVisibleIndex);
         }

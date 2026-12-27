@@ -418,6 +418,10 @@ void BatchQueuePanel::startOrStopBatchProc()
 
 void BatchQueuePanel::startBatchProc ()
 {
+    if (batchQueue->preparingJobs()) {
+        startAfterPreparation_ = true;
+        return;
+    }
     if (batchQueue->hasJobs()) {
         // Update the *desired* state of the queue, then launch it.  The switch
         // state is not updated here; it is changed by the queueSizeChanged()
@@ -431,6 +435,7 @@ void BatchQueuePanel::startBatchProc ()
 
 void BatchQueuePanel::stopBatchProc ()
 {
+    startAfterPreparation_ = false;
     // There is nothing much to do here except set the desired state, which the
     // background queue thread must check.  It will notify queueSizeChanged()
     // when it stops.
@@ -752,12 +757,14 @@ void BatchQueuePanel::embedFastExportSettings (Gtk::Widget* widget)
 
 void BatchQueuePanel::addBatchQueueJobs(const std::vector<BatchQueueEntry*>& entries, bool head)
 {
-    batchQueue->addEntries(entries, head);
-
-    if (!isQueueRunning_ && qAutoStart->get_active()) {
-        // Auto-start as if the user had pressed the qStartStop switch
-        startBatchProc ();
-    }
+    batchQueue->addEntries(entries, head, [this]() {
+        // The queue is ready only after the recovery profiles are staged.
+        const bool start = startAfterPreparation_ || qAutoStart->get_active();
+        startAfterPreparation_ = false;
+        if (!isQueueRunning_ && start) {
+            startBatchProc();
+        }
+    });
 }
 
 void BatchQueuePanel::saveOptions ()
@@ -778,7 +785,7 @@ bool BatchQueuePanel::handleShortcutKey (GdkEventKey* event)
     if (ctrl) {
         switch(event->keyval) {
         case GDK_KEY_s:
-            if (isQueueRunning_) {
+            if (isQueueRunning_ || startAfterPreparation_) {
                 stopBatchProc();
             } else {
                 startBatchProc();

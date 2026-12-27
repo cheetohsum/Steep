@@ -915,6 +915,14 @@ bool AIMaskCache::restoreArchivedLocked_(const std::string& imageId,
     return false;
 }
 
+bool AIMaskCache::restoreArchived(const std::string& imageId, int width, int height, int fullW, int fullH,
+                                  const std::string& workingProfile, std::uint64_t inputKey)
+{
+    MyMutex::MyLock lock(mutex_);
+    return restoreArchivedLocked_(imageId, width, height, fullW, fullH, workingProfile,
+                                  inputKey, getAISubjectEngine().isInitialized());
+}
+
 bool AIMaskCache::restoreOrBeginPending(const std::string& imageId,
                                         int width, int height, int fullW, int fullH,
                                         const std::string& workingProfile,

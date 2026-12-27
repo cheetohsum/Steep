@@ -20,7 +20,7 @@
 #include "imagefloat.h"
 #include "labimage.h"
 #include "procparams.h"
-#include "graincharacter.h"
+#include "grainpreview.h"
 
 using namespace rtengine;
 using namespace rtengine::procparams;
@@ -29,16 +29,5 @@ void ImProcFunctions::grainEffect(LabImage *lab, const GrainParams &params, int 
                                   int originX, int originY, double oscale,
                                   const FilmPresetsParams *film)
 {
-    if (!params.enabled || params.strength == 0) {
-        return;
-    }
-
-    // Film Lab, when it is on, says what emulsion this grain belongs to.
-    GrainCharacter character = film ? filmGrainCharacter(*film) : GrainCharacter();
-    character.style = grainStyleFromName(params.style.c_str());
-
-    // In place: a and b change only when chroma grain is asked for (the
-    // copy this replaced wrote them back only then).
-    filmGrainPlanes(lab->L, lab->a, lab->b, lab->W, lab->H, params.color > 0, params.iso, params.strength,
-                    params.scale, params.color, originX, originY, oscale, fw, fh, character);
+    applyGrainEffect(*lab, params, fw, fh, originX, originY, oscale, film, multiThread, true, {});
 }

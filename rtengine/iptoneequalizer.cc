@@ -295,10 +295,27 @@ void toneEqualizer(
 
     LUTf lut(65536);
 
+    // The regular LUT always samples the same 15 Gaussians at the same
+    // 16-bit luminances. Only the factors change with the sliders. Build
+    // the shared 3.75 MiB table on first use, preserving summation order.
+    static const auto weights = [=]() {
+        std::vector<std::array<float, 15>> table(65536);
+        for (int i = 0; i < 65536; ++i) {
+            const float y = float(i) / 65535.f;
+            const float luma = rtengine::LIM(log2(rtengine::max(y, 0.f)), luma_lo, luma_hi);
+            for (int c = 0; c < 15; ++c) {
+                table[i][c] = gauss(centers[c], luma);
+            }
+        }
+        return table;
+    }();
+
     for (int i = 0; i < 65536; ++i) {
-        float y = float(i) / 65535.f;
-        float c = process_pixel(y);
-        lut[i] = c;
+        float correction = 0.f;
+        for (int c = 0; c < 15; ++c) {
+            correction += weights[i][c] * factors[c];
+        }
+        lut[i] = correction / w_sum;
     }
 
 #ifdef _OPENMP

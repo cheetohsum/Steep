@@ -19,6 +19,7 @@
 #include <glibmm/ustring.h>
 #include <glib/gstdio.h>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include "rtengine/imagedata.h"
@@ -33,7 +34,9 @@
 #include "cachemanager.h"
 #include "thumbnail.h"
 #include "batchqueue.h"
+#include "batchselection.h"
 #include "batchqueueentry.h"
+#include "bqentryupdater.h"
 #include "multilangmgr.h"
 #include "filecatalog.h"
 #include "batchqueuebuttonset.h"
@@ -119,6 +122,14 @@ BatchQueue::BatchQueue (FileCatalog* aFileCatalog) : processing(nullptr), fileCa
 {
 
     location = THLOC_BATCHQUEUE;
+    previewUpdater_ = std::make_unique<BatchQueueEntryUpdater>([this]() {
+        // One idle wakes the next paint for a burst of completed previews.
+        // The worker never captures entry pointers or accesses widgets.
+        idle_register.add([this]() {
+            internal.queue_draw();
+            return false;
+        });
+    });
 
     int p = 0;
 
@@ -166,13 +177,22 @@ BatchQueue::BatchQueue (FileCatalog* aFileCatalog) : processing(nullptr), fileCa
     vscroll.hide();
 }
 
+void BatchQueue::updateViewportPreviews_(std::size_t first, std::size_t last)
+{
+    previewUpdater_->updateViewport(visibleEntries_, drawableEntries_, first, last, lastDeviceScale);
+}
+
 BatchQueue::~BatchQueue ()
 {
+    previewUpdater_.reset(); // no more worker posts before destroying idle_register
+    // Drain unpublished entries to disk without touching the panel or
+    // scheduling previews while GTK is being torn down.
+    finishPreparation_(true);
     if (pendingWrite_.valid()) {
         pendingWrite_.wait();   // an export still being written
     }
 
-    std::set<BatchQueueEntry*> removable_bqes;
+    std::vector<BatchQueueEntry*> removable_bqes;
 
     mutex_removable_batch_queue_entries.lock();
     removable_batch_queue_entries.swap(removable_bqes);
@@ -264,49 +284,110 @@ bool BatchQueue::keyPressed (GdkEventKey* event)
     return false;
 }
 
-void BatchQueue::addEntries (const std::vector<BatchQueueEntry*>& entries, bool head, bool save)
+void BatchQueue::prepareProfiles_(const std::vector<BatchQueueEntry*>& entries)
+{
+    Glib::ustring dir;
+    for (auto* entry : entries) {
+        if (!entry->savedParamsFile.empty()) {
+            continue;
+        }
+        if (dir.empty()) {
+            dir = Glib::build_filename(App::get().options().rtdir, "batch");
+            g_mkdir_with_parents(dir.c_str(), 0755);
+        }
+        // Entries with identical basenames can be queued in one millisecond.
+        auto uuid = g_uuid_string_random();
+        const auto path = Glib::build_filename(dir, Glib::ustring(uuid) + App::PARAM_FILE_EXTENSION);
+        g_free(uuid);
+        if (!entry->params->save(path)) {
+            entry->savedParamsFile = path;
+        }
+    }
+}
+
+void BatchQueue::addEntries(const std::vector<BatchQueueEntry*>& entries, bool head, std::function<void()> ready)
+{
+    // A second submission must not overtake an earlier one.
+    finishPreparation_(false);
+    if (entries.size() > 1 && !hasJobs()) {
+        // An empty queue cannot start or be reordered during preparation.
+        // Keep an active queue's existing hand-off semantics, including the
+        // decision to continue after the current job finishes.
+        staged_ = entries;
+        stagedHead_ = head;
+        stagedReady_ = std::move(ready);
+        preparing_ = steep::runBackgroundJoinable([entries]() {
+            prepareProfiles_(entries);
+        }, steep::Lane::IO);
+        preparationTimer_ = Glib::signal_timeout().connect([this]() {
+            if (preparing_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                return true;
+            }
+            finishPreparation_(false);
+            return false;
+        }, 16);
+        return;
+    }
+
+    publishEntries_(entries, head, false);
+    ready();
+}
+
+void BatchQueue::finishPreparation_(bool closing)
+{
+    if (!preparing_.valid()) {
+        return;
+    }
+    preparationTimer_.disconnect();
+    // Publication retries every missing file. A failed worker must not throw
+    // through a GTK timeout or the queue destructor.
+    auto preparation = std::move(preparing_);
+    preparation.wait();
+    auto ready = std::move(stagedReady_);
+    std::vector<BatchQueueEntry*> entries;
+    entries.swap(staged_);
+    publishEntries_(entries, stagedHead_, closing);
+    if (!closing) {
+        ready();
+    }
+}
+
+void BatchQueue::publishEntries_(const std::vector<BatchQueueEntry*>& entries, bool head, bool closing)
 {
     {
         MYWRITERLOCK(l, entryRW);
-
-        for (const auto entry : entries) {
-
-            entry->setParent (this);
-
-            // BatchQueueButtonSet have to be added before resizing to take them into account
-            const auto bqbs = new BatchQueueButtonSet (entry);
-            bqbs->setButtonListener (this);
-            entry->addButtonSet (bqbs);
-
-            // batch queue might have smaller, restricted size
-            entry->resize (getThumbnailHeight());
-
-            // recovery save
-            const auto tempFile = getTempFilenameForParams();
-
-            if (!entry->params->save (tempFile))
-                entry->savedParamsFile = tempFile;
-
-            entry->selected = false;
-
-            // insert either at the end, or before the first non-processing entry
-            auto pos = fd.end ();
-
-            if (head)
-                pos = std::find_if (fd.begin (), fd.end (), [] (const ThumbBrowserEntryBase* fdEntry) { return !fdEntry->processing; });
-
-            fd.insert (pos, entry);
-
-            if (entry->thumbnail)
-                entry->thumbnail->imageEnqueued ();
+        // Already staged profiles are skipped. When extending an active
+        // queue, retain the lock through preparation and insertion so the
+        // last running job cannot decide to stop between those steps.
+        prepareProfiles_(entries);
+        if (!closing) {
+            const int height = getThumbnailHeight();
+            for (auto* entry : entries) {
+                entry->setParent(this);
+                auto* buttons = new BatchQueueButtonSet(entry);
+                buttons->setButtonListener(this);
+                entry->addButtonSet(buttons);
+                entry->resize(height);
+                entry->selected = false;
+                if (entry->thumbnail) {
+                    entry->thumbnail->imageEnqueued();
+                }
+            }
+        }
+        if (head) {
+            auto pos = std::find_if(fd.begin(), fd.end(),
+                [](const ThumbBrowserEntryBase* entry) { return !entry->processing; });
+            // Match the order of repeated inserts at the first free slot.
+            fd.insert(pos, entries.rbegin(), entries.rend());
+        } else {
+            fd.insert(fd.end(), entries.begin(), entries.end());
         }
     }
-
-    if (save)
-        saveBatchQueue ();
-
-    redraw ();
-    notifyListener ();
+    saveBatchQueue();
+    if (!closing) {
+        redraw();
+        notifyListener();
+    }
 }
 
 bool BatchQueue::saveBatchQueue ()
@@ -347,7 +428,7 @@ bool BatchQueue::saveBatchQueue ()
     }
 
     const auto contents = file.str();
-    return g_file_set_contents(fileName.c_str(), contents.data(), contents.size(), nullptr);
+    return recovery_.checkpoint(g_file_set_contents(fileName.c_str(), contents.data(), contents.size(), nullptr));
 }
 
 bool BatchQueue::loadBatchQueue ()
@@ -398,7 +479,9 @@ bool BatchQueue::loadBatchQueue ()
             const auto source = nextStringOr (Glib::ustring ());
             const auto paramsFile = nextStringOr (Glib::ustring ());
 
-            if (source.empty () || paramsFile.empty ())
+            // Retired rows may remain until compaction. Skip before even
+            // constructing the profile or consulting the source photo.
+            if (source.empty() || paramsFile.empty() || !g_file_test(paramsFile.c_str(), G_FILE_TEST_EXISTS))
                 continue;
 
             const auto outputFile = nextStringOr (Glib::ustring ());
@@ -417,7 +500,7 @@ bool BatchQueue::loadBatchQueue ()
 
             rtengine::procparams::ProcParams pparams;
 
-            if (pparams.load (paramsFile))
+            if (pparams.load(paramsFile, nullptr, /*fileExistsKnown=*/true))
                 continue;
 
             auto thumb = CacheManager::getInstance ()->getEntry (source);
@@ -441,6 +524,7 @@ bool BatchQueue::loadBatchQueue ()
             entry->addButtonSet (bqbs);
 
             entry->savedParamsFile = paramsFile;
+            recovery_.restored(paramsFile.raw());
             entry->selected = false;
             entry->outFileName = outputFile;
 
@@ -470,45 +554,31 @@ bool BatchQueue::loadBatchQueue ()
     return !fd.empty ();
 }
 
-Glib::ustring BatchQueue::getTempFilenameForParams()
-{
-    // Two entries with the same basename can be queued in one millisecond.
-    const auto dir = Glib::build_filename(App::get().options().rtdir, "batch");
-    g_mkdir_with_parents(dir.c_str(), 0755);
-    auto uuid = g_uuid_string_random();
-    const auto path = Glib::build_filename(dir, Glib::ustring(uuid) + App::PARAM_FILE_EXTENSION);
-    g_free(uuid);
-    return path;
-}
-
 void BatchQueue::cancelItems (const std::vector<ThumbBrowserEntryBase*>& items)
 {
-    std::set<BatchQueueEntry*> removable_bqes;
+    std::vector<BatchQueueEntry*> removable_bqes;
 
     {
         MYWRITERLOCK(l, entryRW);
         clearVisibleEntries_();
 
-        for (const auto item : items) {
-
-            const auto entry = static_cast<BatchQueueEntry*> (item);
-
-            if (entry->processing)
-                continue;
-
-            const auto pos = std::find (fd.begin (), fd.end (), entry);
-
-            if (pos == fd.end ())
-                continue;
-
-            fd.erase (pos);
-
+        const auto cancelled = steep::changeBatchSelection(fd, items, steep::BatchAction::Cancel);
+        removable_bqes.reserve(cancelled.size());
+        for (const auto item : cancelled) {
+            auto* entry = static_cast<BatchQueueEntry*>(item);
+            previewUpdater_->cancel(*entry);
+            if (anchor == item) {
+                anchor = nullptr;
+            }
             rtengine::ProcessingJob::destroy (entry->job);
 
             if (entry->thumbnail)
                 entry->thumbnail->imageRemovedFromQueue ();
 
-            removable_bqes.insert(entry);
+            if (!recovery_.release(entry->savedParamsFile.raw())) {
+                entry->savedParamsFile.clear();
+            }
+            removable_bqes.push_back(entry);
         }
 
         for (const auto entry : fd)
@@ -519,14 +589,16 @@ void BatchQueue::cancelItems (const std::vector<ThumbBrowserEntryBase*>& items)
     }
 
     if (!removable_bqes.empty()) {
-        mutex_removable_batch_queue_entries.lock();
-        removable_batch_queue_entries.insert(removable_bqes.begin(), removable_bqes.end());
-        mutex_removable_batch_queue_entries.unlock();
+        {
+            MyMutex::MyLock lock(mutex_removable_batch_queue_entries);
+            removable_batch_queue_entries.insert(removable_batch_queue_entries.end(),
+                                                 removable_bqes.begin(), removable_bqes.end());
+        }
 
         idle_register.add(
             [this]() -> bool
             {
-                std::set<BatchQueueEntry*> removable_bqes;
+                std::vector<BatchQueueEntry*> removable_bqes;
 
                 mutex_removable_batch_queue_entries.lock();
                 removable_batch_queue_entries.swap(removable_bqes);
@@ -553,25 +625,7 @@ void BatchQueue::headItems (const std::vector<ThumbBrowserEntryBase*>& items)
     {
         MYWRITERLOCK(l, entryRW);
 
-        for (auto item = items.rbegin(); item != items.rend(); ++item) {
-
-            const auto entry = static_cast<BatchQueueEntry*> (*item);
-
-            if (entry->processing)
-                continue;
-
-            const auto pos = std::find (fd.begin (), fd.end (), entry);
-
-            if (pos == fd.end () || pos == fd.begin ())
-                continue;
-
-            fd.erase (pos);
-
-            // find the first item that is not under processing
-            const auto newPos = std::find_if (fd.begin (), fd.end (), [] (const ThumbBrowserEntryBase* fdEntry) { return !fdEntry->processing; });
-
-            fd.insert (newPos, entry);
-        }
+        steep::changeBatchSelection(fd, items, steep::BatchAction::Head);
     }
 
     saveBatchQueue ();
@@ -584,22 +638,7 @@ void BatchQueue::tailItems (const std::vector<ThumbBrowserEntryBase*>& items)
     {
         MYWRITERLOCK(l, entryRW);
 
-        for (const auto item : items) {
-
-            const auto entry = static_cast<BatchQueueEntry*> (item);
-
-            if (entry->processing)
-                continue;
-
-            const auto pos = std::find (fd.begin (), fd.end (), entry);
-
-            if (pos == fd.end ())
-                continue;
-
-            fd.erase (pos);
-
-            fd.push_back (entry);
-        }
+        steep::changeBatchSelection(fd, items, steep::BatchAction::Tail);
     }
 
     saveBatchQueue ();
@@ -728,18 +767,30 @@ void BatchQueue::startProcessing ()
 
 void BatchQueue::setProgress(double p)
 {
-    if (processing) {
-        processing->progress = p;
+    {
+        MYREADERLOCK(l, entryRW);
+        if (!processing) {
+            return;
+        }
+        processing->progress.store(p);
+        if (!progressDamage_.request(processing->previewId_)) {
+            return;
+        }
     }
 
-    // No need to acquire the GUI, setProgressUI will do it
-    idle_register.add(
-        [this]() -> bool
-        {
-            redraw();
-            return false;
+    // No geometry changed. Keep the last progress value even when the
+    // panel is hidden, and repaint just the active cell on the GTK thread.
+    idle_register.add([this]() {
+        const auto id = progressDamage_.take();
+        MYREADERLOCK(l, entryRW);
+        if (internal.get_mapped() && processing && processing->previewId_ == id
+                && processing->drawable && processing->updatepriority) {
+            internal.queue_draw_area(processing->getX(), processing->getY(),
+                                     processing->getEffectiveWidth() + 1,
+                                     processing->getEffectiveHeight() + 1);
         }
-    );
+        return false;
+    });
 }
 
 void BatchQueue::setProgressStr(const Glib::ustring& str)
@@ -771,6 +822,7 @@ void BatchQueue::error(const Glib::ustring& message)
     descr += message;
     {
         MYWRITERLOCK(l, entryRW);
+        watermarkOverlay_.reset();
         if (processing) {
             restoreEntry_(processing);
             processing = nullptr;
@@ -810,28 +862,37 @@ Glib::ustring BatchQueue::finishPendingWrite_()
     auto entry = writing_;
     const auto paramsFile = entry->savedParamsFile;
     const bool committed = !writtenPath_.empty();
+    bool checkpoint = false;
     if (committed && entry->thumbnail) {
         entry->thumbnail->imageDeveloped();
         entry->thumbnail->imageRemovedFromQueue();
     }
     {
+        // GTK paints its visible list after releasing entryRW. Serialize
+        // removal with that paint and invalidate the old layout before the
+        // next one can observe a deleted entry.
+        GThreadLock gui;
         MYWRITERLOCK(l, entryRW);
         if (entry == processing) {
+            watermarkOverlay_.reset(); // last pending write in this export run
             processing = nullptr;
         }
         writing_ = nullptr;
         if (committed) {
+            previewUpdater_->cancel(*entry);
             clearVisibleEntries_();
+            clearDrawableEntries_();
             // Processing entries are pinned at the front, even on reorder.
             fd.erase(fd.begin());
+            checkpoint = recovery_.commit(paramsFile.raw(), fd.size());
             delete entry;
         } else {
             restoreEntry_(entry);
         }
     }
     if (committed) {
-        if (saveBatchQueue() && !paramsFile.empty()) {
-            ::g_remove(paramsFile.c_str());
+        if (checkpoint) {
+            saveBatchQueue();
         }
         if (listener) {
             idle_register.add([bql = listener, path = writtenPath_]() {
@@ -900,7 +961,7 @@ rtengine::ProcessingJob* BatchQueue::imageReady(rtengine::IImagefloat* img)
                 return;
             }
             if (wmOpts.enabled && watermarkHasContent(wmOpts)) {
-                applyWatermark(image.get(), wmOpts);
+                applyWatermark(image.get(), wmOpts, &watermarkOverlay_);
             }
             writtenPath_ = steep::writeExport(fname.raw(), policy, [&](const std::string& tmp) {
                 if (format.format == "tif") {
