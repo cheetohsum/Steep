@@ -67,7 +67,16 @@ void checkPresetSearch()
         }
         index.filter(cards, [&](const Entry* entry) { ++pathReads; return key(entry); },
                      language, input, recent, actual);
-        check(actual == expected, "preset search order or history changed");
+        if (actual != expected) {
+            std::cerr << "Preset query '" << input.raw() << "' returned " << actual.size()
+                      << " entries, expected " << expected.size() << '\n';
+            const auto mismatch = std::mismatch(actual.begin(), actual.end(), expected.begin(), expected.end());
+            if (mismatch.first != actual.end() && mismatch.second != expected.end()) {
+                std::cerr << "First different path: " << key(*mismatch.first).raw()
+                          << " instead of " << key(*mismatch.second).raw() << '\n';
+            }
+            check(false, "preset search order or history changed");
+        }
     };
     verify("");
     check(!pathReads, "unused search built an index");
