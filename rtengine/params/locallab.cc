@@ -4738,6 +4738,10 @@ void SaveUtil::softLight()
 
 void SaveUtil::blurNoise()
 {
+    // Not a blur setting: a missing key reads as a pre-ScopeOpen photo (scope
+    // closed), so it is written whether or not the blur tool is shown.
+    saveToKeyfile(!pedited || spot_edited->scopeOpen, "Locallab", "ScopeOpen_" + index_str, spot.scopeOpen, keyFile);
+
     if ((!pedited || spot_edited->visiblur) && spot.visiblur) {
         saveToKeyfile(!pedited || spot_edited->expblur, "Locallab", "Expblur_" + index_str, spot.expblur, keyFile);
         saveToKeyfile(!pedited || spot_edited->complexblur, "Locallab", "Complexblur_" + index_str, spot.complexblur, keyFile);
@@ -4760,7 +4764,6 @@ void SaveUtil::blurNoise()
         saveToKeyfile(!pedited || spot_edited->strengr, "Locallab", "Strengr_" + index_str, spot.strengr, keyFile);
         saveToKeyfile(!pedited || spot_edited->colorgr, "Locallab", "Colorgr_" + index_str, spot.colorgr, keyFile);
         saveToKeyfile(!pedited || spot_edited->rgbcurveGamma, "Locallab", "RGBCurveGamma_" + index_str, spot.rgbcurveGamma, keyFile);
-        saveToKeyfile(!pedited || spot_edited->scopeOpen, "Locallab", "ScopeOpen_" + index_str, spot.scopeOpen, keyFile);
         saveToKeyfile(!pedited || spot_edited->scalegr, "Locallab", "Scalegr_" + index_str, spot.scalegr, keyFile);
         saveToKeyfile(!pedited || spot_edited->divgr, "Locallab", "Divgr_" + index_str, spot.divgr, keyFile);
         saveToKeyfile(!pedited || spot_edited->epsbl, "Locallab", "Epsbl_" + index_str, spot.epsbl, keyFile);
